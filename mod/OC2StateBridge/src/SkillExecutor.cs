@@ -360,6 +360,37 @@ namespace OC2StateBridge
                 float mag = Mathf.Sqrt(t.RawDx * t.RawDx + t.RawDz * t.RawDz);
                 float mx = mag > 1e-4f ? (t.RawDx / mag) : 0f;
                 float mz = mag > 1e-4f ? (t.RawDz / mag) : 0f;
+                // When walking on foot (NOT piloting a moving platform/cannon), enforce the exact same pure-geometry cliff guard!
+                bool isPiloting = (pc != null && !pc.enabled);
+                if (!isPiloting && mag > 1e-4f)
+                {
+                    Vector3 pPosRaw = pgo.transform.position;
+                    Vector3 rawDir = new Vector3(mx, 0f, mz);
+                    if (!IsSafeStepDirection(pPosRaw, rawDir, true))
+                    {
+                        StopStalled(idx, t);
+                        return;
+                    }
+                    Rigidbody rawRb = pgo.GetComponent<Rigidbody>();
+                    if (rawRb != null)
+                    {
+                        Vector3 rv = rawRb.velocity; rv.y = 0f;
+                        float rSpd = rv.magnitude;
+                        if (rSpd > 2.0f)
+                        {
+                            Vector3 vDir = rv / rSpd;
+                            int rlm, rom;
+                            StateExtractor.GetPhysicsMasks(out rlm, out rom);
+                            if (IsOpenChasmPoint(new Vector3(pPosRaw.x + vDir.x * 0.65f, pPosRaw.y, pPosRaw.z + vDir.z * 0.65f), pPosRaw.y, rlm, rom) ||
+                                IsOpenChasmPoint(new Vector3(pPosRaw.x + vDir.x * 1.15f, pPosRaw.y, pPosRaw.z + vDir.z * 1.15f), pPosRaw.y, rlm, rom))
+                            {
+                                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                                CheckStall(t, pPosRaw, dt);
+                                return;
+                            }
+                        }
+                    }
+                }
                 InputInjector.ApplyWorldMove(idx, mx, mz, false, false, false);
                 t.Status = "moving";
                 if (t.Elapsed >= 0.39f)
