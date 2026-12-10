@@ -1,0 +1,70 @@
+{
+  "seq": 9479,
+  "t": 491.9946,
+  "scene": "s_tutorial_01",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 90,
+    "time_remaining": 90,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      7,
+      1,
+      6
+    ]
+  },
+  "players": [],
+  "cookers": [],
+  "mixers": [],
+  "sinks": [],
+  "items": [
+    {
+      "id": 1555630,
+      "name": "equipment_plate_01 (1)",
+      "is_held": false,
+      "pos": [
+        13.2000008,
+        0.5,
+        -8.400001
+      ],
+      "grid": [
+        -3,
+        0,
+        -5
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 1556896,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        20.4000015,
+        0.5,
+        -8.400001
+      ],
+      "grid": [
+        3,
+        0,
+        -5
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

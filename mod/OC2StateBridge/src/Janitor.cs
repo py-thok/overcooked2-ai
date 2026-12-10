@@ -17,7 +17,8 @@ namespace OC2StateBridge
     /// </summary>
     public static class Janitor
     {
-        public static bool Enabled = true;
+        // Default false: faithful burn discipline. Enable explicitly via CONFIG janitor=1 if needed.
+        public static bool Enabled = false;
 
         public static void KeepPotsFresh(ManualLogSource log)
         {

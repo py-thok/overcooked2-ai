@@ -1,0 +1,189 @@
+{
+  "seq": 3332,
+  "t": 88.4466,
+  "scene": "s_dynamic_Stage_01",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 250,
+    "time_remaining": 250,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      9,
+      1,
+      9
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        16.01,
+        0,
+        0.55
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -3,
+        0,
+        0
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        20.36,
+        0,
+        -3.41
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        1,
+        0,
+        -3
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [],
+  "mixers": [],
+  "sinks": [
+    {
+      "id": 627472,
+      "pos": [
+        18.007,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -1,
+        0,
+        -4
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        16.805,
+        0,
+        -4.8
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 626052,
+      "name": "Plate 5 (1)",
+      "is_held": false,
+      "pos": [
+        19.2,
+        0.5,
+        -4.8
+      ],
+      "grid": [
+        0,
+        0,
+        -4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 627458,
+      "name": "Plate 5 (2)",
+      "is_held": false,
+      "pos": [
+        14.4000006,
+        0.5,
+        0
+      ],
+      "grid": [
+        -4,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 630390,
+      "name": "Plate 5",
+      "is_held": false,
+      "pos": [
+        20.4000015,
+        0.5,
+        -4.8
+      ],
+      "grid": [
+        1,
+        0,
+        -4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

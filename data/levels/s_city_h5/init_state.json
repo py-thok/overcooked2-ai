@@ -1,0 +1,444 @@
+{
+  "seq": 8804,
+  "t": 444.749146,
+  "scene": "s_city_h5",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 240,
+    "time_remaining": 240,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      8,
+      1,
+      8
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        -7.083708,
+        0,
+        2.4358058
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -6,
+        0,
+        2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        7.12629175,
+        0,
+        -3.664194
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        6,
+        0,
+        -3
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 1454400,
+      "name": "utensil_steamer_01 (1)",
+      "pos": [
+        -4.8,
+        0.603719056,
+        -2.4
+      ],
+      "grid": [
+        -4,
+        1,
+        -2
+      ],
+      "station_type": "Hob",
+      "cook_step": "Steamer",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1454508,
+      "name": "utensil_steamer_01",
+      "pos": [
+        -4.8,
+        0.603719056,
+        -4.8
+      ],
+      "grid": [
+        -4,
+        1,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "Steamer",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1456414,
+      "name": "utensil_mixer_01 (2)",
+      "pos": [
+        4.605,
+        0.6,
+        3.60800028
+      ],
+      "grid": [
+        4,
+        1,
+        3
+      ],
+      "station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1458788,
+      "name": "utensil_mixer_01 (1)",
+      "pos": [
+        4.605,
+        0.6,
+        1.20800006
+      ],
+      "grid": [
+        4,
+        1,
+        1
+      ],
+      "station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [
+    {
+      "id": 1456414,
+      "name": "utensil_mixer_01 (2)",
+      "pos": [
+        4.605,
+        0.6,
+        3.60800028
+      ],
+      "grid": [
+        4,
+        1,
+        3
+      ],
+      "progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false,
+      "state": "Unmixed",
+      "contents": []
+    },
+    {
+      "id": 1458788,
+      "name": "utensil_mixer_01 (1)",
+      "pos": [
+        4.605,
+        0.6,
+        1.20800006
+      ],
+      "grid": [
+        4,
+        1,
+        1
+      ],
+      "progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false,
+      "state": "Unmixed",
+      "contents": []
+    }
+  ],
+  "sinks": [
+    {
+      "id": 1455570,
+      "pos": [
+        8.400001,
+        0,
+        4.80699968
+      ],
+      "grid": [
+        7,
+        0,
+        4
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        8.400001,
+        0,
+        3.60499978
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 1454400,
+      "name": "utensil_steamer_01 (1)",
+      "is_held": false,
+      "pos": [
+        -4.8,
+        0.603719056,
+        -2.4
+      ],
+      "grid": [
+        -4,
+        1,
+        -2
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Steamer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1454508,
+      "name": "utensil_steamer_01",
+      "is_held": false,
+      "pos": [
+        -4.8,
+        0.603719056,
+        -4.8
+      ],
+      "grid": [
+        -4,
+        1,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Steamer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1454894,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        8.4,
+        0.5,
+        -4.8
+      ],
+      "grid": [
+        7,
+        0,
+        -4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 1455384,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        8.4,
+        0.5,
+        -6
+      ],
+      "grid": [
+        7,
+        0,
+        -5
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 1456414,
+      "name": "utensil_mixer_01 (2)",
+      "is_held": false,
+      "pos": [
+        4.605,
+        0.6,
+        3.60800028
+      ],
+      "grid": [
+        4,
+        1,
+        3
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "is_cooked": false,
+      "is_burning": false,
+      "mix_progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false
+    },
+    {
+      "id": 1458378,
+      "name": "equipment_plate_01 (1)",
+      "is_held": false,
+      "pos": [
+        -8.4,
+        0.5,
+        3.6
+      ],
+      "grid": [
+        -7,
+        0,
+        3
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 1458788,
+      "name": "utensil_mixer_01 (1)",
+      "is_held": false,
+      "pos": [
+        4.605,
+        0.6,
+        1.20800006
+      ],
+      "grid": [
+        4,
+        1,
+        1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "is_cooked": false,
+      "is_burning": false,
+      "mix_progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false
+    },
+    {
+      "id": 1459096,
+      "name": "equipment_plate_01",
+      "is_held": false,
+      "pos": [
+        -8.400001,
+        0.5,
+        4.8
+      ],
+      "grid": [
+        -7,
+        0,
+        4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

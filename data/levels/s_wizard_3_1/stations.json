@@ -1,0 +1,2292 @@
+{
+  "scene": "s_wizard_3_1",
+  "grid_origin": [
+    10.8,
+    0,
+    -7.2
+  ],
+  "cell_size": [
+    1.19999981,
+    0,
+    1.20000029
+  ],
+  "stations": [
+    {
+      "id": 792482,
+      "name": "countertop_01_standard_gold (3)",
+      "pos": [
+        4.19999933,
+        1.18,
+        -1.2
+      ],
+      "grid": [
+        -6,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792676,
+      "name": "countertop_01_standard_gold (2)",
+      "pos": [
+        2.999999,
+        1.18,
+        -1.2
+      ],
+      "grid": [
+        -7,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 794310,
+      "name": "countertop_01_standard_gold (1)",
+      "pos": [
+        4.19999933,
+        1.172,
+        2.39999986
+      ],
+      "grid": [
+        -6,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790322,
+      "name": "countertop_01_standard_gold",
+      "pos": [
+        2.999999,
+        1.172,
+        2.39999986
+      ],
+      "grid": [
+        -7,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791446,
+      "name": "Bin 1",
+      "pos": [
+        5.39999962,
+        1.2,
+        2.39999986
+      ],
+      "grid": [
+        -5,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": true,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 791736,
+      "name": "workstation_plate_return",
+      "pos": [
+        5.4,
+        1.2,
+        -1.19999993
+      ],
+      "grid": [
+        -5,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": true,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 792936,
+      "name": "workstation_plate_station",
+      "pos": [
+        10.8,
+        1.2,
+        1.2
+      ],
+      "grid": [
+        0,
+        1,
+        3
+      ],
+      "spawns": null,
+      "is_serving": true,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 793544,
+      "name": "countertop_01_standard_gold (21)",
+      "pos": [
+        3.60000038,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -6,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791006,
+      "name": "countertop_01_standard_gold (20)",
+      "pos": [
+        7.20000029,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791496,
+      "name": "countertop_01_standard_gold (12)",
+      "pos": [
+        7.20000029,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -3,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790172,
+      "name": "countertop_01_standard_gold (17)",
+      "pos": [
+        2.4,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -7,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792622,
+      "name": "countertop_01_standard_gold (18)",
+      "pos": [
+        6,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -4,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793890,
+      "name": "countertop_01_standard_gold (19)",
+      "pos": [
+        7.20000029,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -3,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793626,
+      "name": "countertop_01_standard_gold (14)",
+      "pos": [
+        4.8,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -5,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 789988,
+      "name": "countertop_01_standard_gold (3)",
+      "pos": [
+        16.8000011,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        5,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791062,
+      "name": "countertop_01_standard_gold (13)",
+      "pos": [
+        6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -4,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 794396,
+      "name": "countertop_01_standard_gold (5)",
+      "pos": [
+        18,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        6,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792040,
+      "name": "countertop_01_standard_gold (11)",
+      "pos": [
+        8.400001,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -2,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793932,
+      "name": "countertop_01_standard_gold (10)",
+      "pos": [
+        9.6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -1,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790718,
+      "name": "countertop_01_standard_gold (1)",
+      "pos": [
+        14.4000006,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        3,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791052,
+      "name": "countertop_01_standard_gold (9)",
+      "pos": [
+        13.2000008,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793792,
+      "name": "countertop_01_standard_gold (6)",
+      "pos": [
+        16.8000011,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792582,
+      "name": "countertop_01_standard_gold (16)",
+      "pos": [
+        2.4,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -7,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791982,
+      "name": "countertop_01_standard_gold",
+      "pos": [
+        13.2000008,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        2,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793622,
+      "name": "DryingPart",
+      "pos": [
+        10.805,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        0,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": true,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 790038,
+      "name": "WashingPart",
+      "pos": [
+        12.007,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": true,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 791312,
+      "name": "DispenserCrate 3 (4)",
+      "pos": [
+        19.2,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        7,
+        0,
+        -2
+      ],
+      "spawns": "Dough",
+      "spawns_order_node": "Dough",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "spawns_is_prep": true,
+      "spawns_is_cookable_prep": true,
+      "spawns_cook_station": "Oven",
+      "spawns_cook_step": "OvenTray",
+      "spawns_cook_time": 12,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791368,
+      "name": "DispenserCrate 3 (3)",
+      "pos": [
+        4.8,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ],
+      "spawns": "Tomato",
+      "spawns_order_node": "Tomato",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792802,
+      "name": "DispenserCrate 3 (2)",
+      "pos": [
+        19.2,
+        0,
+        -4.79999971
+      ],
+      "grid": [
+        7,
+        0,
+        2
+      ],
+      "spawns": "Cheese_Raw",
+      "spawns_order_node": "Cheese",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 789842,
+      "name": "Oven (1)",
+      "pos": [
+        10.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        0,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": true,
+      "cooker_type": "Oven",
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790352,
+      "name": "Oven",
+      "pos": [
+        12,
+        0,
+        -4.8
+      ],
+      "grid": [
+        1,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": true,
+      "cooker_type": "Oven",
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 793122,
+      "name": "countertop_01_standard_gold_alt (5)",
+      "pos": [
+        14.4000006,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791614,
+      "name": "countertop_01_standard_gold_alt (4)",
+      "pos": [
+        3.60000038,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -6,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 789760,
+      "name": "countertop_01_standard_gold_alt (3)",
+      "pos": [
+        15.6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        4,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 791232,
+      "name": "countertop_01_standard_gold_alt (1)",
+      "pos": [
+        18,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        6,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790986,
+      "name": "countertop_01_standard_gold_alt",
+      "pos": [
+        15.6,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        4,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790056,
+      "name": "countertop_01_chopping_board_gold (2)",
+      "pos": [
+        7.20000029,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -3,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": true,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 790046,
+      "name": "countertop_01_chopping_board_gold",
+      "pos": [
+        7.20000029,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -3,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": true,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 792188,
+      "name": "countertop_01_chopping_board_gold",
+      "pos": [
+        7.20000029,
+        0,
+        -5.99999952
+      ],
+      "grid": [
+        -3,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": true,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    }
+  ],
+  "crates": [
+    {
+      "id": 791312,
+      "name": "DispenserCrate 3 (4)",
+      "spawns": "Dough",
+      "spawns_order_node": "Dough",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "spawns_is_prep": true,
+      "spawns_is_cookable_prep": true,
+      "spawns_cook_station": "Oven",
+      "spawns_cook_step": "OvenTray",
+      "spawns_cook_time": 12,
+      "pos": [
+        19.2,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        7,
+        0,
+        -2
+      ]
+    },
+    {
+      "id": 791368,
+      "name": "DispenserCrate 3 (3)",
+      "spawns": "Tomato",
+      "spawns_order_node": "Tomato",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "pos": [
+        4.8,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ]
+    },
+    {
+      "id": 792802,
+      "name": "DispenserCrate 3 (2)",
+      "spawns": "Cheese_Raw",
+      "spawns_order_node": "Cheese",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "pos": [
+        19.2,
+        0,
+        -4.79999971
+      ],
+      "grid": [
+        7,
+        0,
+        2
+      ]
+    }
+  ],
+  "auto_spawners": [],
+  "grid_occupied": [
+    {
+      "pos": [
+        15.6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        4,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold_alt (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        0,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Oven (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8000011,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        5,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        12.007,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "WashingPart",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -3,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_chopping_board_gold",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -3,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_chopping_board_gold (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        2.4,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -7,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (17)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -4.8
+      ],
+      "grid": [
+        1,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Oven",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        14.4000006,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        3,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        4,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold_alt",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (20)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2000008,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (9)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -4,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (13)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        6,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold_alt (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        7,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (4)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        4.8,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -3,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (12)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        3.60000038,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -6,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold_alt (4)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2000008,
+        0,
+        -4.799999
+      ],
+      "grid": [
+        2,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        8.400001,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -2,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (11)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -5.99999952
+      ],
+      "grid": [
+        -3,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_chopping_board_gold",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        2.4,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -7,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (16)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -4,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (18)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -4.79999971
+      ],
+      "grid": [
+        7,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        14.4000006,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold_alt (5)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        3.60000038,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -6,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (21)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        10.805,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        0,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "DryingPart",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        4.8,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -5,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (14)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8000011,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (6)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.20000029,
+        0,
+        -3.59999943
+      ],
+      "grid": [
+        -3,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (19)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        -1,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (10)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -9.599999
+      ],
+      "grid": [
+        6,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_gold (5)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        2.999999,
+        1.172,
+        2.39999986
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "gm_index": 1,
+      "name": "countertop_01_standard_gold",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        5.39999962,
+        1.2,
+        2.39999986
+      ],
+      "grid": [
+        -1,
+        0,
+        2
+      ],
+      "gm_index": 1,
+      "name": "Bin 1",
+      "is_bin": true,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        5.4,
+        1.2,
+        -1.19999993
+      ],
+      "grid": [
+        -1,
+        0,
+        -1
+      ],
+      "gm_index": 1,
+      "name": "workstation_plate_return",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        4.19999933,
+        1.18,
+        -1.2
+      ],
+      "grid": [
+        -2,
+        0,
+        -1
+      ],
+      "gm_index": 1,
+      "name": "countertop_01_standard_gold (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        2.999999,
+        1.18,
+        -1.2
+      ],
+      "grid": [
+        -3,
+        0,
+        -1
+      ],
+      "gm_index": 1,
+      "name": "countertop_01_standard_gold (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        4.19999933,
+        1.172,
+        2.39999986
+      ],
+      "grid": [
+        -2,
+        0,
+        2
+      ],
+      "gm_index": 1,
+      "name": "countertop_01_standard_gold (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    }
+  ],
+  "portals": [],
+  "grid_managers": [
+    {
+      "index": 0,
+      "name": "GridManager",
+      "origin": [
+        10.8,
+        0,
+        -7.2
+      ],
+      "cell_size": [
+        1.19999981,
+        0,
+        1.20000029
+      ]
+    },
+    {
+      "index": 1,
+      "name": "FirstFloor",
+      "origin": [
+        6.59999943,
+        1,
+        0
+      ],
+      "cell_size": [
+        1.19999981,
+        0,
+        1.2
+      ]
+    }
+  ],
+  "dynamic_gimmicks": [],
+  "walkable_cells": [
+    [
+      4,
+      0,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      5,
+      0,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      3,
+      0,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      4,
+      1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      4,
+      -1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      6,
+      0,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      5,
+      1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      5,
+      -1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      2,
+      0,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      3,
+      1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      3,
+      -1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      7,
+      0,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      6,
+      1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      6,
+      -1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      1,
+      0,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      2,
+      1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      2,
+      -1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      7,
+      1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      7,
+      -1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      1,
+      1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      1,
+      -1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      -1,
+      0,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      0,
+      1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      0,
+      -1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      -2,
+      0,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      -1,
+      1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      -1,
+      -1,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      -2,
+      1,
+      -1.1920929e-07,
+      0,
+      1
+    ],
+    [
+      -2,
+      -1,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      -1,
+      2,
+      -3.57627869e-07,
+      0,
+      1
+    ],
+    [
+      -2,
+      2,
+      -2.38418579e-07,
+      0,
+      1
+    ],
+    [
+      -6,
+      0,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -5,
+      0,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -7,
+      0,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -6,
+      1,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -6,
+      -1,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -4,
+      0,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -5,
+      1,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -5,
+      -1,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -7,
+      1,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -7,
+      -1,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -6,
+      2,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -4,
+      1,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -4,
+      -1,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -5,
+      2,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -7,
+      2,
+      -3.57627869e-07,
+      1,
+      1
+    ],
+    [
+      -4,
+      2,
+      -2.38418579e-07,
+      1,
+      1
+    ],
+    [
+      -6,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -5,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -6,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -4,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -5,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -3,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -4,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -2,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -3,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -3,
+      5,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -1,
+      6,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -2,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -2,
+      5,
+      1.2005,
+      2,
+      0
+    ],
+    [
+      -3,
+      8,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -1,
+      7,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -1,
+      5,
+      1.20049977,
+      2,
+      0
+    ],
+    [
+      -2,
+      8,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -2,
+      4,
+      0.7635001,
+      2,
+      0
+    ],
+    [
+      -1,
+      8,
+      1.20999968,
+      2,
+      0
+    ],
+    [
+      -1,
+      4,
+      0.7635001,
+      2,
+      0
+    ],
+    [
+      -2,
+      3,
+      0.430124879,
+      2,
+      0
+    ],
+    [
+      -1,
+      3,
+      0.430123329,
+      2,
+      0
+    ]
+  ],
+  "blocked_edges": []
+}

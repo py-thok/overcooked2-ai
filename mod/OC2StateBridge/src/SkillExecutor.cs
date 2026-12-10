@@ -1,0 +1,918 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using BepInEx.Logging;
+using UnityEngine;
+
+namespace OC2StateBridge
+{
+    /// <summary>
+    /// Pure-Geometry In-Engine 25Hz Dynamic Skill Executor (v4, ZERO recipe/strategy heuristics).
+    ///
+    /// Executes per-chef macro skills directly inside Unity at 25Hz Update + 50Hz PhysX:
+    ///   op = 0 : WAIT
+    ///   op = 1 : INTERACT(target_id) — live local A* + CurrentInteractionObjects alignment + native PICKUP/USE tap + 2 settle frames
+    ///   op = 2 : WORK(target_id)     — walk/align + hold USE (chop/wash/extinguish/pilot) with instant completion early-stop
+    ///   op = 3 : THROW_AT(target_id) — walk to clear LOS bank + face target + USE hold/release throw + 2 settle frames
+    ///   op = 4 : RAW_MOVE(dx, dz)    — direct directional control (~0.40s) for piloting moving platforms / unsticking / micro-move
+    ///
+    /// Zero static GridManager dependency: uses zero-GC live PhysX local A* so it works natively on
+    /// moving platforms, dynamic earthquake stages, balloon crash transitions, ramps, portals, and thin walls.
+    /// </summary>
+    public static class SkillExecutor
+    {
+        public const int OP_WAIT = 0;
+        public const int OP_INTERACT = 1;
+        public const int OP_WORK = 2;
+        public const int OP_THROW_AT = 3;
+        public const int OP_RAW_MOVE = 4;
+
+        private class ChefTask
+        {
+            public int Op;
+            public int TargetId;
+            public float RawDx;
+            public float RawDz;
+            public GameObject TargetObj;
+            public Vector3 TargetFallbackPos;
+
+            public int Phase;          // 0=nav, 1=fired/settle, 2=throw_aim, 3=done
+            public int SettleFrames;
+            public float Elapsed;
+            public float StallTimer;
+            public Vector3 StallRefPos;
+            public Vector3 StartPos;
+
+            public int InitHeldId;
+            public float InitWorkProg;
+            public int InitSinkDirty;
+            public bool InitFireLit;
+            public bool EverWorked;
+            public bool EarlyStopTrigger;
+            public string Status;      // "moving", "working", "done", "stalled", "invalid"
+
+            // Local dynamic A* cached path
+            public Vector3[] Waypoints = new Vector3[32];
+            public int WaypointCount;
+            public int WaypointIdx;
+            public float NextPlanTime;
+        }
+
+        private static readonly ChefTask[] _tasks = new ChefTask[2] { new ChefTask(), new ChefTask() };
+        private static bool _active = false;
+        private static float _maxDt = 1.0f;
+        private static float _elapsed = 0f;
+        private static float _wallStart = 0f;
+        private static int _frames = 0;
+        private static Action<string> _callback = null;
+        private static readonly StringBuilder _metaSb = new StringBuilder(256);
+
+        // Zero-GC local A* scratch arrays (15x15 centered grid @ 0.85m cell size = 12.7m x 12.7m)
+        private const int GRID_R = 7;
+        private const int GRID_N = 15; // 2*GRID_R + 1
+        private const float CELL_SZ = 0.85f;
+        private static readonly byte[] _gWalk = new byte[GRID_N * GRID_N];     // 0=unknown, 1=walkable, 2=blocked
+        private static readonly float[] _gScore = new float[GRID_N * GRID_N];
+        private static readonly float[] _fScore = new float[GRID_N * GRID_N];
+        private static readonly int[] _parent = new int[GRID_N * GRID_N];
+        private static readonly byte[] _state = new byte[GRID_N * GRID_N];     // 0=unseen, 1=open, 2=closed
+        private static readonly int[] _openList = new int[GRID_N * GRID_N];
+        private static readonly System.Reflection.FieldInfo _fLastPickupTs =
+            typeof(ClientPlayerControlsImpl_Default).GetField(
+                "m_lastPickupTimestamp",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+        private static readonly System.Reflection.FieldInfo _fClientLocalTime =
+            typeof(ClientTime).GetField(
+                "m_fLocalRunningTime",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+
+        private static void SyncClientTimeToGameDt(float dt)
+        {
+            if (_fClientLocalTime == null || Time.captureFramerate <= 0 || dt <= 0f) return;
+            try
+            {
+                float wallDelta = ClientTime.DeltaTime();
+                float deficit = dt - wallDelta;
+                if (deficit > 0.0005f)
+                {
+                    object curObj = _fClientLocalTime.GetValue(null);
+                    if (curObj is float)
+                    {
+                        _fClientLocalTime.SetValue(null, (float)curObj + deficit);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static bool IsPickupOnCooldown(GameObject pgo)
+        {
+            if (pgo == null || _fLastPickupTs == null) return false;
+            try
+            {
+                ClientPlayerControlsImpl_Default impl = pgo.GetComponent<ClientPlayerControlsImpl_Default>();
+                if (impl == null) return false;
+                object v = _fLastPickupTs.GetValue(impl);
+                if (v is float)
+                {
+                    return ClientTime.Time() < (float)v;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static readonly int[] _dx4 = new int[4] { 1, -1, 0, 0 };
+        private static readonly int[] _dz4 = new int[4] { 0, 0, 1, -1 };
+
+        public static bool IsActive { get { return _active; } }
+
+        public static void Cancel()
+        {
+            _active = false;
+            _callback = null;
+            InputInjector.ZeroAllInputs();
+        }
+
+        public static void StartSkillStep(
+            int op0, int tid0, float dx0, float dz0,
+            int op1, int tid1, float dx1, float dz1,
+            float maxDt,
+            Action<string> onComplete,
+            ManualLogSource log)
+        {
+            InputInjector.EnsureHooked(log, false);
+            GameObject[] players = StateExtractor.GetPlayersCached(false);
+            if (players == null || players.Length < 2)
+                players = StateExtractor.GetPlayersCached(true);
+
+            _active = true;
+            _maxDt = Mathf.Clamp(maxDt, 0.12f, 2.0f);
+            _elapsed = 0f;
+            _frames = 0;
+            _wallStart = Time.realtimeSinceStartup;
+            _callback = onComplete;
+
+            InitTask(0, op0, tid0, dx0, dz0, players);
+            InitTask(1, op1, tid1, dx1, dz1, players);
+
+            // If both are WAIT, run a short 0.24s tick so game timers/pots progress smoothly
+            if (op0 == OP_WAIT && op1 == OP_WAIT) _maxDt = Mathf.Min(_maxDt, 0.24f);
+            // If either is RAW_MOVE and the other is WAIT/RAW_MOVE, cap at 0.40s for responsive steering/piloting
+            if ((op0 == OP_RAW_MOVE || op0 == OP_WAIT) && (op1 == OP_RAW_MOVE || op1 == OP_WAIT))
+                _maxDt = Mathf.Min(_maxDt, 0.40f);
+
+            EnvControl.SetPausedSilent(false);
+            if (EnvControl.IsHeadless) Time.captureFramerate = 25;
+            EnvControl.ApplyTimeScale();
+
+            // Apply initial frame controls immediately so frame 0 starts moving/acting with zero dead frame
+            StepChef(0, players, 0f);
+            StepChef(1, players, 0f);
+        }
+
+        private static void InitTask(int idx, int op, int tid, float dx, float dz, GameObject[] players)
+        {
+            ChefTask t = _tasks[idx];
+            t.Op = op;
+            t.TargetId = tid;
+            t.RawDx = dx;
+            t.RawDz = dz;
+            t.TargetObj = (tid != 0) ? StateExtractor.TryGetObjectById(tid) : null;
+            t.TargetFallbackPos = t.TargetObj != null ? t.TargetObj.transform.position : Vector3.zero;
+            t.Phase = 0;
+            t.SettleFrames = 0;
+            t.Elapsed = 0f;
+            t.StallTimer = 0f;
+            t.EverWorked = false;
+            t.EarlyStopTrigger = false;
+            t.Status = (op == OP_WAIT) ? "done" : "moving";
+            t.WaypointCount = 0;
+            t.WaypointIdx = 0;
+            t.NextPlanTime = 0f;
+
+            GameObject pgo = (players != null && idx < players.Length) ? players[idx] : null;
+            t.StartPos = pgo != null ? pgo.transform.position : Vector3.zero;
+            t.StallRefPos = t.StartPos;
+            t.InitHeldId = GetHeldId(pgo);
+            t.InitWorkProg = ReadTargetWorkProgress(t.TargetObj);
+            t.InitSinkDirty = ReadTargetSinkDirty(t.TargetObj);
+            t.InitFireLit = ReadTargetFireLit(t.TargetObj);
+
+            if ((op == OP_INTERACT || op == OP_WORK || op == OP_THROW_AT) && (t.TargetObj == null || !t.TargetObj.activeInHierarchy))
+            {
+                t.Status = "invalid";
+                t.Phase = 3;
+                t.EarlyStopTrigger = true;
+            }
+            if (op == OP_THROW_AT && pgo != null)
+            {
+                GameObject held = GetHeldObj(pgo);
+                if (held == null || held.GetComponent<ThrowableItem>() == null)
+                {
+                    t.Status = "invalid";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+            }
+        }
+
+        public static void Tick(ManualLogSource log)
+        {
+            if (!_active) return;
+
+            float dt = Time.deltaTime;
+            SyncClientTimeToGameDt(dt);
+            _frames++;
+            _elapsed += dt;
+
+            ServerKitchenFlowControllerBase flow;
+            bool roundActive = EnvControl.IsRoundActive(out flow);
+            bool wallTimeout = (Time.realtimeSinceStartup - _wallStart) > 6.0f;
+
+            GameObject[] players = StateExtractor.GetPlayersCached(false);
+            if (roundActive && !wallTimeout && _elapsed < _maxDt - 0.005f)
+            {
+                StepChef(0, players, dt);
+                StepChef(1, players, dt);
+            }
+
+            bool triggerStop = !roundActive || wallTimeout || (_elapsed >= _maxDt - 0.005f)
+                               || _tasks[0].EarlyStopTrigger || _tasks[1].EarlyStopTrigger;
+            if (!triggerStop) return;
+
+            // Finalize macro step!
+            _active = false;
+            InputInjector.ReleaseEdgeButtons();
+            // Keep USE held ONLY if a chef is mid-WORK (still chopping/washing/spraying) so next step continues seamlessly
+            for (int i = 0; i < 2; i++)
+            {
+                if (!(_tasks[i].Op == OP_WORK && _tasks[i].Status == "working"))
+                {
+                    InputInjector.ApplyWorldMove(i, 0f, 0f, false, false, false);
+                }
+            }
+            EnvControl.SetPausedSilent(true);
+
+            EnvControl.LastStepFrames = _frames;
+            EnvControl.LastStepDt = _elapsed;
+
+            // Build skill_meta JSON (including per-chef physical change detection for RL^2!)
+            _metaSb.Length = 0;
+            JsonWriter mw = new JsonWriter(_metaSb);
+            mw.BeginObject();
+            mw.Key("ticks"); mw.Value(_frames);
+            mw.Key("dt"); mw.Value(Mathf.Round(_elapsed * 1000f) / 1000f);
+            mw.Key("chefs");
+            mw.BeginArray();
+            for (int i = 0; i < 2; i++)
+            {
+                ChefTask t = _tasks[i];
+                GameObject pgo = (players != null && i < players.Length) ? players[i] : null;
+                bool changed = ComputeChanged(t, pgo);
+                mw.BeginObject();
+                mw.Key("status"); mw.Value(t.Status);
+                mw.Key("changed"); mw.Value(changed);
+                mw.EndObject();
+            }
+            mw.EndArray();
+            mw.EndObject();
+
+            Action<string> cb = _callback;
+            _callback = null;
+            if (cb != null)
+            {
+                string json = StateExtractor.CollectStepV4(_metaSb.ToString());
+                EnvControl.LastStepMs = (Time.realtimeSinceStartup - _wallStart) * 1000f;
+                cb(json);
+            }
+            if (wallTimeout && log != null)
+                log.LogWarning("[OC2Bridge v4] STEP_SKILL_2P hit 6s wall-clock safety timeout");
+        }
+
+        private static bool ComputeChanged(ChefTask t, GameObject pgo)
+        {
+            if (t.Op == OP_WAIT) return true;
+            if (t.Status == "invalid" || t.Status == "stalled") return false;
+            if (pgo == null) return false;
+            int nowHeld = GetHeldId(pgo);
+            if (nowHeld != t.InitHeldId) return true;
+            if (t.Op == OP_WORK)
+            {
+                if (t.Status == "done") return true;
+                float nowWp = ReadTargetWorkProgress(t.TargetObj);
+                if (nowWp > t.InitWorkProg + 0.01f) return true;
+                if (ReadTargetSinkDirty(t.TargetObj) < t.InitSinkDirty) return true;
+                if (t.InitFireLit && !ReadTargetFireLit(t.TargetObj)) return true;
+                if (t.EverWorked) return true;
+            }
+            Vector3 d = pgo.transform.position - t.StartPos;
+            d.y = 0f;
+            if (d.magnitude > 0.20f) return true;
+            return t.Status == "done";
+        }
+
+        private static void StepChef(int idx, GameObject[] players, float dt)
+        {
+            ChefTask t = _tasks[idx];
+            if (t.Phase == 3)
+            {
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                return;
+            }
+            if (players == null || idx >= players.Length || players[idx] == null)
+            {
+                t.Status = "invalid"; t.Phase = 3; t.EarlyStopTrigger = true;
+                return;
+            }
+
+            GameObject pgo = players[idx];
+            PlayerControls pc = pgo.GetComponent<PlayerControls>();
+            GameObject mate = (players.Length > 1 && players[1 - idx] != null) ? players[1 - idx] : null;
+            t.Elapsed += dt;
+
+            // OP_WAIT
+            if (t.Op == OP_WAIT)
+            {
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                t.Status = "done";
+                return;
+            }
+
+            // OP_RAW_MOVE (supports normal walking AND piloting moving platforms!)
+            if (t.Op == OP_RAW_MOVE)
+            {
+                float mag = Mathf.Sqrt(t.RawDx * t.RawDx + t.RawDz * t.RawDz);
+                float mx = mag > 1e-4f ? (t.RawDx / mag) : 0f;
+                float mz = mag > 1e-4f ? (t.RawDz / mag) : 0f;
+                InputInjector.ApplyWorldMove(idx, mx, mz, false, false, false);
+                t.Status = "moving";
+                if (t.Elapsed >= 0.39f)
+                {
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+                return;
+            }
+
+            // If currently piloting a moving platform / cannon and given a new INTERACT/WORK/THROW target, exit session first!
+            if (pc != null && !pc.enabled)
+            {
+                if (t.Phase == 0)
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                    t.Phase = 1;
+                    t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3;
+                    return;
+                }
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                if (--t.SettleFrames <= 0)
+                {
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+                return;
+            }
+
+            // Settle phase after firing PICKUP / THROW (2 micro-frames = 0.08s so Server processes event before snapshot!)
+            if (t.Phase == 1)
+            {
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                if (--t.SettleFrames <= 0)
+                {
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+                return;
+            }
+
+            // Validate target still exists (note: for WORK on chopping board, item destruction means CHOPPING FINISHED!)
+            if (t.TargetObj == null || !t.TargetObj.activeInHierarchy)
+            {
+                if (t.Op == OP_WORK && t.EverWorked)
+                {
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+                else
+                {
+                    t.Status = "invalid";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                }
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                return;
+            }
+
+            Vector3 pPos = pgo.transform.position;
+            Vector3 tgtPos = t.TargetObj.transform.position;
+            t.TargetFallbackPos = tgtPos;
+            Vector3 toTgt = tgtPos - pPos;
+            toTgt.y = 0f;
+            float distXZ = toTgt.magnitude;
+            float dyTgt = Mathf.Abs(tgtPos.y - pPos.y);
+
+            // Check completion for WORK
+            if (t.Op == OP_WORK && t.EverWorked)
+            {
+                bool workDone = false;
+                // Chopped item finished or replaced on board
+                ServerWorkableItem swi = t.TargetObj.GetComponent<ServerWorkableItem>();
+                ClientAttachStation cas = t.TargetObj.GetComponent<ClientAttachStation>();
+                if (swi != null && swi.HasFinished()) workDone = true;
+                else if (cas != null && t.TargetObj.GetComponent<Workstation>() != null)
+                {
+                    GameObject onBoard = cas.InspectItem();
+                    if (onBoard == null || onBoard.GetComponent<WorkableItem>() == null) workDone = true;
+                }
+                // Sink plate count dropped
+                if (t.InitSinkDirty > 0 && ReadTargetSinkDirty(t.TargetObj) < t.InitSinkDirty) workDone = true;
+                // Fire extinguished
+                if (t.InitFireLit && !ReadTargetFireLit(t.TargetObj)) workDone = true;
+
+                if (workDone)
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                    return;
+                }
+            }
+
+            // ---- OP_THROW_AT ----
+            if (t.Op == OP_THROW_AT)
+            {
+                if (t.Phase == 2)
+                {
+                    // Frame 2 of throw: release USE -> Update_Throw triggers on justReleased!
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.Phase = 1;
+                    t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3;
+                    return;
+                }
+                bool clearThrow = (distXZ >= 1.1f && distXZ <= 4.6f && dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos));
+                if (clearThrow)
+                {
+                    Vector3 dir = toTgt.normalized;
+                    float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+                    if (cosAng > 0.94f)
+                    {
+                        // Aim frame: hold USE for 1 frame, then release next frame
+                        InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                        t.Phase = 2;
+                        return;
+                    }
+                    // Turn in place toward target
+                    InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, true, false);
+                    return;
+                }
+                // Navigate toward an aligned throw bank cell
+                Vector3 throwStand = FindThrowStandPoint(pPos, tgtPos);
+                NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false);
+                return;
+            }
+
+            // ---- OP_WORK with Fire Extinguisher on Fire (ranged spray <= 2.3m!) ----
+            bool isExtinguishSpray = false;
+            if (t.Op == OP_WORK && t.InitFireLit)
+            {
+                GameObject held = GetHeldObj(pgo);
+                if (held != null && held.name.IndexOf("extinguisher", StringComparison.OrdinalIgnoreCase) >= 0)
+                    isExtinguishSpray = true;
+            }
+
+            if (isExtinguishSpray && distXZ <= 2.3f && dyTgt < 1.2f)
+            {
+                Vector3 dir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
+                float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+                if (cosAng > 0.85f)
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                    t.EverWorked = true;
+                    t.Status = "working";
+                    t.StallTimer = 0f;
+                    return;
+                }
+                InputInjector.ApplyWorldMove(idx, dir.x * 0.35f, dir.z * 0.35f, false, true, false);
+                t.EverWorked = true;
+                t.Status = "working";
+                t.StallTimer = 0f;
+                return;
+            }
+
+            // ---- Close-Range Closed-Loop Servo (OP_INTERACT & OP_WORK) ----
+            // Read Unity's own native proximity scan!
+            if (pc != null) pc.UpdateNearbyObjects();
+            bool highlighted = IsTargetHighlighted(pc, t.TargetObj, t.Op);
+
+            if ((highlighted || distXZ <= 1.48f) && dyTgt < 1.0f)
+            {
+                Vector3 dir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
+                float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+
+                // Already interacting with this station/item during WORK? Just keep holding USE!
+                if (t.Op == OP_WORK && pc != null && pc.GetCurrentlyInteracting() != null &&
+                    IsSameOrRelated(pc.GetCurrentlyInteracting().gameObject, t.TargetObj))
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                    t.EverWorked = true;
+                    t.Status = "working";
+                    t.StallTimer = 0f;
+                    return;
+                }
+
+                bool fallbackClose = (!highlighted && distXZ <= 1.10f && cosAng > 0.96f && t.Elapsed > 0.32f);
+                if (highlighted || fallbackClose)
+                {
+                    if (t.Op == OP_INTERACT)
+                    {
+                        GameObject curHeld = GetHeldObj(pgo);
+                        bool useBtn = ShouldUseButtonForInteract(t.TargetObj, curHeld);
+                        // Respect Overcooked! 2's native m_pickupDelay (0.5s) when empty-handed & picking up!
+                        if (!useBtn && curHeld == null && IsPickupOnCooldown(pgo))
+                        {
+                            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                            t.StallTimer = 0f;
+                            return;
+                        }
+                        InputInjector.ApplyWorldMove(idx, 0f, 0f, !useBtn, useBtn, false);
+                        t.Phase = 1;
+                        t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3; // >=0.12-0.16s guarantees Server processes event cleanly!
+                        return;
+                    }
+                    else // OP_WORK
+                    {
+                        InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                        t.EverWorked = true;
+                        t.Status = "working";
+                        t.StallTimer = 0f;
+                        return;
+                    }
+                }
+
+                // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target!
+                float speedScale = (distXZ < 1.00f) ? 0.30f : 0.80f;
+                InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
+                CheckStall(t, pPos, dt);
+                return;
+            }
+
+            // ---- Far-Range Live Local A* Navigation ----
+            NavigateToward(idx, t, pgo, pc, tgtPos, mate, dt, true);
+        }
+
+        private static void CheckStall(ChefTask t, Vector3 pPos, float dt)
+        {
+            t.StallTimer += dt;
+            Vector3 moved = pPos - t.StallRefPos;
+            moved.y = 0f;
+            if (moved.magnitude >= 0.14f)
+            {
+                t.StallRefPos = pPos;
+                t.StallTimer = 0f;
+            }
+            else if (t.StallTimer >= 0.42f)
+            {
+                t.Status = "stalled";
+                t.Phase = 3;
+                t.EarlyStopTrigger = true;
+                InputInjector.ApplyWorldMove(t == _tasks[0] ? 0 : 1, 0f, 0f, false, false, false);
+            }
+        }
+
+        private static void NavigateToward(int idx, ChefTask t, GameObject pgo, PlayerControls pc,
+            Vector3 goalPos, GameObject mate, float dt, bool allowDash)
+        {
+            Vector3 pPos = pgo.transform.position;
+            if (t.Elapsed >= t.NextPlanTime || t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
+            {
+                PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : new Vector3(999f, 0f, 999f));
+                t.NextPlanTime = t.Elapsed + 0.40f;
+            }
+
+            Vector3 wp = goalPos;
+            if (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
+            {
+                wp = t.Waypoints[t.WaypointIdx];
+                Vector3 dwp = wp - pPos; dwp.y = 0f;
+                if (dwp.magnitude < 0.42f && t.WaypointIdx + 1 < t.WaypointCount)
+                {
+                    t.WaypointIdx++;
+                    wp = t.Waypoints[t.WaypointIdx];
+                }
+            }
+
+            Vector3 dir = wp - pPos;
+            dir.y = 0f;
+            float dmag = dir.magnitude;
+            if (dmag > 1e-4f) dir /= dmag;
+            else dir = Vector3.zero;
+
+            // Travelator velocity feedforward
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            float fy;
+            Vector2 tv;
+            byte fl = StateExtractor.ProbeCellFast(pPos, pPos.y, lm, om, out fy, out tv);
+            if ((fl & 16) != 0 && pc != null && pc.Movement != null)
+            {
+                float spd = Mathf.Max(pc.Movement.RunSpeed, 1f);
+                float cx = dir.x * spd - tv.x;
+                float cz = dir.z * spd - tv.y;
+                float cm = Mathf.Sqrt(cx * cx + cz * cz);
+                if (cm > 1e-4f) { dir.x = cx / cm; dir.z = cz / cm; }
+            }
+
+            // Optional clean straight-run dash when far from goal and aligned
+            bool doDash = false;
+            if (allowDash && pc != null && !pc.IsDashing())
+            {
+                Vector3 toGoal = goalPos - pPos; toGoal.y = 0f;
+                if (toGoal.magnitude > 3.2f && t.WaypointCount - t.WaypointIdx >= 3)
+                {
+                    float cosAlign = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+                    if (cosAlign > 0.94f) doDash = true;
+                }
+            }
+
+            InputInjector.ApplyWorldMove(idx, dir.x, dir.z, false, false, doDash);
+            CheckStall(t, pPos, dt);
+        }
+
+        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+
+            int total = GRID_N * GRID_N;
+            for (int i = 0; i < total; i++)
+            {
+                _gWalk[i] = 0;
+                _gScore[i] = 1e9f;
+                _fScore[i] = 1e9f;
+                _parent[i] = -1;
+                _state[i] = 0;
+            }
+
+            int sIdx = GRID_R * GRID_N + GRID_R;
+            _gWalk[sIdx] = 1;
+            _gScore[sIdx] = 0f;
+
+            // Clamp goal into local grid coordinates
+            int gx = Mathf.Clamp(GRID_R + Mathf.RoundToInt((goalPos.x - startPos.x) / CELL_SZ), 0, GRID_N - 1);
+            int gz = Mathf.Clamp(GRID_R + Mathf.RoundToInt((goalPos.z - startPos.z) / CELL_SZ), 0, GRID_N - 1);
+            int gIdx = gz * GRID_N + gx;
+
+            _fScore[sIdx] = Mathf.Abs(gx - GRID_R) + Mathf.Abs(gz - GRID_R);
+            _state[sIdx] = 1;
+            _openList[0] = sIdx;
+            int openCount = 1;
+
+            int bestNode = sIdx;
+            float bestDist = (goalPos - startPos).XZ().magnitude;
+            int expanded = 0;
+
+            while (openCount > 0 && expanded < 140)
+            {
+                int bestOpenPos = 0;
+                float bestF = _fScore[_openList[0]];
+                for (int i = 1; i < openCount; i++)
+                {
+                    float f = _fScore[_openList[i]];
+                    if (f < bestF) { bestF = f; bestOpenPos = i; }
+                }
+                int cur = _openList[bestOpenPos];
+                _openList[bestOpenPos] = _openList[--openCount];
+                _state[cur] = 2;
+                expanded++;
+
+                int cx = cur % GRID_N;
+                int cz = cur / GRID_N;
+                Vector3 curWorld = new Vector3(
+                    startPos.x + (cx - GRID_R) * CELL_SZ,
+                    startPos.y,
+                    startPos.z + (cz - GRID_R) * CELL_SZ);
+                float dGoal = (goalPos - curWorld).XZ().magnitude;
+                if (dGoal < bestDist)
+                {
+                    bestDist = dGoal;
+                    bestNode = cur;
+                }
+                if (dGoal <= 1.25f || cur == gIdx)
+                {
+                    bestNode = cur;
+                    break;
+                }
+
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = cx + _dx4[d];
+                    int nz = cz + _dz4[d];
+                    if (nx < 0 || nx >= GRID_N || nz < 0 || nz >= GRID_N) continue;
+                    int nIdx = nz * GRID_N + nx;
+                    if (_state[nIdx] == 2) continue;
+
+                    if (_gWalk[nIdx] == 0)
+                    {
+                        Vector3 nWorld = new Vector3(
+                            startPos.x + (nx - GRID_R) * CELL_SZ,
+                            startPos.y,
+                            startPos.z + (nz - GRID_R) * CELL_SZ);
+                        float fy;
+                        Vector2 tv;
+                        byte fl = StateExtractor.ProbeCellFast(nWorld, startPos.y, lm, om, out fy, out tv);
+                        bool walk = (fl & 1) != 0;
+                        // Soft-avoid partner's immediate cell
+                        if (walk && (nWorld - matePos).XZ().sqrMagnitude < 0.36f) walk = false;
+                        _gWalk[nIdx] = walk ? (byte)1 : (byte)2;
+                    }
+                    if (_gWalk[nIdx] != 1) continue;
+
+                    float tentG = _gScore[cur] + 1.0f;
+                    if (tentG < _gScore[nIdx])
+                    {
+                        _parent[nIdx] = cur;
+                        _gScore[nIdx] = tentG;
+                        _fScore[nIdx] = tentG + Mathf.Abs(nx - gx) + Mathf.Abs(nz - gz);
+                        if (_state[nIdx] == 0)
+                        {
+                            _state[nIdx] = 1;
+                            _openList[openCount++] = nIdx;
+                        }
+                    }
+                }
+            }
+
+            // Reconstruct path from bestNode back to start
+            int len = 0;
+            int trace = bestNode;
+            while (trace != -1 && trace != sIdx && len < t.Waypoints.Length)
+            {
+                int tx = trace % GRID_N;
+                int tz = trace / GRID_N;
+                t.Waypoints[len++] = new Vector3(
+                    startPos.x + (tx - GRID_R) * CELL_SZ,
+                    startPos.y,
+                    startPos.z + (tz - GRID_R) * CELL_SZ);
+                trace = _parent[trace];
+            }
+            // Reverse in-place so Waypoints[0] is first step from chef
+            for (int i = 0; i < len / 2; i++)
+            {
+                Vector3 tmp = t.Waypoints[i];
+                t.Waypoints[i] = t.Waypoints[len - 1 - i];
+                t.Waypoints[len - 1 - i] = tmp;
+            }
+            t.WaypointCount = len;
+            t.WaypointIdx = 0;
+        }
+
+        private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            Vector3 a = new Vector3(fromPos.x, fromPos.y + 1.45f, fromPos.z);
+            Vector3 b = new Vector3(toPos.x, toPos.y + 1.45f, toPos.z);
+            Vector3 d = b - a;
+            float dist = d.magnitude;
+            if (dist < 0.9f) return true;
+            // Stop 0.85m short of target center so target station/wall collider does not self-occlude LOS!
+            return !Physics.Raycast(a, d / dist, dist - 0.85f, om, QueryTriggerInteraction.Ignore);
+        }
+
+        private static Vector3 FindThrowStandPoint(Vector3 pPos, Vector3 tgtPos)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            Vector3 best = tgtPos;
+            float bestCost = 1e9f;
+            Vector3[] dirs = new Vector3[4] { Vector3.forward, Vector3.back, Vector3.right, Vector3.left };
+            for (int di = 0; di < 4; di++)
+            {
+                for (int step = 2; step <= 4; step++)
+                {
+                    Vector3 cand = tgtPos + dirs[di] * (step * 1.15f);
+                    float fy; Vector2 tv;
+                    byte fl = StateExtractor.ProbeCellFast(cand, pPos.y, lm, om, out fy, out tv);
+                    if ((fl & 1) != 0 && HasClearThrowLOS(cand, tgtPos))
+                    {
+                        float c = (cand - pPos).XZ().magnitude + 0.3f * Mathf.Abs(step - 2.5f);
+                        if (c < bestCost) { bestCost = c; best = cand; }
+                    }
+                }
+            }
+            return best;
+        }
+
+        private static bool IsSameOrRelated(GameObject a, GameObject b)
+        {
+            if (a == null || b == null) return false;
+            if (a == b) return true;
+            if (a.transform.IsChildOf(b.transform) || b.transform.IsChildOf(a.transform)) return true;
+            ClientAttachStation sa = a.GetComponent<ClientAttachStation>();
+            if (sa != null && sa.InspectItem() == b) return true;
+            ClientAttachStation sb = b.GetComponent<ClientAttachStation>();
+            if (sb != null && sb.InspectItem() == a) return true;
+            return false;
+        }
+
+        private static bool IsTargetHighlighted(PlayerControls pc, GameObject target, int op)
+        {
+            if (pc == null || target == null) return false;
+            PlayerControls.InteractionObjects objs = pc.CurrentInteractionObjects;
+            if (objs == null) return false;
+            if (op == OP_WORK)
+            {
+                if (objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target))
+                    return true;
+                return false;
+            }
+            if (objs.m_TheOriginalHandlePickup != null && IsSameOrRelated(objs.m_TheOriginalHandlePickup, target))
+                return true;
+            MonoBehaviour pickMb = objs.m_iHandlePickup as MonoBehaviour;
+            if (pickMb != null && IsSameOrRelated(pickMb.gameObject, target))
+                return true;
+            MonoBehaviour placeMb = objs.m_iHandlePlacement as MonoBehaviour;
+            if (placeMb != null && IsSameOrRelated(placeMb.gameObject, target))
+                return true;
+            if (objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target))
+                return true;
+            return false;
+        }
+
+        private static bool ShouldUseButtonForInteract(GameObject target, GameObject held)
+        {
+            if (target == null || held != null) return false;
+            // NEVER use USE button on carryable items (plates, ingredients, utensils) or attach stations!
+            if (target.GetComponent<ClientAttachStation>() != null) return false;
+            if (target.GetComponent<Plate>() != null || target.GetComponent<PhysicalAttachment>() != null) return false;
+            if (target.GetComponent(typeof(IClientHandlePickup)) != null) return false;
+            ClientInteractable ci = target.GetComponent<ClientInteractable>();
+            if (ci != null && !ci.UsePlacementButton)
+            {
+                // Standalone switch / pilot console / cannon uses USE button
+                if (target.GetComponent<ClientSessionInteractable>() != null ||
+                    target.GetComponent<SwitchStation>() != null)
+                    return true;
+            }
+            return false;
+        }
+
+        private static GameObject GetHeldObj(GameObject pgo)
+        {
+            if (pgo == null) return null;
+            IPlayerCarrier carrier = (IPlayerCarrier)pgo.GetComponent(typeof(IPlayerCarrier));
+            if (carrier == null) return null;
+            try { return carrier.InspectCarriedItem(PlayerAttachTarget.Default); }
+            catch { return null; }
+        }
+
+        private static int GetHeldId(GameObject pgo)
+        {
+            GameObject h = GetHeldObj(pgo);
+            return h != null ? h.GetInstanceID() : 0;
+        }
+
+        private static float ReadTargetWorkProgress(GameObject target)
+        {
+            if (target == null) return 0f;
+            GameObject check = target;
+            ClientAttachStation cas = target.GetComponent<ClientAttachStation>();
+            if (cas != null && cas.InspectItem() != null) check = cas.InspectItem();
+            ServerWorkableItem swi = check.GetComponent<ServerWorkableItem>();
+            ClientWorkableItem cwi = check.GetComponent<ClientWorkableItem>();
+            if (swi == null && cwi == null) return 0f;
+            WorkableItem wi = check.GetComponent<WorkableItem>();
+            int stages = (wi != null && wi.m_stages > 1) ? wi.m_stages : 8;
+            object src = (swi != null) ? (object)swi : (object)cwi;
+            int cps = 1, prog = 0, sub = 0;
+            object o1 = StateExtractor.GetField(src, "m_chopsPerSlice"); if (o1 is int && (int)o1 > 0) cps = (int)o1;
+            object o2 = StateExtractor.GetField(src, "m_progress"); if (o2 is int) prog = (int)o2;
+            object o3 = StateExtractor.GetField(src, "m_subProgress"); if (o3 is int) sub = (int)o3;
+            return Mathf.Clamp01((float)(prog * cps + sub) / Mathf.Max((float)(cps * (stages - 1)), 1f));
+        }
+
+        private static int ReadTargetSinkDirty(GameObject target)
+        {
+            if (target == null) return 0;
+            ServerWashingStation sws = target.GetComponent<ServerWashingStation>();
+            if (sws == null) return 0;
+            object pc = StateExtractor.GetField(sws, "m_plateCount");
+            return pc is int ? (int)pc : 0;
+        }
+
+        private static bool ReadTargetFireLit(GameObject target)
+        {
+            if (target == null) return false;
+            ServerFlammable sf = target.GetComponent<ServerFlammable>();
+            if (sf == null) return false;
+            try { return sf.OnFire(); } catch { return false; }
+        }
+    }
+}

@@ -1,0 +1,67 @@
+# Gate 4 Large-Scale Multi-Level + Procedural Kitchen Generalization Pretraining on Coder A100
+# 128 CPU cores (64 workers x 2 envs = 128 parallel kitchens) + A100-SXM4-80GB GPU (bf16)
+exp_name: a100_generalize_v1
+seed: 42
+device: cuda:0
+runs_root: runs
+total_macro_steps: 2500000
+eval_every_updates: 10
+
+model:
+  d_model: 128
+  n_heads: 4
+  actor_layers: 3
+  critic_layers: 2
+  hidden_dim: 256
+  use_gru: true
+
+env:
+  train_levels:
+    - data/levels/s_sushi_1_4
+    - data/levels/s_sushi_1_1
+    - data/levels/s_sushi_1_2
+    - data/levels/s_mine_2_4
+  num_workers: 7
+  envs_per_worker: 8
+  procgen_prob: 0.55
+  procgen_difficulty: medium
+  dt: 0.2
+  macro_ticks: 5
+  shaping_start: 1.0
+  shaping_end: 0.0
+  shaping_anneal_frac: 0.65
+  domain_rand: true
+
+bc_dagger:
+  rounds: 3
+  steps_per_round: 60
+  epochs: 4
+  batch_size: 1024
+  lr: 6.0e-4
+
+ppo:
+  lr_actor: 3.0e-4
+  lr_critic: 5.0e-4
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  vf_clip_eps: 0.2
+  vf_coef: 0.5
+  ent_coef_start: 0.025
+  ent_coef_end: 0.003
+  max_grad_norm: 0.5
+  rollout_steps: 64
+  ppo_epochs: 4
+  minibatch_size: 1024
+  target_kl: 0.025
+  critic_warmup_updates: 6
+  kl_ref_coef: 0.02
+  use_amp: true
+
+eval:
+  target_level: data/levels/s_sushi_1_4
+  heldout_levels:
+    - data/levels/s_sushi_1_3
+  n_episodes_target: 8
+  n_episodes_heldout: 4
+  n_procgen_unseen: 6

@@ -1,0 +1,297 @@
+{
+  "seq": 3488,
+  "t": 98.2950058,
+  "scene": "s_rapids_2_1",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 140,
+    "time_remaining": 140,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      5,
+      1,
+      2
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        19.786293,
+        0,
+        1.15580583
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        17.656292,
+        0,
+        10.6558056
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        2,
+        0,
+        -1
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 661484,
+      "name": "FrierBasket (2)",
+      "pos": [
+        25.2,
+        0.269,
+        -1.2
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 661930,
+      "name": "FrierBasket (1)",
+      "pos": [
+        18,
+        0.269,
+        -1.2
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [],
+  "sinks": [],
+  "items": [
+    {
+      "id": 660988,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        2.4
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 661058,
+      "name": "Plate 5 (2)",
+      "is_held": false,
+      "pos": [
+        26.4000015,
+        0.5,
+        2.4
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 661148,
+      "name": "Plate 5 (3)",
+      "is_held": false,
+      "pos": [
+        26.4000015,
+        0.5,
+        1.2
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 661484,
+      "name": "FrierBasket (2)",
+      "is_held": false,
+      "pos": [
+        25.2,
+        0.269,
+        -1.2
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 661930,
+      "name": "FrierBasket (1)",
+      "is_held": false,
+      "pos": [
+        18,
+        0.269,
+        -1.2
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 661994,
+      "name": "Plate 5 (1)",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        1.2
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 662132,
+      "name": "Plate 5",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        0
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

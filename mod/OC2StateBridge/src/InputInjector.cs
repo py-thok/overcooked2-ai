@@ -7,48 +7,52 @@ namespace OC2StateBridge
 {
     /// <summary>
     /// Drives players by swapping their PlayerControls.ControlSchemeData input
-    /// slots (public fields: m_moveX/m_moveY ILogicalValue, m_pickupButton /
-    /// m_worksurfaceUseButton / m_dashButton ILogicalButton) for plugin-owned
-    /// implementations. All reads and writes happen on the main thread
-    /// (actions are applied from Plugin.Update via StateServer.DrainActions).
+    /// slots for plugin-owned implementations. All reads and writes happen on
+    /// the Unity main thread.
+    ///
+    /// v4 fixes:
+    ///   - Zero 2-second blind spot after scene loads (ForceRehook + stale-slot check)
+    ///   - Respects ClientSessionInteractable (moving platform piloting) where PlayerControls.enabled == false
+    ///   - Clean edge button lifecycle controlled by SkillExecutor / EnvControl
     /// </summary>
     public static class InputInjector
     {
         private class Slot
         {
-            // Preferred path: drive the game's own network input wrappers
             public NetworkLogicalValue NetMoveX;
             public NetworkLogicalValue NetMoveY;
             public NetworkLogicalButton NetPickup;
             public NetworkLogicalButton NetUse;
             public NetworkLogicalButton NetDash;
-            // Fallback path: plugin-owned replacements
+
             public PluginLogicalValue MoveX = new PluginLogicalValue();
             public PluginLogicalValue MoveY = new PluginLogicalValue();
             public PluginLogicalButton Pickup = new PluginLogicalButton();
             public PluginLogicalButton Use = new PluginLogicalButton();
             public PluginLogicalButton Dash = new PluginLogicalButton();
-            // Originals, saved on first hook so sniff mode can restore them
+
             public ILogicalValue OrigMoveX;
             public ILogicalValue OrigMoveY;
             public ILogicalButton OrigPickup;
             public ILogicalButton OrigUse;
             public ILogicalButton OrigDash;
+
             public PlayerControls.ControlSchemeData HookedScheme;
+            public PlayerControls Controls;
+            public GameObject PlayerObj;
         }
 
         private static readonly List<Slot> _slots = new List<Slot>();
         private static float _nextScan;
-        // Default sniff: never touch input slots until drive is explicitly
-        // requested. (Restoring slots after drive->sniff can resurrect stale
-        // objects — the game re-wraps slots per level load.)
+        private static string _lastHookedScene = "";
         private static bool _driveMode = false;
 
-        /// <summary>drive: replace input slots (bot plays).
-        /// sniff: restore originals (human plays), inputs are echoed in state.</summary>
+        public static bool DriveMode { get { return _driveMode; } }
+
         public static void SetMode(bool drive, ManualLogSource log)
         {
             _driveMode = drive;
+            ForceRehook(log);
             for (int i = 0; i < _slots.Count; i++)
             {
                 Slot slot = _slots[i];
@@ -61,49 +65,104 @@ namespace OC2StateBridge
                     if (slot.NetPickup == null) scheme.m_pickupButton = slot.Pickup;
                     if (slot.NetUse == null) scheme.m_worksurfaceUseButton = slot.Use;
                     if (slot.NetDash == null) scheme.m_dashButton = slot.Dash;
+                    if (slot.Controls != null && slot.Controls.enabled)
+                        slot.Controls.SetDirectlyUnderPlayerControl(true);
                 }
                 else
                 {
-                    // Restore only slots that still hold OUR objects; if the
-                    // game re-wrapped a slot since (Network* etc.), its chain
-                    // is live and must not be stomped with a stale original.
                     if (ReferenceEquals(scheme.m_moveX, slot.MoveX)) scheme.m_moveX = slot.OrigMoveX;
                     if (ReferenceEquals(scheme.m_moveY, slot.MoveY)) scheme.m_moveY = slot.OrigMoveY;
                     if (ReferenceEquals(scheme.m_pickupButton, slot.Pickup)) scheme.m_pickupButton = slot.OrigPickup;
                     if (ReferenceEquals(scheme.m_worksurfaceUseButton, slot.Use)) scheme.m_worksurfaceUseButton = slot.OrigUse;
                     if (ReferenceEquals(scheme.m_dashButton, slot.Dash)) scheme.m_dashButton = slot.OrigDash;
+                    if (slot.Controls != null && slot.Controls.enabled)
+                        slot.Controls.SetDirectlyUnderPlayerControl(i == 0);
                 }
             }
             if (log != null) log.LogInfo("[OC2Bridge] input mode = " + (drive ? "drive" : "sniff"));
         }
 
+        /// <summary>Immediately rescan and hook all active players (zero blind spot on scene switch).</summary>
+        public static void ForceRehook(ManualLogSource log)
+        {
+            _nextScan = 0f;
+            EnsureHooked(log, true);
+        }
+
+        public static void ZeroAllInputs()
+        {
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                Slot slot = _slots[i];
+                if (slot.NetMoveX != null) slot.NetMoveX.SetValue(0f); else slot.MoveX.Value = 0f;
+                if (slot.NetMoveY != null) slot.NetMoveY.SetValue(0f); else slot.MoveY.Value = 0f;
+                SetButton(slot, 0, false);
+                SetButton(slot, 1, false);
+                SetButton(slot, 2, false);
+            }
+        }
+
+        public static bool NeedsRehook()
+        {
+            string sc = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            if (sc != _lastHookedScene) return true;
+            if (_slots.Count < 2) return true;
+            for (int i = 0; i < 2; i++)
+            {
+                Slot s = _slots[i];
+                if (s.PlayerObj == null || s.Controls == null || s.HookedScheme == null) return true;
+                if (!ReferenceEquals(s.Controls.ControlScheme, s.HookedScheme)) return true;
+                if (_driveMode && s.NetMoveX == null && !ReferenceEquals(s.HookedScheme.m_moveX, s.MoveX)) return true;
+            }
+            return false;
+        }
+
         /// <summary>Called every frame from Plugin.Update.</summary>
         public static void EnsureHooked(ManualLogSource log)
         {
-            if (Time.time < _nextScan) return;
-            _nextScan = Time.time + 2f;
+            EnsureHooked(log, false);
+        }
+
+        public static void EnsureHooked(ManualLogSource log, bool force)
+        {
+            string curScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            if (!force && curScene == _lastHookedScene && Time.realtimeSinceStartup < _nextScan && !NeedsRehook())
+                return;
+            _nextScan = Time.realtimeSinceStartup + 0.5f;
 
             GameObject[] players;
             try { players = GameObject.FindGameObjectsWithTag("Player"); }
             catch { return; }
+            if (players == null || players.Length == 0) return;
+
             Array.Sort(players, delegate (GameObject a, GameObject b)
             {
                 return string.CompareOrdinal(a.name, b.name);
             });
 
+            bool allHooked = true;
             for (int i = 0; i < players.Length; i++)
             {
+                if (players[i] == null) { allHooked = false; continue; }
                 PlayerControls pc = players[i].GetComponent<PlayerControls>();
-                if (pc == null) continue;
+                if (pc == null) { allHooked = false; continue; }
                 PlayerControls.ControlSchemeData scheme = pc.ControlScheme;
-                if (scheme == null) continue; // not assigned yet, retry next scan
+                if (scheme == null) { allHooked = false; continue; }
 
                 while (_slots.Count <= i) _slots.Add(new Slot());
                 Slot slot = _slots[i];
-                if (ReferenceEquals(slot.HookedScheme, scheme) && slot.OrigMoveX != null) continue;
+                slot.Controls = pc;
+                slot.PlayerObj = players[i];
 
-                // Save originals on first hook so sniff mode can restore them.
-                // Never save our own plugin objects as "originals".
+                if (_driveMode && pc.enabled && !pc.GetDirectlyUnderPlayerControl())
+                {
+                    pc.SetDirectlyUnderPlayerControl(true);
+                }
+
+                bool schemeUnchanged = ReferenceEquals(slot.HookedScheme, scheme) && slot.OrigMoveX != null;
+                bool alreadyInjected = !_driveMode || slot.NetMoveX != null || ReferenceEquals(scheme.m_moveX, slot.MoveX);
+                if (schemeUnchanged && alreadyInjected) continue;
+
                 if (slot.OrigMoveX == null ||
                     (!ReferenceEquals(scheme.m_moveX, slot.MoveX) && !ReferenceEquals(scheme.m_moveX, slot.OrigMoveX)))
                 {
@@ -117,9 +176,6 @@ namespace OC2StateBridge
                     }
                 }
 
-                // The server wraps input slots with NetworkLogical* (see
-                // ServerInputReceiver). Driving those keeps the game's input
-                // pipeline intact; only replace slots when wrappers are absent.
                 slot.NetMoveX = scheme.m_moveX as NetworkLogicalValue;
                 slot.NetMoveY = scheme.m_moveY as NetworkLogicalValue;
                 slot.NetPickup = scheme.m_pickupButton as NetworkLogicalButton;
@@ -138,23 +194,27 @@ namespace OC2StateBridge
                 slot.HookedScheme = scheme;
                 if (log != null)
                     log.LogInfo("[OC2Bridge] input hooked for player slot " + i + " (" + players[i].name +
-                        ") network-wrappers=" + (slot.NetMoveX != null) + " mode=" + (_driveMode ? "drive" : "sniff"));
+                        ") net=" + (slot.NetMoveX != null) + " mode=" + (_driveMode ? "drive" : "sniff"));
+            }
+            if (allHooked && players.Length >= 2)
+            {
+                _lastHookedScene = curScene;
             }
         }
 
-        /// <summary>
-        /// Apply one action JSON line (main thread).
-        /// {"player":0, "move":[x,y], "pickup":true, "use":false, "dash":true}
-        /// Absent keys leave that channel unchanged.
-        /// </summary>
         public static void ApplyAction(string json)
         {
+            if (NeedsRehook()) EnsureHooked(null, true);
             Dictionary<string, object> d = JsonParser.ParseObject(json);
             if (d == null) return;
 
             int player = d.ContainsKey("player") ? Convert.ToInt32(d["player"]) : 0;
             if (player < 0 || player >= _slots.Count) return;
             Slot slot = _slots[player];
+            if (_driveMode && slot.Controls != null && slot.Controls.enabled && !slot.Controls.GetDirectlyUnderPlayerControl())
+            {
+                slot.Controls.SetDirectlyUnderPlayerControl(true);
+            }
 
             if (d.ContainsKey("move"))
             {
@@ -172,6 +232,73 @@ namespace OC2StateBridge
             if (d.ContainsKey("dash")) SetButton(slot, 2, Convert.ToBoolean(d["dash"]));
         }
 
+        /// <summary>Zero-allocation fast action apply (auto-rehooks if scene changed).</summary>
+        public static void ApplyFast(int player, float mx, float my, bool pickup, bool use, bool dash)
+        {
+            if (player >= _slots.Count || NeedsRehook())
+            {
+                EnsureHooked(null, true);
+            }
+            if (player < 0 || player >= _slots.Count) return;
+            Slot slot = _slots[player];
+            if (_driveMode && slot.Controls != null && slot.Controls.enabled && !slot.Controls.GetDirectlyUnderPlayerControl())
+            {
+                slot.Controls.SetDirectlyUnderPlayerControl(true);
+            }
+            if (slot.NetMoveX != null) slot.NetMoveX.SetValue(mx); else slot.MoveX.Value = mx;
+            if (slot.NetMoveY != null) slot.NetMoveY.SetValue(my); else slot.MoveY.Value = my;
+            SetButton(slot, 0, pickup);
+            SetButton(slot, 1, use);
+            SetButton(slot, 2, dash);
+        }
+
+        /// <summary>Apply world XZ direction directly (auto-handles per-level MovementData axis inversion signs!).</summary>
+        public static void ApplyWorldMove(int player, float wx, float wz, bool pickup, bool use, bool dash)
+        {
+            if (player >= _slots.Count || NeedsRehook())
+            {
+                EnsureHooked(null, true);
+            }
+            if (player < 0 || player >= _slots.Count) return;
+            Slot slot = _slots[player];
+            float signX = 1f;
+            float signY = 1f;
+            if (slot.Controls != null && slot.Controls.Movement != null)
+            {
+                if (slot.Controls.Movement.XAxisAllignment != PlayerControls.InversionType.Normal) signX = -1f;
+                if (slot.Controls.Movement.YAxisAllignment != PlayerControls.InversionType.Normal) signY = -1f;
+            }
+            // PlayerControlsHelper.GetControlAxis: world_dir = (signX * inputX, -signY * inputY)
+            // Note: ServerPilotMovement ignores inversion and reads (moveX, -moveY) directly!
+            bool piloting = (slot.Controls != null && !slot.Controls.enabled);
+            float inX = piloting ? wx : (wx * signX);
+            float inY = piloting ? (-wz) : (-wz * signY);
+            ApplyFast(player, inX, inY, pickup, use, dash);
+        }
+
+        public static void ReleaseEdgeButtons()
+        {
+            for (int i = 0; i < _slots.Count; i++)
+            {
+                SetButton(_slots[i], 0, false);
+                SetButton(_slots[i], 2, false);
+            }
+        }
+
+        public static void ReleaseAllButtons(int player)
+        {
+            if (player < 0 || player >= _slots.Count) return;
+            SetButton(_slots[player], 0, false);
+            SetButton(_slots[player], 1, false);
+            SetButton(_slots[player], 2, false);
+        }
+
+        public static PlayerControls GetControls(int player)
+        {
+            if (player < 0 || player >= _slots.Count) return null;
+            return _slots[player].Controls;
+        }
+
         private static void SetButton(Slot slot, int which, bool down)
         {
             NetworkLogicalButton net = which == 0 ? slot.NetPickup : which == 1 ? slot.NetUse : slot.NetDash;
@@ -181,11 +308,9 @@ namespace OC2StateBridge
         }
     }
 
-    /// <summary>Plugin-owned analog axis.</summary>
     public class PluginLogicalValue : ILogicalValue
     {
         public float Value;
-
         public float GetValue() { return Value; }
 
         public void GetLogicTreeData(out AcyclicGraph<ILogicalElement, LogicalLinkInfo> _tree,
@@ -196,10 +321,8 @@ namespace OC2StateBridge
         }
     }
 
-    /// <summary>Plugin-owned digital button with edge events.</summary>
     public class PluginLogicalButton : ILogicalButton
     {
-        // debug counters: are we in the game's read path at all?
         public static int s_justPressedCalls, s_justPressedTrue, s_isDownCalls, s_isDownTrue;
 
         private bool _down;

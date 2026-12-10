@@ -20,6 +20,9 @@ namespace OC2StateBridge
         private static MethodInfo _chefEventGO;   // (type, chef, GameObject)
         private static Type _chefEventType;
 
+        /// <summary>When true, Interact uses the game's exact native PlayerControlsHelper / proximity scan path (no sushi magnets or order cheats).</summary>
+        public static bool CleanMode = true;
+
         private static void EnsureInit()
         {
             if (_chefEventMB != null) return;
@@ -84,6 +87,13 @@ namespace OC2StateBridge
                     return "trigger:" + objs.m_interactable.name;
                 }
                 return "nothing-nearby";
+            }
+
+            if (CleanMode)
+            {
+                PlayerControlsHelper.PlaceHeldItem_Client(pc);
+                MonoBehaviour targetMb = objs.m_iHandlePlacement as MonoBehaviour;
+                return targetMb != null ? ("clean-place:" + targetMb.name) : "clean-drop";
             }
 
             // When carrying an ingredient near a pot, place directly into the
@@ -400,16 +410,17 @@ namespace OC2StateBridge
             return false;
         }
 
-        /// <summary>Throw the held item (game's own throw event).</summary>
+        /// <summary>Throw the held item (game's own throw event, matching Update_Throw).</summary>
         public static string ThrowItem(int player, ManualLogSource log)
         {
             PlayerControls pc = GetPC(player);
             if (pc == null) return "no-player";
             IPlayerCarrier carrier = (IPlayerCarrier)pc.GetComponent(typeof(IPlayerCarrier));
-            if (carrier == null || carrier.InspectCarriedItem(PlayerAttachTarget.Default) == null)
+            GameObject held = carrier != null ? carrier.InspectCarriedItem(PlayerAttachTarget.Default) : null;
+            if (held == null)
                 return "empty-handed";
-            Send("Throw", pc.gameObject, (GameObject)null);
-            return "throw";
+            Send("Throw", pc.gameObject, held);
+            return "throw:" + held.name;
         }
 
         /// <summary>Dispense from the crate nearest to (x,z), bypassing the

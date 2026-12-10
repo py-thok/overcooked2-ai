@@ -1,0 +1,215 @@
+"""Task-Agnostic Dual-Timescale Intrinsic Curiosity (Ch 12.1: RND x Episodic NGU).
+
+Strictly follows Hands-on Modern RL Ch 12.1 (Burda et al. 2018 RND + Badia et al. 2020 NGU):
+  - Life-long novelty r_RND(z): MSE between a trainable predictor MLP and a frozen random
+    target MLP over noise-free kitchen physical state z (zero clock timers -> zero Noisy TV!).
+  - Episodic novelty r_ep(z): kNN distance in an episodic memory ring buffer per parallel env
+    so revisiting the same state within an episode rapidly exhausts intrinsic reward.
+  - Combined intrinsic reward: r_int = r_ep(z) * clip(r_RND_norm(z), 0.0, 5.0).
+  - ZERO domain heuristics, ZERO recipe-specific rewards — works identically on every Overcooked! 2 mechanic!
+"""
+from __future__ import annotations
+
+import math
+from typing import Tuple
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class RunningMeanStd:
+    """Welford online running mean/variance tracker for RND input & reward normalization."""
+
+    def __init__(self, shape: Tuple[int, ...], eps: float = 1e-4):
+        self.mean = np.zeros(shape, dtype=np.float64)
+        self.var = np.ones(shape, dtype=np.float64)
+        self.count = float(eps)
+
+    def update(self, x: np.ndarray) -> None:
+        if x.size == 0:
+            return
+        batch_mean = np.mean(x, axis=0, dtype=np.float64)
+        batch_var = np.var(x, axis=0, dtype=np.float64)
+        batch_count = float(x.shape[0])
+        delta = batch_mean - self.mean
+        tot = self.count + batch_count
+        new_mean = self.mean + delta * (batch_count / tot)
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        m2 = m_a + m_b + np.square(delta) * (self.count * batch_count / tot)
+        self.mean = new_mean
+        self.var = m2 / tot
+        self.count = tot
+
+    @property
+    def std(self) -> np.ndarray:
+        return np.sqrt(np.maximum(self.var, 1e-8))
+
+
+class EpisodicNoveltyTracker:
+    """Per-environment episodic kNN novelty memory (NGU short-term exhaustible exploration)."""
+
+    def __init__(self, num_envs: int, state_dim: int, capacity: int = 128, k: int = 5, c: float = 0.05):
+        self.num_envs = num_envs
+        self.state_dim = state_dim
+        self.capacity = capacity
+        self.k = k
+        self.c = c
+        self._mem = np.zeros((num_envs, capacity, state_dim), dtype=np.float32)
+        self._len = np.zeros((num_envs,), dtype=np.int32)
+        self._ptr = np.zeros((num_envs,), dtype=np.int32)
+
+    def reset_env(self, env_idx: int) -> None:
+        self._len[env_idx] = 0
+        self._ptr[env_idx] = 0
+
+    def reset_all(self) -> None:
+        self._len.fill(0)
+        self._ptr.fill(0)
+
+    def score_and_add_one(self, env_idx: int, z: np.ndarray) -> float:
+        """Compute episodic novelty r_ep in [0.05, 1.5] for a single env slot and insert into its memory."""
+        e = int(env_idx)
+        n = int(self._len[e])
+        val = 1.0
+        if n > 0:
+            mem = self._mem[e, :n]
+            d2 = np.sum((mem - z[None, :]) ** 2, axis=-1)
+            if n > self.k:
+                top_d2 = np.partition(d2, self.k)[: self.k]
+            else:
+                top_d2 = d2
+            eps = 0.02
+            sim_sum = float(np.sum(eps / (top_d2 + eps)))
+            val = float(1.0 / (math.sqrt(sim_sum) + self.c))
+        p = int(self._ptr[e])
+        self._mem[e, p] = z
+        self._ptr[e] = (p + 1) % self.capacity
+        if n < self.capacity:
+            self._len[e] = n + 1
+        return float(np.clip(val * 0.5, 0.05, 1.5))
+
+    def score_and_add(self, z_batch: np.ndarray) -> np.ndarray:
+        """Compute episodic novelty r_ep in [0.05, 1.5] for batch (E, D) and insert into episodic memory."""
+        E = z_batch.shape[0]
+        out = np.empty((E,), dtype=np.float32)
+        for e in range(E):
+            out[e] = self.score_and_add_one(e, z_batch[e])
+        return out
+
+
+class RNDModule(nn.Module):
+    """Random Network Distillation (Burda et al. 2018) with ZERO Dropout."""
+
+    def __init__(self, in_dim: int = 48, feat_dim: int = 128, lr: float = 3e-4, min_rms: float = 0.25):
+        super().__init__()
+        self.in_dim = in_dim
+        self.feat_dim = feat_dim
+        self.min_rms = float(min_rms)
+
+        # Frozen random target network (never updated!)
+        self.target = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.LeakyReLU(0.1),
+            nn.Linear(128, 128),
+            nn.LeakyReLU(0.1),
+            nn.Linear(128, feat_dim),
+        )
+        for p in self.target.parameters():
+            p.requires_grad_(False)
+
+        # Trainable predictor network
+        self.predictor = nn.Sequential(
+            nn.Linear(in_dim, 128),
+            nn.GELU(),
+            nn.Linear(128, 128),
+            nn.GELU(),
+            nn.Linear(128, feat_dim),
+        )
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=math.sqrt(2.0))
+                nn.init.zeros_(m.bias)
+
+        self.register_buffer("obs_mean", torch.zeros(in_dim))
+        self.register_buffer("obs_var", torch.ones(in_dim))
+        self.register_buffer("obs_count", torch.tensor(1e-4))
+        self.register_buffer("rew_var", torch.ones(1))
+        self.register_buffer("rew_count", torch.tensor(1e-4))
+
+        self.optimizer = torch.optim.Adam(self.predictor.parameters(), lr=lr, eps=1e-5)
+
+    @torch.no_grad()
+    def _normalize_obs(self, z: torch.Tensor) -> torch.Tensor:
+        std = torch.sqrt(self.obs_var.clamp_min(1e-4))
+        return ((z - self.obs_mean) / std).clamp(-5.0, 5.0)
+
+    @torch.no_grad()
+    def update_obs_stats(self, z: torch.Tensor) -> None:
+        flat = z.detach().reshape(-1, self.in_dim).float()
+        if flat.shape[0] < 2:
+            return
+        b_mean = flat.mean(dim=0)
+        b_var = flat.var(dim=0, unbiased=False)
+        b_cnt = float(flat.shape[0])
+        delta = b_mean - self.obs_mean
+        tot = self.obs_count + b_cnt
+        new_mean = self.obs_mean + delta * (b_cnt / tot)
+        m2 = self.obs_var * self.obs_count + b_var * b_cnt + delta.pow(2) * (self.obs_count * b_cnt / tot)
+        self.obs_mean.copy_(new_mean)
+        self.obs_var.copy_(m2 / tot)
+        self.obs_count.copy_(tot)
+
+    @torch.no_grad()
+    def warmup_stats(self, z: torch.Tensor) -> None:
+        """Initialize obs & RMS scale once before Update 1 so r_int is unit-scaled from step 0."""
+        self.update_obs_stats(z)
+        zn = self._normalize_obs(z.detach().reshape(-1, self.in_dim).float())
+        raw_err = (self.predictor(zn) - self.target(zn)).pow(2).mean(dim=-1)
+        b_ms = raw_err.pow(2).mean().clamp_min(1e-4)
+        self.rew_var.copy_(b_ms.view(1))
+        self.rew_count.fill_(1.0)
+
+    @torch.no_grad()
+    def compute_intrinsic(self, z: torch.Tensor) -> torch.Tensor:
+        """Compute scale-invariant RND novelty score for batch (..., in_dim) -> (...) without mutating stats."""
+        orig_shape = z.shape[:-1]
+        zn = self._normalize_obs(z.reshape(-1, self.in_dim).float())
+        tgt = self.target(zn)
+        pred = self.predictor(zn)
+        raw_err = (pred - tgt).pow(2).mean(dim=-1)
+        rms = torch.sqrt(self.rew_var.clamp_min(self.min_rms * self.min_rms))
+        norm_err = (raw_err / rms).clamp(0.0, 5.0)
+        return norm_err.reshape(orig_shape)
+
+    def update_predictor(self, z: torch.Tensor, update_proportion: float = 0.25) -> float:
+        """Train RND predictor on a random subset of fresh states & update uncentered RMS scale (Burda et al. 2018)."""
+        self.update_obs_stats(z)
+        flat = z.detach().reshape(-1, self.in_dim).float()
+        zn = self._normalize_obs(flat)
+        with torch.no_grad():
+            tgt = self.target(zn)
+        pred = self.predictor(zn)
+        per_sample = (pred - tgt).pow(2).mean(dim=-1)
+
+        # Update running uncentered second moment E[err^2] (true RMS scale, immune to small-variance blowup!)
+        with torch.no_grad():
+            b_ms = per_sample.detach().pow(2).mean().clamp_min(1e-4)
+            if self.rew_count.item() < 1.0:
+                self.rew_var.copy_(b_ms.view(1))
+                self.rew_count.fill_(1.0)
+            else:
+                self.rew_var.mul_(0.95).add_(b_ms.view(1) * 0.05)
+                self.rew_count.add_(1.0)
+
+        if update_proportion < 1.0:
+            mask = (torch.rand_like(per_sample) < update_proportion).float()
+            loss = (per_sample * mask).sum() / mask.sum().clamp_min(1.0)
+        else:
+            loss = per_sample.mean()
+        self.optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.predictor.parameters(), 1.0)
+        self.optimizer.step()
+        return float(loss.item())

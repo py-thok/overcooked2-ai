@@ -1,0 +1,1237 @@
+"""v4 Zero-Sim-Gap Native Real-Unity 2P Co-op Environment & Fault-Isolated Parallel Pool.
+
+Key v4 upgrades:
+  1. True 2-Player Local Co-op (`SETUP_2P`, `user_count=2`, 1x normal chop speed = 1.4s not 7.0s!).
+  2. Instant playable Step 0: uses lightweight `GET_STATUS` (ZERO PhysX calls during scene unload ->
+     eliminates SIGSEGV!) and waits for true `round_active == True` (intro & tutorial auto-skipped!).
+  3. 1-RTT 25Hz In-Engine Pure-Geometry Skill Execution (`STEP_SKILL_2P`):
+       - Decodes Pointer Skill actions `(ent_id, INTERACT/WORK/THROW_AT)` + 9 Escape actions `(WAIT, RAW_MOVE_8)`
+       - Zero 1-step interaction lag (3 settle frames inside C# before snapshot)
+       - Live dynamic station positions + 9x9 live PhysX Ego Terrain Grid every step
+  4. Dynamic Port Pool (`8800..9600`) + Per-Slot Fault Isolation:
+       - Deadlocked zombie port under Seccomp:2 (like port 8806) is immediately bypassed with a fresh port!
+       - Single worker crash/RSS recycle NEVER kills training.
+  5. Strict `terminated` vs `truncated` separation + Pre-Reset `final_obs` & `terminal_curiosity_state`:
+       - Fixes v3's cross-episode/cross-level GAE bootstrap bug and end-of-episode `r_int` spike bug!
+"""
+from __future__ import annotations
+
+import concurrent.futures
+import multiprocessing as mp
+from multiprocessing import shared_memory
+import os
+import platform
+import random
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from oc2_rl.bridge.client import BridgeClient
+from oc2_rl.real_native.native_obs import (
+    D_ENT,
+    D_GLOB,
+    EGO_GRID_C,
+    EGO_GRID_SZ,
+    MAX_ACTIONS,
+    MAX_ENT,
+    NATIVE_CURIOSITY_DIM,
+    OP_WAIT,
+    NativeObsBuilderV4,
+    NativeObsV4,
+    decode_skill_action,
+)
+
+ALL_44_REAL_SCENES: List[str] = [
+    # Tier 0: World 1 (Sashimi, Sushi, Dynamic Earthquake, Balloon Pasta)
+    "s_sushi_1_1", "s_sushi_1_2", "s_sushi_1_3", "s_sushi_1_4", "s_dynamic_Stage_01", "s_balloon_1_5",
+    # Tier 1: World 2 (Fryer, Burrito, Pasta, Rafts, Mines)
+    "s_rapids_2_1", "s_balloon_2_3", "s_balloon_2_2", "s_mine_2_4", "s_mine_2_5", "s_mine_2_6", "s_mine_5_3", "s_rapids_3_5",
+    # Tier 2: World 3 & 4 (Ovens, Pizza, Portals, Conveyors, Auto-Spawners, Dynamic Earthquakes)
+    "s_wizard_3_1", "s_wizard_3_2", "s_wizard_3_3", "s_wizard_5_5",
+    "s_dynamic_stage_02", "s_sushi_4_1", "s_rapids_4_2A", "s_mine_4_3",
+    "s_sushi_4_5", "s_mine_4_6",
+    # Tier 3: Moving Platforms, Mixers, Cakes, Pancakes, DimSum, Space, All 8 Kevin Levels
+    "MovingPlatform2", "MovingPlatform3", "MovingPlatform4", "MovingPlatform5",
+    "s_balloon_5_2", "s_wizard_school_3_4", "s_dynamic_stage_03",
+    "s_balloon_6_4", "s_space_6_2", "s_sushi_5_1", "s_space_6_5_GTG",
+    "s_city_h1", "s_city_h2", "s_city_h3", "s_city_h4",
+    "s_city_h5", "s_city_h6", "s_city_h7", "s_city_h8",
+    "s_tutorial_01",
+]
+
+MVP_4_SCENES: List[str] = [
+    "s_sushi_1_1",          # Simple sashimi (chop + plate + serve)
+    "s_sushi_1_4",          # Full sushi + travelators + dishwashing + 3 pots
+    "s_dynamic_Stage_01",   # Dynamic earthquake splitting kitchen mid-round
+    "MovingPlatform2",      # Pilotable moving platform (tests RAW_MOVE escape hatch + live stations)
+]
+
+
+def _port_open(port: int, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
+def _read_rss_mb(pid: int) -> float:
+    if platform.system() == "Linux":
+        try:
+            with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return float(line.split()[1]) / 1024.0
+        except Exception:
+            return 0.0
+    try:
+        import psutil
+        return psutil.Process(pid).memory_info().rss / (1024.0 * 1024.0)
+    except Exception:
+        return 0.0
+
+
+class DynamicPortPool:
+    """Thread-safe rotating TCP port allocator (bypasses seccomp-immortal zombie ports cleanly!)."""
+
+    def __init__(self, port_min: int = 8800, port_max: int = 9600):
+        self.port_min = int(port_min)
+        self.port_max = int(port_max)
+        self._lock = threading.Lock()
+        self._in_use: set[int] = set()
+        self._cursor = self.port_min
+
+    def acquire(self, preferred: Optional[int] = None) -> int:
+        with self._lock:
+            if (
+                preferred is not None
+                and self.port_min <= preferred <= self.port_max
+                and preferred not in self._in_use
+                and not _port_open(preferred)
+            ):
+                self._in_use.add(preferred)
+                return preferred
+
+            span = self.port_max - self.port_min + 1
+            for _ in range(span):
+                p = self._cursor
+                self._cursor = self.port_min + ((self._cursor - self.port_min + 1) % span)
+                if p not in self._in_use and not _port_open(p):
+                    self._in_use.add(p)
+                    return p
+            raise RuntimeError(f"No free TCP port in [{self.port_min}, {self.port_max}]")
+
+    def release(self, port: int) -> None:
+        with self._lock:
+            self._in_use.discard(port)
+
+
+def _prepare_linux_worker_dir(base_dir: str, port: int) -> str:
+    """Zero-copy per-worker Linux directory with isolated Mono .wapi, HOME, BepInEx config & Goldberg save."""
+    worker_root = os.path.join(os.path.dirname(base_dir), ".oc2_workers", f"w_{port}")
+    data_dst = os.path.join(worker_root, "Overcooked2_Data")
+    plug_dst = os.path.join(data_dst, "Plugins", "x86_64")
+    ss_dst = os.path.join(plug_dst, "steam_settings")
+    os.makedirs(ss_dst, exist_ok=True)
+
+    def _ensure_link(src: str, dst: str, hard: bool = False) -> None:
+        if not os.path.exists(src):
+            return
+        if os.path.lexists(dst):
+            return
+        if hard:
+            try:
+                os.link(src, dst)
+                return
+            except OSError:
+                pass
+        os.symlink(src, dst)
+
+    _ensure_link(os.path.join(base_dir, "Overcooked2.x86_64"), os.path.join(worker_root, "Overcooked2.x86_64"), hard=True)
+    for name in ("libdoorstop.so", "liboc2_cpucap.so", ".doorstop_version", "steam_appid.txt"):
+        _ensure_link(os.path.join(base_dir, name), os.path.join(worker_root, name), hard=False)
+
+    bep_src = os.path.join(base_dir, "BepInEx")
+    bep_dst = os.path.join(worker_root, "BepInEx")
+    if os.path.islink(bep_dst):
+        os.unlink(bep_dst)
+    os.makedirs(os.path.join(bep_dst, "config"), exist_ok=True)
+    os.makedirs(os.path.join(bep_dst, "cache"), exist_ok=True)
+    for sub in ("core", "plugins", "patchers"):
+        _ensure_link(os.path.join(bep_src, sub), os.path.join(bep_dst, sub), hard=False)
+    cfg_src = os.path.join(bep_src, "config", "BepInEx.cfg")
+    cfg_dst = os.path.join(bep_dst, "config", "BepInEx.cfg")
+    if os.path.isfile(cfg_src) and not os.path.exists(cfg_dst):
+        shutil.copy2(cfg_src, cfg_dst)
+
+    os.makedirs(os.path.join(worker_root, "home", ".config"), exist_ok=True)
+    os.makedirs(os.path.join(worker_root, "home", ".local", "share"), exist_ok=True)
+    os.makedirs(os.path.join(worker_root, "wapi"), exist_ok=True)
+
+    data_src = os.path.join(base_dir, "Overcooked2_Data")
+    for entry in os.listdir(data_src):
+        if entry == "Plugins":
+            continue
+        _ensure_link(os.path.join(data_src, entry), os.path.join(data_dst, entry), hard=False)
+
+    plug_src = os.path.join(data_src, "Plugins", "x86_64")
+    if os.path.isdir(plug_src):
+        for entry in os.listdir(plug_src):
+            if entry in ("steam_settings", "local_save.txt"):
+                continue
+            _ensure_link(
+                os.path.join(plug_src, entry),
+                os.path.join(plug_dst, entry),
+                hard=(entry == "libsteam_api.so"),
+            )
+
+    with open(os.path.join(plug_dst, "local_save.txt"), "w", encoding="utf-8") as f:
+        f.write(f"oc2_save_p{port}\n")
+    with open(os.path.join(ss_dst, "steam_appid.txt"), "w", encoding="utf-8") as f:
+        f.write("728880\n")
+    with open(os.path.join(ss_dst, "disable_networking.txt"), "w", encoding="utf-8") as f:
+        f.write("1\n")
+    with open(os.path.join(ss_dst, "offline.txt"), "w", encoding="utf-8") as f:
+        f.write("1\n")
+
+    return worker_root
+
+
+def _disable_core_dumps() -> None:
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception:
+        pass
+
+
+class OC2NativeRealEnv:
+    """Single headless real Overcooked! 2 (2P Co-op) instance with v4 dynamic skills & observations."""
+
+    def __init__(
+        self,
+        game_dir: str,
+        port: int,
+        port_pool: Optional[DynamicPortPool] = None,
+        scenes: Sequence[str] = MVP_4_SCENES,
+        max_skill_dt: float = 1.0,
+        skill_timescale: float = 2.0,
+        max_steps: int = 360,
+        d4_augment: bool = True,
+        max_rss_mb: float = 1500.0,
+        max_idle_sec: float = 180.0,
+        watchdog_sec: float = 45.0,
+        cpu_core: Optional[int] = None,
+        fake_nprocs: int = 2,
+        first_ep_max_steps: Optional[int] = None,
+        ep_jitter_steps: int = 0,
+        seed: int = 0,
+    ):
+        self.game_dir = os.path.abspath(game_dir)
+        self._port_pool = port_pool
+        self.port = self._port_pool.acquire(preferred=int(port)) if self._port_pool is not None else int(port)
+        self.scenes = list(scenes)
+        self.max_skill_dt = float(max_skill_dt)
+        self.skill_timescale = float(skill_timescale)
+        self.max_steps = int(max_steps)
+        self.first_ep_max_steps = int(first_ep_max_steps) if first_ep_max_steps is not None else int(max_steps)
+        self.ep_jitter_steps = int(ep_jitter_steps)
+        self._cur_ep_max_steps = int(self.first_ep_max_steps)
+        self.d4_augment = bool(d4_augment)
+        self.max_rss_mb = float(max_rss_mb)
+        self.max_idle_sec = float(max_idle_sec)
+        self.watchdog_sec = float(watchdog_sec)
+        self.cpu_core = cpu_core
+        self.fake_nprocs = int(fake_nprocs)
+        self.rng = random.Random(seed)
+
+        self._proc: Optional[subprocess.Popen] = None
+        self._cli: Optional[BridgeClient] = None
+        self._current_scene: Optional[str] = None
+        self._obs_builder: Optional[NativeObsBuilderV4] = None
+        self._last_obs: Optional[List[NativeObsV4]] = None
+        self._sym_id: int = 0
+        self._prev_score: float = 0.0
+        self._prev_ops: Tuple[int, int] = (OP_WAIT, OP_WAIT)
+        self._prev_changed: Tuple[float, float] = (1.0, 1.0)
+        self._prev_reward: float = 0.0
+        self._prev_score_delta: float = 0.0
+        self._step_count: int = 0
+        self._ep_game_dt: float = 0.0
+        self._episode_count: int = 0
+        self._is_stagger_ep: bool = False
+        self._closing: bool = False
+
+    def _rotate_port_if_stuck(self) -> None:
+        if self._port_pool is None:
+            return
+        if _port_open(self.port):
+            old_port = self.port
+            new_port = self._port_pool.acquire(preferred=None)
+            print(f"[NativeEnv v4] Port {old_port} stuck/occupied (zombie) -> rotating cleanly to port {new_port}", flush=True)
+            self.port = new_port
+            # Keep old_port reserved? Release only if closed, else leave marked in-use so no other slot hits it!
+
+    def _spawn_process(self) -> None:
+        self.close(release_port=False)
+        if os.path.exists("/tmp/oc2_stop_all"):
+            raise RuntimeError("/tmp/oc2_stop_all detected — aborting spawn cleanly")
+        self._rotate_port_if_stuck()
+        self._closing = False
+        is_linux = platform.system() == "Linux"
+        env = os.environ.copy()
+        env["OC2BRIDGE_PORT"] = str(self.port)
+        env["OC2BRIDGE_SLIM"] = "1"
+        env["OC2BRIDGE_MAX_IDLE_SEC"] = str(int(self.max_idle_sec))
+        env["OC2BRIDGE_WATCHDOG_SEC"] = str(int(self.watchdog_sec))
+
+        if is_linux:
+            run_dir = _prepare_linux_worker_dir(self.game_dir, self.port)
+            exe = os.path.join(run_dir, "Overcooked2.x86_64")
+            env["HOME"] = os.path.join(run_dir, "home")
+            env["XDG_CONFIG_HOME"] = os.path.join(run_dir, "home", ".config")
+            env["XDG_DATA_HOME"] = os.path.join(run_dir, "home", ".local", "share")
+            env["MONO_SHARED_DIR"] = os.path.join(run_dir, "wapi")
+            env["MONO_DISABLE_SHM"] = "1"
+            env["DOORSTOP_ENABLED"] = "1"
+            env["DOORSTOP_TARGET_ASSEMBLY"] = os.path.join(run_dir, "BepInEx", "core", "BepInEx.Preloader.dll")
+            plugins_x64 = os.path.join(run_dir, "Overcooked2_Data", "Plugins", "x86_64")
+            env["LD_LIBRARY_PATH"] = f"{run_dir}:{plugins_x64}:" + env.get("LD_LIBRARY_PATH", "")
+            preload_libs = [os.path.join(run_dir, "libdoorstop.so")]
+            cpucap_so = os.path.join(run_dir, "liboc2_cpucap.so")
+            if self.fake_nprocs > 0 and os.path.exists(cpucap_so):
+                preload_libs.append(cpucap_so)
+                env["OC2_FAKE_NPROCS"] = str(self.fake_nprocs)
+                env["GC_NPROCS"] = "1"
+            env["LD_PRELOAD"] = ":".join(preload_libs)
+            env["GC_DONT_GC"] = "1"
+            cmd = [exe, "-batchmode", "-nographics", "-logFile", "/dev/null"]
+            if self.cpu_core is not None:
+                cmd = ["taskset", "-c", str(int(self.cpu_core))] + cmd
+            popen_kwargs: Dict[str, Any] = {"preexec_fn": _disable_core_dumps}
+        else:
+            run_dir = self.game_dir
+            exe = os.path.join(self.game_dir, "Overcooked2.exe")
+            cmd = [exe, "-batchmode", "-nographics", "-logFile", "NUL"]
+            popen_kwargs = {}
+
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=run_dir,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **popen_kwargs,
+        )
+        t0 = time.time()
+        while time.time() - t0 < 90.0:
+            if _port_open(self.port):
+                break
+            if self._proc.poll() is not None:
+                raise RuntimeError(f"Overcooked2 exited early (rc={self._proc.returncode}) on port {self.port}")
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"Timeout waiting for OC2StateBridge on port {self.port}")
+
+        time.sleep(0.35)
+        self._cli = BridgeClient(port=self.port, timeout=20.0).connect()
+        if self._closing:
+            self._cli.quit()
+            raise RuntimeError("Env closing during boot")
+        assert self._cli.ping(), f"PING failed on port {self.port}"
+        self._cli.set_config("janitor", 0)
+        self._cli.set_config("clean_interact", 1)
+        self._cli.set_config("skill_timescale", float(self.skill_timescale))
+        self._cli.set_timescale(8.0)
+        self._cli.set_paused(False)
+        self._current_scene = None
+
+    def _ensure_alive(self) -> None:
+        if self._proc is None or self._proc.poll() is not None or self._cli is None:
+            self._spawn_process()
+            return
+        if self.max_rss_mb > 0 and _read_rss_mb(self._proc.pid) > self.max_rss_mb:
+            self._spawn_process()
+
+    def _load_or_reset_scene(self, scene: str, timeout: float = 22.0) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """Load/reset scene using ZERO-PhysX `GET_STATUS` polling until true `round_active == True` (2P Co-op)."""
+        assert self._cli is not None
+        self._cli.set_config("capture_fps", 0)
+        self._cli.set_paused(False)
+        self._cli.set_timescale(8.0)
+
+        st_stat = self._cli.get_status()
+        t_boot = time.time()
+        from_cold_boot = False
+        while st_stat.get("scene") in ("Boot", "Ident", "", None) and time.time() - t_boot < 28.0:
+            from_cold_boot = True
+            time.sleep(0.45)
+            st_stat = self._cli.get_status()
+
+        if st_stat.get("scene") == "StartScreen":
+            from_cold_boot = True
+            time.sleep(1.2)
+            self._cli.engage()
+            time.sleep(2.2)
+            self._cli.setup_2p()
+            time.sleep(0.3)
+            self._current_scene = None
+        elif int(st_stat.get("user_count", 0)) < 2:
+            self._cli.setup_2p()
+
+        eff_timeout = max(timeout, 60.0) if from_cold_boot else timeout
+        same_scene = (self._current_scene == scene)
+        prev_t_el = float(st_stat.get("time_elapsed", -1.0)) if same_scene else -1.0
+
+        if same_scene:
+            self._cli.reset_level()
+            time.sleep(0.85)
+        else:
+            self._cli.load_level(scene)
+            time.sleep(1.00)
+
+        t0 = time.time()
+        last_retry = t0
+        saw_reload = not same_scene
+        last_dbg = ""
+        while time.time() - t0 < eff_timeout:
+            time.sleep(0.30)
+            if self._proc is not None and self._proc.poll() is not None:
+                raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
+            try:
+                st_stat = self._cli.get_status()
+            except Exception as e:
+                if self._proc is not None and self._proc.poll() is not None:
+                    raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}") from e
+                # Cleanly reconnect TCP socket if a cold-boot scene stall timed out the previous read!
+                try:
+                    self._cli.close()
+                except Exception:
+                    pass
+                try:
+                    self._cli = BridgeClient(port=self.port, timeout=20.0).connect()
+                except Exception:
+                    pass
+                continue
+
+            cur_sc = st_stat.get("scene")
+            if cur_sc == "StartScreen" and (time.time() - last_retry) > 4.0:
+                last_retry = time.time()
+                try:
+                    self._cli.engage()
+                    time.sleep(0.5)
+                    self._cli.setup_2p()
+                    time.sleep(0.2)
+                    self._cli.load_level(scene)
+                except Exception:
+                    pass
+                continue
+
+            round_active = bool(st_stat.get("round_active", False))
+            t_el = float(st_stat.get("time_elapsed", -1.0))
+            score = float(st_stat.get("score", 0.0) or 0.0)
+            n_pl = int(st_stat.get("players", 0) or 0)
+            n_users = int(st_stat.get("user_count", 0) or 0)
+
+            if same_scene and not saw_reload:
+                if (
+                    (not round_active)
+                    or (t_el >= 0.0 and (prev_t_el < 0.0 or t_el < prev_t_el - 0.05))
+                    or (prev_t_el <= 0.05 and (time.time() - t0) >= 0.45 and cur_sc == scene and round_active)
+                ):
+                    saw_reload = True
+
+            last_dbg = (
+                f"cur={cur_sc} active={round_active} flow={st_stat.get('flow_in_round')} "
+                f"mp={st_stat.get('main_paused')} pl={n_pl} u={n_users} t_el={t_el:.2f} sc={score:.0f} saw={saw_reload}"
+            )
+            if saw_reload and cur_sc == scene and round_active and n_pl >= 2 and t_el < 12.0 and score == 0.0:
+                self._cli.set_paused(True)
+                self._cli.set_headless(True)
+                self._cli.set_mode("drive")
+                self._cli.set_paused(True)
+                # 1 tiny 0.12s warmup tick at 25Hz so initial orders/utensils are 100% settled!
+                st_v4 = self._cli.step_skill_2p(OP_WAIT, 0, 0.0, 0.0, OP_WAIT, 0, 0.0, 0.0, 0.12)
+                li_json = self._cli.get_level_info_fresh()
+                self._current_scene = scene
+                return st_v4, li_json
+
+        raise RuntimeError(f"Timeout loading/resetting {scene} on port {self.port} ({last_dbg})")
+
+    def reset(self, scene: Optional[str] = None, sym_id: Optional[int] = None) -> List[NativeObsV4]:
+        target_scene = scene or self.rng.choice(self.scenes)
+        for attempt in range(5):
+            try:
+                self._ensure_alive()
+                st, li_json = self._load_or_reset_scene(target_scene)
+                break
+            except Exception as e:
+                print(f"[NativeEnv v4 port={self.port}] reset attempt {attempt + 1} ({self._current_scene} -> {target_scene}) failed: {e}", flush=True)
+                if attempt == 4:
+                    raise
+                self._spawn_process()
+
+        self._obs_builder = NativeObsBuilderV4(li_json)
+        self._sym_id = int(sym_id) if sym_id is not None else (self.rng.randint(0, 7) if self.d4_augment else 0)
+        rnd = st.get("round") or {}
+        self._prev_score = float(rnd.get("score", 0.0) or 0.0)
+        self._prev_ops = (OP_WAIT, OP_WAIT)
+        self._prev_changed = (1.0, 1.0)
+        self._prev_reward = 0.0
+        self._prev_score_delta = 0.0
+        self._step_count = 0
+        self._ep_game_dt = 0.0
+        self._episode_count += 1
+
+        if self._episode_count == 1 and self.first_ep_max_steps < self.max_steps:
+            self._cur_ep_max_steps = self.first_ep_max_steps
+            self._is_stagger_ep = True
+        else:
+            self._is_stagger_ep = False
+            if self.ep_jitter_steps > 0:
+                self._cur_ep_max_steps = max(
+                    120, self.max_steps + self.rng.randint(-self.ep_jitter_steps, self.ep_jitter_steps)
+                )
+            else:
+                self._cur_ep_max_steps = self.max_steps
+
+        self._last_obs = self._obs_builder.build_pair(
+            st, self._prev_ops, self._prev_changed, 0.0, 0.0, self._sym_id
+        )
+        return self._last_obs
+
+    def step(self, actions: Sequence[int]) -> Tuple[List[NativeObsV4], float, bool, bool, Dict[str, Any]]:
+        assert self._cli is not None and self._obs_builder is not None and self._last_obs is not None
+        a0, a1 = int(actions[0]), int(actions[1])
+        op0, tid0, dx0, dz0 = decode_skill_action(a0, self._last_obs[0].entity_ids, self._sym_id)
+        op1, tid1, dx1, dz1 = decode_skill_action(a1, self._last_obs[1].entity_ids, self._sym_id)
+
+        st = self._cli.step_skill_2p(
+            op0, tid0, dx0, dz0,
+            op1, tid1, dx1, dz1,
+            max_dt=self.max_skill_dt,
+        )
+        self._step_count += 1
+        meta = st.get("skill_meta") or {}
+        dt_used = float(meta.get("dt", 0.20) or 0.20)
+        self._ep_game_dt += dt_used
+        chefs_meta = meta.get("chefs") or []
+        chg0 = 1.0 if (len(chefs_meta) > 0 and chefs_meta[0].get("changed", True)) else 0.0
+        chg1 = 1.0 if (len(chefs_meta) > 1 and chefs_meta[1].get("changed", True)) else 0.0
+
+        rnd = st.get("round") or {}
+        score = float(rnd.get("score", 0.0) or 0.0)
+        d_score = score - self._prev_score
+        self._prev_score = score
+
+        # 100% Pure Real Game Score Reward (ZERO shaping!)
+        reward = d_score / 20.0
+        self._prev_ops = (op0, op1)
+        self._prev_changed = (chg0, chg1)
+        self._prev_reward = reward
+        self._prev_score_delta = d_score
+
+        raw_trem = rnd.get("time_remaining")
+        t_rem = float(raw_trem) if (raw_trem is not None and float(raw_trem) >= 0.0) else 999.0
+        round_active = bool(st.get("round_active", st.get("in_round", False)))
+
+        # Strict terminated (true round over) vs truncated (artificial step cap)!
+        terminated = (not round_active) or (self._step_count >= 5 and t_rem <= 0.05)
+        truncated = (not terminated) and (self._step_count >= self._cur_ep_max_steps)
+
+        obs_pair = self._obs_builder.build_pair(
+            st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id
+        )
+        self._last_obs = obs_pair
+        info = {
+            "scene": self._current_scene or "",
+            "score": score,
+            "deliveries": int(rnd.get("deliveries", 0) or 0),
+            "combo": int(rnd.get("combo", 0) or 0),
+            "time_remaining": t_rem,
+            "fires": len(st.get("fires") or []),
+            "step": self._step_count,
+            "dt_used": dt_used,
+            "ep_game_dt": self._ep_game_dt,
+            "user_count": int(st.get("user_count", 0) or 0),
+            "ops": (op0, op1),
+            "changed": (chg0, chg1),
+            "is_stagger_ep": self._is_stagger_ep,
+            "skill_statuses": [c.get("status", "") for c in chefs_meta],
+        }
+        return obs_pair, reward, terminated, truncated, info
+
+    def close(self, release_port: bool = True) -> None:
+        self._closing = True
+        if self._cli is not None:
+            try:
+                self._cli.quit()
+            except Exception:
+                pass
+            try:
+                self._cli.close()
+            except Exception:
+                pass
+            self._cli = None
+        else:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.4) as s:
+                    s.sendall(b"QUIT\n")
+            except OSError:
+                pass
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=3.5)
+            except Exception:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+            self._proc = None
+        t_w = time.time()
+        while _port_open(self.port) and time.time() - t_w < 3.0:
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.25) as s:
+                    s.sendall(b"QUIT\n")
+            except OSError:
+                pass
+            time.sleep(0.15)
+        if release_port and self._port_pool is not None and not _port_open(self.port):
+            self._port_pool.release(self.port)
+
+
+class ParallelNativeRealVecEnv:
+    """Fault-isolated N-instance headless Overcooked! 2 (2P Co-op) vectorized environment.
+
+    Critical v4 correctness guarantees:
+      - Dynamic port pool (8800..9600): deadlocked seccomp ports NEVER kill sibling workers!
+      - Returns pre-reset `terminal_curiosity_state` and `final_obs` on done steps so GAE
+        truncation bootstrapping and RND/NGU episodic novelty have ZERO cross-episode leakage!
+    """
+
+    def __init__(
+        self,
+        game_dir: str,
+        num_envs: int,
+        base_port: int = 8800,
+        port_max: int = 9600,
+        scenes: Sequence[str] = MVP_4_SCENES,
+        max_skill_dt: float = 1.0,
+        skill_timescale: float = 2.0,
+        max_steps: int = 360,
+        d4_augment: bool = True,
+        max_rss_mb: float = 1500.0,
+        pin_cores: bool = False,
+        fake_nprocs: int = 2,
+        stagger_episodes: bool = True,
+        seed: int = 42,
+    ):
+        self.num_envs = int(num_envs)
+        self.scenes = list(scenes)
+        self.port_pool = DynamicPortPool(port_min=base_port, port_max=port_max)
+        self.envs: List[OC2NativeRealEnv] = []
+        n_cpus = os.cpu_count() or 64
+        for i in range(self.num_envs):
+            core = (i % n_cpus) if (pin_cores and platform.system() == "Linux") else None
+            if stagger_episodes and self.num_envs > 1:
+                first_max = max(120, int(max_steps * (i + 1) / self.num_envs))
+                rss_cap = max_rss_mb * (0.86 + 0.24 * (i / max(self.num_envs - 1, 1))) if max_rss_mb > 0 else 0.0
+                jitter = 12
+            else:
+                first_max = max_steps
+                rss_cap = max_rss_mb
+                jitter = 0
+            self.envs.append(
+                OC2NativeRealEnv(
+                    game_dir=game_dir,
+                    port=base_port + i,
+                    port_pool=self.port_pool,
+                    scenes=self.scenes,
+                    max_skill_dt=max_skill_dt,
+                    skill_timescale=skill_timescale,
+                    max_steps=max_steps,
+                    d4_augment=d4_augment,
+                    max_rss_mb=rss_cap,
+                    cpu_core=core,
+                    fake_nprocs=fake_nprocs,
+                    first_ep_max_steps=first_max,
+                    ep_jitter_steps=jitter,
+                    seed=seed + i * 97,
+                )
+            )
+        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=self.num_envs)
+        self._sampler_lock = threading.Lock()
+
+    @staticmethod
+    def pack_obs(obs_pairs: List[List[NativeObsV4]]) -> Dict[str, np.ndarray]:
+        E = len(obs_pairs)
+        ego = np.zeros((E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
+        ent = np.zeros((E, 2, MAX_ENT, D_ENT), dtype=np.float32)
+        emask = np.zeros((E, 2, MAX_ENT), dtype=bool)
+        gvec = np.zeros((E, 2, D_GLOB), dtype=np.float32)
+        amask = np.zeros((E, 2, MAX_ACTIONS), dtype=bool)
+        cstate = np.zeros((E, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+        for i, pair in enumerate(obs_pairs):
+            for p in range(2):
+                ego[i, p] = pair[p].ego_grid
+                ent[i, p] = pair[p].entities
+                emask[i, p] = pair[p].entity_mask
+                gvec[i, p] = pair[p].globals_vec
+                amask[i, p] = pair[p].action_mask
+            cstate[i] = pair[0].curiosity_state
+        return {
+            "ego_grid": ego,
+            "entities": ent,
+            "entity_mask": emask,
+            "globals_vec": gvec,
+            "action_mask": amask,
+            "curiosity_state": cstate,
+        }
+
+    def reset(self, scene_list: Optional[Sequence[Optional[str]]] = None) -> Dict[str, np.ndarray]:
+        boot_sem = threading.Semaphore(8)
+
+        def _reset_i(i: int) -> List[NativeObsV4]:
+            sc = scene_list[i] if (scene_list is not None and i < len(scene_list)) else None
+            if self.envs[i]._proc is None:
+                with boot_sem:
+                    time.sleep(0.15 * (i % 8))
+                    return self.envs[i].reset(scene=sc)
+            return self.envs[i].reset(scene=sc)
+
+        futs = [self._pool.submit(_reset_i, i) for i in range(self.num_envs)]
+        obs_pairs = [f.result() for f in futs]
+        return self.pack_obs(obs_pairs)
+
+    def step(
+        self,
+        actions: np.ndarray,
+        next_scenes: Optional[Sequence[Optional[str]]] = None,
+        scene_sampler: Optional[Callable[[], str]] = None,
+    ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, List[Dict[str, Any]]]:
+        def _pick_scene(i: int) -> Optional[str]:
+            if next_scenes is not None and i < len(next_scenes) and next_scenes[i] is not None:
+                return next_scenes[i]
+            if scene_sampler is not None:
+                with self._sampler_lock:
+                    return scene_sampler()
+            return None
+
+        def _step_i(i: int):
+            try:
+                obs_p, r, term, trunc, info = self.envs[i].step((int(actions[i, 0]), int(actions[i, 1])))
+            except Exception as e:
+                # Single-slot fault isolation: rotate port & recover cleanly without crashing siblings!
+                prev_obs = self.envs[i]._last_obs
+                info = {
+                    "scene": self.envs[i]._current_scene or "",
+                    "score": self.envs[i]._prev_score,
+                    "deliveries": 0,
+                    "dt_used": 0.0,
+                    "error": str(e),
+                    "is_stagger_ep": True,  # do not pollute PLR on crash
+                    "terminal_curiosity_state": prev_obs[0].curiosity_state.copy() if prev_obs else np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32),
+                    "final_obs": prev_obs,
+                }
+                sc = _pick_scene(i)
+                obs_p = self.envs[i].reset(scene=sc)
+                return obs_p, 0.0, False, True, info
+
+            info["terminal_curiosity_state"] = obs_p[0].curiosity_state.copy()
+            if term or trunc:
+                info["episode_score"] = info["score"]
+                info["episode_deliveries"] = info["deliveries"]
+                info["final_obs"] = obs_p  # pre-reset terminal obs for exact truncated bootstrap!
+                sc = _pick_scene(i)
+                obs_p = self.envs[i].reset(scene=sc)
+            return obs_p, r, term, trunc, info
+
+        futs = [self._pool.submit(_step_i, i) for i in range(self.num_envs)]
+        out = [f.result() for f in futs]
+        obs_pairs = [x[0] for x in out]
+        rewards = np.array([x[1] for x in out], dtype=np.float32)
+        terms = np.array([x[2] for x in out], dtype=bool)
+        truncs = np.array([x[3] for x in out], dtype=bool)
+        infos = [x[4] for x in out]
+        return self.pack_obs(obs_pairs), rewards, terms, truncs, infos
+
+    def get_final_obs_batch(
+        self, trunc_idxs: Sequence[int], infos: Sequence[Dict[str, Any]]
+    ) -> Optional[Dict[str, np.ndarray]]:
+        valid = [infos[i]["final_obs"] for i in trunc_idxs if infos[i].get("final_obs") is not None]
+        if not valid:
+            return None
+        return self.pack_obs(valid)
+
+    def get_total_rss_mb(self) -> float:
+        return float(sum(_read_rss_mb(e._proc.pid) for e in self.envs if e._proc is not None))
+
+    def close(self) -> None:
+        futs = [self._pool.submit(e.close) for e in self.envs]
+        for f in futs:
+            try:
+                f.result(timeout=6.0)
+            except Exception:
+                pass
+        self._pool.shutdown(wait=False)
+
+
+def _shm_layout(E: int) -> Tuple[int, Dict[str, Tuple[int, Tuple[int, ...], Any]]]:
+    """Compute 8-byte-aligned SharedMemory layout for zero-copy multi-process v4 observations."""
+    specs = [
+        ("ego_grid", (E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float32),
+        ("entities", (E, 2, MAX_ENT, D_ENT), np.float32),
+        ("entity_mask", (E, 2, MAX_ENT), np.bool_),
+        ("globals_vec", (E, 2, D_GLOB), np.float32),
+        ("action_mask", (E, 2, MAX_ACTIONS), np.bool_),
+        ("curiosity_state", (E, NATIVE_CURIOSITY_DIM), np.float32),
+        ("term_curiosity", (E, NATIVE_CURIOSITY_DIM), np.float32),
+        ("final_ego_grid", (E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), np.float32),
+        ("final_entities", (E, 2, MAX_ENT, D_ENT), np.float32),
+        ("final_entity_mask", (E, 2, MAX_ENT), np.bool_),
+        ("final_globals_vec", (E, 2, D_GLOB), np.float32),
+    ]
+    layout: Dict[str, Tuple[int, Tuple[int, ...], Any]] = {}
+    off = 0
+    for name, shape, dtype in specs:
+        off = (off + 7) & ~7
+        nbytes = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        layout[name] = (off, shape, dtype)
+        off += nbytes
+    return max(off, 64), layout
+
+
+def _attach_shm_views(buf: memoryview, layout: Dict[str, Tuple[int, Tuple[int, ...], Any]]) -> Dict[str, np.ndarray]:
+    views: Dict[str, np.ndarray] = {}
+    for name, (off, shape, dtype) in layout.items():
+        views[name] = np.ndarray(shape, dtype=dtype, buffer=buf, offset=off)
+    return views
+
+
+def _shard_worker_main(
+    conn,
+    shm_name: str,
+    total_envs: int,
+    s0: int,
+    s1: int,
+    shard_idx: int,
+    env_kwargs: Dict[str, Any],
+) -> None:
+    """Independent OS process owning a slice [s0:s1] of Unity instances (ZERO Python GIL contention!)."""
+    shm = shared_memory.SharedMemory(name=shm_name)
+    _, layout = _shm_layout(total_envs)
+    views = _attach_shm_views(shm.buf, layout)
+    local_n = s1 - s0
+
+    port_pool = DynamicPortPool(port_min=env_kwargs["port_min"], port_max=env_kwargs["port_max"])
+    envs: List[OC2NativeRealEnv] = []
+    for loc_i in range(local_n):
+        g_i = s0 + loc_i
+        stagger = bool(env_kwargs["stagger_episodes"])
+        max_steps = int(env_kwargs["max_steps"])
+        max_rss = float(env_kwargs["max_rss_mb"])
+        if stagger and total_envs > 1:
+            first_max = max(120, int(max_steps * (g_i + 1) / total_envs))
+            rss_cap = max_rss * (0.86 + 0.24 * (g_i / max(total_envs - 1, 1))) if max_rss > 0 else 0.0
+            jitter = 12
+        else:
+            first_max = max_steps
+            rss_cap = max_rss
+            jitter = 0
+        envs.append(
+            OC2NativeRealEnv(
+                game_dir=env_kwargs["game_dir"],
+                port=env_kwargs["port_min"] + loc_i,
+                port_pool=port_pool,
+                scenes=env_kwargs["scenes"],
+                max_skill_dt=env_kwargs["max_skill_dt"],
+                skill_timescale=env_kwargs["skill_timescale"],
+                max_steps=max_steps,
+                d4_augment=env_kwargs["d4_augment"],
+                max_rss_mb=rss_cap,
+                cpu_core=None,
+                fake_nprocs=env_kwargs["fake_nprocs"],
+                first_ep_max_steps=first_max,
+                ep_jitter_steps=jitter,
+                seed=int(env_kwargs["seed"]) + g_i * 97,
+            )
+        )
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, local_n))
+
+    def _write_obs(g_i: int, pair: List[NativeObsV4]) -> None:
+        for p in range(2):
+            views["ego_grid"][g_i, p] = pair[p].ego_grid
+            views["entities"][g_i, p] = pair[p].entities
+            views["entity_mask"][g_i, p] = pair[p].entity_mask
+            views["globals_vec"][g_i, p] = pair[p].globals_vec
+            views["action_mask"][g_i, p] = pair[p].action_mask
+        views["curiosity_state"][g_i] = pair[0].curiosity_state
+
+    def _write_final(g_i: int, pair: List[NativeObsV4]) -> None:
+        for p in range(2):
+            views["final_ego_grid"][g_i, p] = pair[p].ego_grid
+            views["final_entities"][g_i, p] = pair[p].entities
+            views["final_entity_mask"][g_i, p] = pair[p].entity_mask
+            views["final_globals_vec"][g_i, p] = pair[p].globals_vec
+
+    try:
+        while True:
+            msg = conn.recv()
+            cmd = msg[0]
+            if cmd == "RESET":
+                scene_slice = msg[1]
+                # Gentle stagger across shards & local slots to prevent 48-way Mono cold-boot stampede
+                boot_sem = threading.Semaphore(2)
+
+                def _reset_loc(loc_i: int) -> None:
+                    sc = scene_slice[loc_i] if scene_slice is not None else None
+                    if envs[loc_i]._proc is None:
+                        with boot_sem:
+                            time.sleep(0.18 * (shard_idx % 6) + 0.12 * loc_i)
+                            pair = envs[loc_i].reset(scene=sc)
+                    else:
+                        pair = envs[loc_i].reset(scene=sc)
+                    _write_obs(s0 + loc_i, pair)
+
+                futs = [pool.submit(_reset_loc, li) for li in range(local_n)]
+                for f in futs:
+                    f.result()
+                rss_mb = float(sum(_read_rss_mb(e._proc.pid) for e in envs if e._proc is not None))
+                conn.send(("OK", rss_mb))
+
+            elif cmd == "STEP":
+                acts_slice = msg[1]      # (local_n, 2) int64
+                cand_scenes = msg[2]     # List[Optional[str]] len local_n
+
+                def _step_loc(loc_i: int):
+                    g_i = s0 + loc_i
+                    try:
+                        obs_p, r, term, trunc, info = envs[loc_i].step((int(acts_slice[loc_i, 0]), int(acts_slice[loc_i, 1])))
+                    except Exception as e:
+                        prev_obs = envs[loc_i]._last_obs
+                        if prev_obs is not None:
+                            views["term_curiosity"][g_i] = prev_obs[0].curiosity_state
+                            _write_final(g_i, prev_obs)
+                        else:
+                            views["term_curiosity"][g_i].fill(0.0)
+                        light_info = {
+                            "scene": envs[loc_i]._current_scene or "",
+                            "score": envs[loc_i]._prev_score,
+                            "deliveries": 0,
+                            "dt_used": 0.0,
+                            "error": str(e),
+                            "is_stagger_ep": True,
+                            "has_final_obs": prev_obs is not None,
+                        }
+                        sc = cand_scenes[loc_i] if cand_scenes is not None else None
+                        obs_p = envs[loc_i].reset(scene=sc)
+                        _write_obs(g_i, obs_p)
+                        return 0.0, False, True, light_info
+
+                    views["term_curiosity"][g_i] = obs_p[0].curiosity_state
+                    light_info = {
+                        "scene": info["scene"],
+                        "score": info["score"],
+                        "deliveries": info["deliveries"],
+                        "dt_used": info["dt_used"],
+                        "ops": info["ops"],
+                        "changed": info["changed"],
+                        "is_stagger_ep": info["is_stagger_ep"],
+                        "has_final_obs": False,
+                    }
+                    if term or trunc:
+                        light_info["episode_score"] = info["score"]
+                        light_info["episode_deliveries"] = info["deliveries"]
+                        if trunc:
+                            _write_final(g_i, obs_p)
+                            light_info["has_final_obs"] = True
+                        sc = cand_scenes[loc_i] if cand_scenes is not None else None
+                        obs_p = envs[loc_i].reset(scene=sc)
+                    _write_obs(g_i, obs_p)
+                    return float(r), bool(term), bool(trunc), light_info
+
+                futs = [pool.submit(_step_loc, li) for li in range(local_n)]
+                res = [f.result() for f in futs]
+                rss_mb = float(sum(_read_rss_mb(e._proc.pid) for e in envs if e._proc is not None))
+                conn.send(("OK", res, rss_mb))
+
+            elif cmd == "CLOSE":
+                break
+    except EOFError:
+        pass
+    finally:
+        futs = [pool.submit(e.close) for e in envs]
+        for f in futs:
+            try:
+                f.result(timeout=6.0)
+            except Exception:
+                pass
+        pool.shutdown(wait=False)
+        try:
+            shm.close()
+        except Exception:
+            pass
+        try:
+            conn.send(("CLOSED",))
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+class ShardedSubprocNativeVecEnv:
+    """Zero-GIL, Zero-Copy SharedMemory Multi-Process VecEnv for 16–64 Real Headless Unity Instances.
+
+    Eliminates the 117ms/step Python GIL bottleneck by running `num_proc_shards` independent OS worker
+    processes (each owning 3–5 Unity instances) that parse JSON and build `NativeObsV4` tensors in true
+    parallel and write straight into a single pre-allocated SharedMemory buffer.
+    """
+
+    def __init__(
+        self,
+        game_dir: str,
+        num_envs: int,
+        base_port: int = 8810,
+        port_max: int = 9600,
+        scenes: Sequence[str] = MVP_4_SCENES,
+        max_skill_dt: float = 1.0,
+        skill_timescale: float = 2.0,
+        max_steps: int = 360,
+        d4_augment: bool = True,
+        max_rss_mb: float = 1500.0,
+        pin_cores: bool = False,
+        fake_nprocs: int = 2,
+        stagger_episodes: bool = True,
+        num_proc_shards: int = 0,
+        seed: int = 42,
+    ):
+        self.num_envs = int(num_envs)
+        self.scenes = list(scenes)
+        if num_proc_shards <= 0:
+            # Target ~3–4 Unity envs per Python process (e.g. 48 envs -> 12 processes, 24 envs -> 8 processes)
+            num_proc_shards = max(1, min(self.num_envs, (self.num_envs + 3) // 4))
+        self.num_shards = min(int(num_proc_shards), self.num_envs)
+
+        nbytes, self._layout = _shm_layout(self.num_envs)
+        self._shm = shared_memory.SharedMemory(create=True, size=nbytes)
+        self._views = _attach_shm_views(self._shm.buf, self._layout)
+        self._obs_dict = {
+            "ego_grid": self._views["ego_grid"],
+            "entities": self._views["entities"],
+            "entity_mask": self._views["entity_mask"],
+            "globals_vec": self._views["globals_vec"],
+            "action_mask": self._views["action_mask"],
+            "curiosity_state": self._views["curiosity_state"],
+        }
+        self._total_rss_mb: float = 0.0
+        self._closed: bool = False
+
+        ctx = mp.get_context("spawn")
+        self._conns: List[Any] = []
+        self._procs: List[Any] = []
+        self._slices: List[Tuple[int, int]] = []
+
+        total_ports = max(self.num_envs * 2, int(port_max) - int(base_port) + 1)
+        port_stride = max(4, total_ports // self.num_shards)
+
+        cursor = 0
+        for s_idx in range(self.num_shards):
+            rem_envs = self.num_envs - cursor
+            rem_shards = self.num_shards - s_idx
+            cnt = (rem_envs + rem_shards - 1) // rem_shards
+            s0, s1 = cursor, cursor + cnt
+            cursor = s1
+            self._slices.append((s0, s1))
+
+            p_min = int(base_port) + s_idx * port_stride
+            p_max = int(port_max) if (s_idx == self.num_shards - 1) else (p_min + port_stride - 1)
+            parent_conn, child_conn = ctx.Pipe(duplex=True)
+            env_kw = {
+                "game_dir": os.path.abspath(game_dir),
+                "port_min": p_min,
+                "port_max": p_max,
+                "scenes": self.scenes,
+                "max_skill_dt": float(max_skill_dt),
+                "skill_timescale": float(skill_timescale),
+                "max_steps": int(max_steps),
+                "d4_augment": bool(d4_augment),
+                "max_rss_mb": float(max_rss_mb),
+                "fake_nprocs": int(fake_nprocs),
+                "stagger_episodes": bool(stagger_episodes),
+                "seed": int(seed),
+            }
+            p = ctx.Process(
+                target=_shard_worker_main,
+                args=(child_conn, self._shm.name, self.num_envs, s0, s1, s_idx, env_kw),
+                daemon=False,
+            )
+            p.start()
+            child_conn.close()
+            self._conns.append(parent_conn)
+            self._procs.append(p)
+
+    def reset(self, scene_list: Optional[Sequence[Optional[str]]] = None) -> Dict[str, np.ndarray]:
+        for s_idx, (s0, s1) in enumerate(self._slices):
+            sc_slice = list(scene_list[s0:s1]) if scene_list is not None else None
+            self._conns[s_idx].send(("RESET", sc_slice))
+        rss = 0.0
+        for s_idx in range(self.num_shards):
+            tag, shard_rss = self._conns[s_idx].recv()
+            assert tag == "OK"
+            rss += float(shard_rss)
+        self._total_rss_mb = rss
+        return self._obs_dict
+
+    def step(
+        self,
+        actions: np.ndarray,
+        next_scenes: Optional[Sequence[Optional[str]]] = None,
+        scene_sampler: Optional[Callable[[], str]] = None,
+    ) -> Tuple[Dict[str, np.ndarray], np.ndarray, np.ndarray, np.ndarray, List[Dict[str, Any]]]:
+        cand_all: Optional[List[Optional[str]]] = None
+        if next_scenes is not None:
+            cand_all = [next_scenes[i] if i < len(next_scenes) else None for i in range(self.num_envs)]
+        elif scene_sampler is not None:
+            cand_all = [scene_sampler() for _ in range(self.num_envs)]
+
+        for s_idx, (s0, s1) in enumerate(self._slices):
+            cs = cand_all[s0:s1] if cand_all is not None else None
+            self._conns[s_idx].send(("STEP", np.asarray(actions[s0:s1], dtype=np.int64), cs))
+
+        rewards = np.zeros(self.num_envs, dtype=np.float32)
+        terms = np.zeros(self.num_envs, dtype=bool)
+        truncs = np.zeros(self.num_envs, dtype=bool)
+        infos: List[Dict[str, Any]] = [{} for _ in range(self.num_envs)]
+        rss = 0.0
+        term_cs = self._views["term_curiosity"]
+
+        for s_idx, (s0, s1) in enumerate(self._slices):
+            tag, res, shard_rss = self._conns[s_idx].recv()
+            assert tag == "OK"
+            rss += float(shard_rss)
+            for loc_i, (r, tm, tr, inf) in enumerate(res):
+                g_i = s0 + loc_i
+                rewards[g_i] = r
+                terms[g_i] = tm
+                truncs[g_i] = tr
+                inf["terminal_curiosity_state"] = term_cs[g_i].copy()
+                infos[g_i] = inf
+
+        self._total_rss_mb = rss
+        return self._obs_dict, rewards, terms, truncs, infos
+
+    def get_final_obs_batch(
+        self, trunc_idxs: Sequence[int], infos: Sequence[Dict[str, Any]]
+    ) -> Optional[Dict[str, np.ndarray]]:
+        valid = [int(i) for i in trunc_idxs if infos[int(i)].get("has_final_obs", False)]
+        if not valid:
+            return None
+        idx_arr = np.asarray(valid, dtype=np.int64)
+        return {
+            "ego_grid": self._views["final_ego_grid"][idx_arr].copy(),
+            "entities": self._views["final_entities"][idx_arr].copy(),
+            "entity_mask": self._views["final_entity_mask"][idx_arr].copy(),
+            "globals_vec": self._views["final_globals_vec"][idx_arr].copy(),
+        }
+
+    def get_total_rss_mb(self) -> float:
+        return float(self._total_rss_mb)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for c in self._conns:
+            try:
+                c.send(("CLOSE",))
+            except Exception:
+                pass
+        for c in self._conns:
+            try:
+                if c.poll(8.0):
+                    c.recv()
+            except Exception:
+                pass
+            try:
+                c.close()
+            except Exception:
+                pass
+        for p in self._procs:
+            try:
+                p.join(timeout=8.0)
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=2.0)
+            except Exception:
+                pass
+        try:
+            self._shm.close()
+        except Exception:
+            pass
+        try:
+            self._shm.unlink()
+        except Exception:
+            pass
+
+
+def make_native_vec_env(
+    game_dir: str,
+    num_envs: int,
+    base_port: int = 8810,
+    port_max: int = 9600,
+    scenes: Sequence[str] = MVP_4_SCENES,
+    max_skill_dt: float = 1.0,
+    skill_timescale: float = 2.0,
+    max_steps: int = 360,
+    d4_augment: bool = True,
+    max_rss_mb: float = 1500.0,
+    pin_cores: bool = False,
+    fake_nprocs: int = 2,
+    stagger_episodes: bool = True,
+    use_subproc: bool = True,
+    num_proc_shards: int = 0,
+    seed: int = 42,
+):
+    """Create ShardedSubprocNativeVecEnv (zero-GIL) for >=4 envs, else in-process ParallelNativeRealVecEnv."""
+    if use_subproc and int(num_envs) >= 4:
+        return ShardedSubprocNativeVecEnv(
+            game_dir=game_dir,
+            num_envs=num_envs,
+            base_port=base_port,
+            port_max=port_max,
+            scenes=scenes,
+            max_skill_dt=max_skill_dt,
+            skill_timescale=skill_timescale,
+            max_steps=max_steps,
+            d4_augment=d4_augment,
+            max_rss_mb=max_rss_mb,
+            pin_cores=pin_cores,
+            fake_nprocs=fake_nprocs,
+            stagger_episodes=stagger_episodes,
+            num_proc_shards=num_proc_shards,
+            seed=seed,
+        )
+    return ParallelNativeRealVecEnv(
+        game_dir=game_dir,
+        num_envs=num_envs,
+        base_port=base_port,
+        port_max=port_max,
+        scenes=scenes,
+        max_skill_dt=max_skill_dt,
+        skill_timescale=skill_timescale,
+        max_steps=max_steps,
+        d4_augment=d4_augment,
+        max_rss_mb=max_rss_mb,
+        pin_cores=pin_cores,
+        fake_nprocs=fake_nprocs,
+        stagger_episodes=stagger_episodes,
+        seed=seed,
+    )

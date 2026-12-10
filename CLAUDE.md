@@ -1,47 +1,65 @@
-# CLAUDE.md — 项目运行手册
+# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.1 生产主线）
 
-## 目标
-RL 在 Overcooked! 2 寿司关(s_sushi_1_4,campaign 1-4)拿极高分(世界纪录 2136,前五 ~1900),之后泛化到其他关卡。
+> **最后更新**：2026-12-10（对齐 v4.1 模块化文档体系；旧版 Windows `src/bridge/` 与 Python 模拟器 `ECSFastSim` 已退役）
 
-## 架构
-- `mod/OC2StateBridge/` — BepInEx 5 插件(Unity 2017.4 Mono, net35),每帧采集状态、TCP 服务(127.0.0.1,端口由 `OC2BRIDGE_PORT` 环境变量决定,默认 8765)、注入输入、语义动作(INTERACT/THROW)、关卡控制(RESET/LOADLEVEL/TIMESCALE/SETPOS)。`dotnet build -c Release` 自动部署到**原安装目录**的 plugins;实例 2 要手动 copy dll。
-- `src/bridge/` — Python 侧:`state_client.py`(TCP 客户端)、`encoder.py`(观测编码)、`env.py`(gym 壳:lifecycle/step/边界检测)、`reward.py`(reward shaping,权重全在 `REWARD_WEIGHTS`)、`nav.py`(菜谱路由)、`level_config.py`(关卡坐标)、`ppo_train.py`(训练入口)、`bc_train.py`(BC 预训练,BCPolicy 被 PPO 复用)。
-- `docs/REAL_GAME_RL_STATUS.md` — 详细状态文档;`work/` — 探针(probes/)、测试(tests/)、日志(logs/)、工具(tb_trend.py)。
+---
 
-## 双实例并行 RL(关键,踩坑都解决了)
-1. 实例 2 是完整拷贝 `E:\SteamLibrary\steamapps\common\Overcooked2_inst2\`;**两个目录都必须有 `steam_appid.txt`(内容 728880)**,否则 Steam 把拷贝重定向回原安装 / 拒绝第二个进程。
-2. 端口 8766 被 Cursor 占用 → 实例 2 用 **8767**。
-3. 启动顺序(先 2 后 1,PowerShell):
-   ```powershell
-   $env:OC2BRIDGE_PORT='8767'; Start-Process "E:\...\Overcooked2_inst2\Overcooked2.exe" -WorkingDirectory "E:\...\Overcooked2_inst2"; Remove-Item Env:OC2BRIDGE_PORT
-   # 必须等 8767 LISTENING 再起实例 1!间隔太短 Steam 仍会把实例 2 重定向到原路径
-   # (两个 Overcooked2 进程同路径 = 失败了,全杀重来)
-   Start-Process "E:\...\Overcooked! 2\Overcooked2.exe" -WorkingDirectory "E:\...\Overcooked! 2"
-   ```
-   不要用 ProcessStartInfo UseShellExecute=$false(游戏立刻 exit 53)。
-4. 重启训练:
-   ```powershell
-   # 先快照!checkpoint 文件名跨 run 碰撞,按 LastWriteTime 取最新
-   Copy-Item (最新 ppo_sushi_*.pt) checkpoints\ppo_sushi_runN_end.pt
-   python -u src/bridge/ppo_train.py --ports 8765 8767 --resume checkpoints\ppo_sushi_runN_end.pt --timescale 3 --decision-hz 5 --total-steps 1000000 *>&1 | Tee-Object work/logs/runM.log
-   ```
-   `-u` 必须(否则管道块缓冲,日志几小时看不到)。
+## 1. 权威文档索引（先读文档，再动代码）
 
-## 探针/调试教训(血泪)
-- 探针第一步必须 `send_action(player=p, move=(0,0))` 零化**两个**玩家的移动输入——注入的移动输入会永久残留。
-- **探针必须 `set_mode("drive")`**——没有 drive 模式,move/use 注入被完全忽略(传送和语义事件照常,极具迷惑性:切菜静默无进度、fwd 永远不变)。
-- 拾取动画 ~1s:INTERACT 后**至少等 1.3s 再传送**,否则动画被取消、物品被弹飞(切好的黄瓜飞了 7m)。
-- 3x timescale 下一回合 ~70 wall 秒;探针跨回合边界会拿到 no-player/WorldMap。
-- 箱子身份(fetch 实测):(8.4,-2.4)=米饭、(8.4,-1.2)=海带、(13.2,-2.4)=黄瓜、**(13.2,-1.2)=鱼**(长期误标为灭火器——灭火器是 (14.4,-2.4) 的散件)。
-- 上菜口 (15,-12) 正对北站位 (15.0,-10.9) INTERACT 即交付(实测 +63 分);站偏会被 plate_return (13.2,-12) 抢先。
-- 盘子站 (15,-12) 就是上菜口;切菜板在 (15.6,-2.4)/(20.4,-2.4)。
-- 订单只有 Sushi_Cucumber 和 Sushi_Fish——都需要米饭+海带+切好的料,**不切菜永远 0 分**。
-- items[] 的 PhysicalAttachment 扫描**包含手持物**(手持=挂点在玩家身上)——奖励核算必须按名去重,否则拿起/放下产生幻影增减。
-- 盘子 contents 是嵌套复合节点(真名在 children);锅里熟米饭仍是 ingredient 节点(Cooked* 只在盘子上)。
+项目文档已拆分为 **4 份高内聚模块化权威文档**，严格按分层查阅：
 
-## 监控
-- `python work\tb_trend.py` — 最近 50 个 rollout 的 reward parts 正率 + episode 分数。
-- 游戏日志:`<安装目录>\BepInEx\LogOutput.log`。
+1. **[docs/01_SYSTEM_ARCHITECTURE.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/01_SYSTEM_ARCHITECTURE.md)** — v4.1 端到端系统架构、v1→v4.1 演进复盘、完整观测/动作规范（4 级裁剪、一格一动作去重、`on_cooker`、`PilotMovement` 平台）与独立双塔网络。
+2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、分场景 EMA 门控探索与优势均衡、48 维无 Noisy-TV 细粒度好奇心、真 Learning-Potential PLR 与 43 关自动课程。
+3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod v4.1 六模块契约、Linux A100 部署、Seccomp 沙箱六条铁律与 32 路异步双卡性能模型。
+4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — **全 44 关 10 大极限机制审视、历史 20 个 Bug 根因库、以及发版前必须 100% 通过的三级硬门禁（Gate A 离线单测 / Gate B 5 关真机冒烟 / Gate C 10 分钟早检跳闸）**。
 
-## Commit 规范
-英文、尽量短,结尾 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+*(本地 `docs/hands-on-modern-rl/` 为《Hands-on Modern RL》离线理论参考书镜像，已在 `.gitignore` 中忽略不入库。)*
+
+---
+
+## 2. 不可违背的四条红线
+
+1. **0% Sim-to-Real Gap**：物理与关卡 100% 跑原生 Linux 无头真机 Unity（`~/oc2_linux`, 44 关瘦身资产 `1.02 GB`），永不写 Python 克隆模拟器。
+2. **严格 2P 本地合作**：必须走 `SETUP_2P`（`user_count=2`），绝不退回 1P（`5×` 切菜惩罚）。
+3. **100% *The Bitter Lesson***：零菜谱保姆掩码、零人工烹饪规则、零脚本专家示范、零奖励塑形（纯真实游戏得分 `d_score / 20.0`）、全网 `dropout = 0.0`。
+4. **先过门禁再开训**：每次改完 C# Mod 或 `oc2_rl/real_native/`，必须先 100% 通过 Gate A（全 44 关 Pytest）+ Gate B（`a100` 5 大杀手关卡真机冒烟），再启动训练。
+
+---
+
+## 3. 活跃代码模块地图
+
+| 层级 | 核心文件 | 职责 |
+| :--- | :--- | :--- |
+| **C# 真机桥接 Mod** (`net35`) | `mod/OC2StateBridge/src/{Plugin,StateServer,EnvControl,InputInjector,StateExtractor,SkillExecutor}.cs` | 后台心跳看门狗、2P 会话与零冻结 IntroSkip、零 PhysX `GET_STATUS`、实时 `stations/items(on_cooker)/platforms/ego_grid`、12.5Hz/50Hz-PhysX 悬崖保护纯几何技能执行 |
+| **v4 观测、环境与异步池** | `oc2_rl/bridge/client.py`<br>`oc2_rl/real_native/{native_obs,native_env,async_env}.py` | TCP 客户端、4 级裁剪去重观测与 48 维好奇心、动态端口池与 RSS 换血、8 分片 32 路零屏障异步池 + `/tmp mmap` + `cuda:1` 推理服务 |
+| **双塔网络与训练引擎** | `oc2_rl/real_native/{native_model,train_native_real,real_plr,eval_native_real}.py`<br>`oc2_rl/algo/curiosity.py` | 零 Dropout 独立双塔 Actor/Critic、连续时间 Semi-MDP GAE、分场景门控探索与均衡、真 PLR 43 关课程、真机确定性评测 |
+| **配置与门禁测试** | `oc2_rl/configs/a100_native_v4_{mvp,all43}.yaml`<br>`oc2_rl/tests/test_native_real.py` | MVP 4 关与全战役 43 关配置、全 44 关离线回归单测 |
+
+*(已退役模块：`src/bridge/`、`oc2_rl/sim/`、`oc2_rl/train.py`、`oc2_rl/finetune_real.py`、`Janitor.cs`、`SemanticActions.cs`、`train_native_utd.py`，均勿再扩展。)*
+
+---
+
+## 4. 常用构建、部署与运维命令
+
+```powershell
+# 本地编译 C# Mod（必须 0 警告 0 错误）并部署到 a100
+dotnet build mod\OC2StateBridge\OC2StateBridge.csproj -c Release
+scp mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll a100:~/oc2_linux/BepInEx/plugins/OC2StateBridge.dll
+
+# 本地运行 Gate A 离线回归单测
+python -m pytest oc2_rl/tests/test_native_real.py -q
+```
+
+```bash
+# A100 启动 / 停机 / 评测
+cd ~/overcooked-agent
+nohup setsid .venv_a100/bin/python -u oc2_rl/real_native/train_native_real.py \
+  --config oc2_rl/configs/a100_native_v4_mvp.yaml > logs/native_v41_mvp.log 2>&1 < /dev/null &
+touch ~/overcooked-agent/runs/<run_dir>/STOP
+```
+
+---
+
+## 5. Commit 规范
+
+英文、尽量短，结尾附加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。

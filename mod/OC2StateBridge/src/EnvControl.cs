@@ -1,67 +1,301 @@
+using System;
+using System.Reflection;
 using BepInEx.Logging;
+using Team17.Online;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace OC2StateBridge
 {
     /// <summary>
-    /// Environment control for RL training: level restart and time scaling.
+    /// Environment control for RL training (v4: 2P Co-op, Instant Intro Skip, 25Hz Skill Lockstep).
     /// All methods must be called on the Unity main thread.
     /// </summary>
     public static class EnvControl
     {
-        /// <summary>Reflection call to internal ServerMessenger.LoadLevel(
-        /// sceneName, GameState.LoadKitchen, true, GameState.RunKitchen) —
-        /// the pause-menu restart path.</summary>
+        private static MethodInfo _serverLoadLevel;
+        private static MethodInfo _serverSetupCoop;
+        private static MethodInfo _serverUsersChanged;
+        private static FieldInfo _fTutorialDismissed;
+        private static FieldInfo _fTutorialController;
+
+        private static bool _autoSkipIntro = false;
+        private static string _introTargetScene = null;
+        private static bool _introSawUnload = false;
+        private static float _lastIntroLogTime = -10f;
+
+        public static bool AutoSkipIntro { get { return _autoSkipIntro; } }
+
+        private static void EnsureReflection()
+        {
+            if (_serverLoadLevel != null) return;
+            Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
+            if (t != null)
+            {
+                BindingFlags sbf = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+                _serverLoadLevel = t.GetMethod("LoadLevel", sbf, null,
+                    new Type[] { typeof(string), typeof(GameState), typeof(bool), typeof(GameState) }, null);
+                _serverSetupCoop = t.GetMethod("SetupCoopSession", sbf);
+                _serverUsersChanged = t.GetMethod("UsersChanged", sbf, null, Type.EmptyTypes, null);
+            }
+            BindingFlags ibf = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            _fTutorialDismissed = typeof(ClientTutorialPopupController).GetField("m_dismissed", ibf);
+            _fTutorialController = typeof(ClientTutorialPopupController).GetField("m_controller", ibf);
+        }
+
         private static void InvokeServerLoadLevel(string sceneName)
         {
+            EnsureReflection();
             MultiplayerController mc = GameUtils.RequireManager<MultiplayerController>();
             if (mc != null) mc.StopSynchronisation();
-            System.Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
-            System.Reflection.MethodInfo m = t.GetMethod("LoadLevel",
-                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
-                null, new System.Type[] { typeof(string), typeof(GameState), typeof(bool), typeof(GameState) }, null);
-            m.Invoke(null, new object[] { sceneName, GameState.LoadKitchen, true, GameState.RunKitchen });
+            _serverLoadLevel.Invoke(null, new object[] { sceneName, GameState.LoadKitchen, true, GameState.RunKitchen });
+        }
+
+        /// <summary>Current user count in ServerUserSystem (2 == true 2P Co-op with 1x chop multiplier).</summary>
+        public static int GetUserCount()
+        {
+            try
+            {
+                return ServerUserSystem.m_Users != null ? ServerUserSystem.m_Users.Count : 0;
+            }
+            catch { return 0; }
+        }
+
+        /// <summary>True ONLY when round has actually started (past tutorial popup & Ready/Go countdown, gameplay unpaused).</summary>
+        public static bool IsRoundActive(out ServerKitchenFlowControllerBase flow)
+        {
+            flow = null;
+            try
+            {
+                IFlowController f = GameUtils.GetFlowController();
+                flow = f as ServerKitchenFlowControllerBase;
+                if (flow == null) flow = UnityEngine.Object.FindObjectOfType<ServerKitchenFlowControllerBase>();
+                if (flow == null) return false;
+                if (!flow.InRound) return false;
+                if (TimeManager.IsPaused(TimeManager.PauseLayer.Main)) return false;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         /// <summary>
-        /// Restart the current level immediately, using the same path as the
-        /// pause-menu restart (InGamePauseMenu.OnRestartConfirmed):
-        /// stop entity synchronisation, then reload the active scene through
-        /// ServerMessenger.LoadLevel. Works mid-round, no outro screen.
+        /// Ensure a true 2-Player Local Co-op session (ServerUserSystem.m_Users.Count == 2).
+        /// Eliminates the 5x SingleplayerChopTimeMultiplier (35 chops = 7.0s -> 7 chops = 1.4s)
+        /// and assigns Chef 0 -> User 0, Chef 1 -> User 1 natively without PlayerSwitchingManager hacks.
         /// </summary>
+        public static bool EnsureTwoPlayerCoop(ManualLogSource log)
+        {
+            try
+            {
+                EnsureReflection();
+                int before = GetUserCount();
+                if (before >= 2) return true;
+
+                // If user 0 isn't registered yet, try ResetUsersToOffline or wait until engagement completes.
+                if (before == 0)
+                {
+                    PlayerManager pm = GameUtils.RequireManager<PlayerManager>();
+                    if (pm != null && pm.HasPlayer())
+                    {
+                        ServerUserSystem.AddUser(
+                            true,
+                            ServerUserSystem.s_LocalMachineId,
+                            null, 0u, 0u,
+                            EngagementSlot.One,
+                            PadSide.Both,
+                            TeamID.None,
+                            User.PartyPersistance.Remain);
+                    }
+                }
+
+                if (GetUserCount() == 1)
+                {
+                    bool ok = ServerUserSystem.SplitUser(EngagementSlot.One);
+                    if (!ok)
+                    {
+                        // Fallback: add 2nd local split guest user directly
+                        ServerUserSystem.AddUser(
+                            true,
+                            ServerUserSystem.s_LocalMachineId,
+                            null, 0u, 0u,
+                            EngagementSlot.One,
+                            PadSide.Right,
+                            TeamID.None,
+                            User.PartyPersistance.Remain,
+                            null, 127u, null,
+                            User.SplitStatus.SplitPadGuest);
+                    }
+                }
+
+                int after = GetUserCount();
+                if (after >= 2)
+                {
+                    if (_serverUsersChanged != null)
+                    {
+                        try { _serverUsersChanged.Invoke(null, null); } catch { }
+                    }
+                    try { UserSystemUtils.BuildGameInputConfig(); } catch { }
+                    if (log != null) log.LogInfo("[OC2Bridge] 2P Co-op enabled: users=" + after + " (client=" + ClientUserSystem.m_Users.Count + ")");
+                    return true;
+                }
+                return false;
+            }
+            catch (Exception e)
+            {
+                if (log != null) log.LogWarning("[OC2Bridge] EnsureTwoPlayerCoop failed: " + e.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Called every Plugin.Update. Automatically dismisses level tutorial popups and
+        /// fast-forwards Ready/Go countdowns so round_active starts immediately (~0.2s wall)
+        /// with zero 100-step intro freeze.
+        /// </summary>
+        public static void TickIntroSkip(ManualLogSource log)
+        {
+            if (!_autoSkipIntro) return;
+            try
+            {
+                string curScene = SceneManager.GetActiveScene().name;
+                // Wait until Unity actually leaves the old scene and enters the target scene!
+                if (!string.IsNullOrEmpty(_introTargetScene) && curScene != _introTargetScene)
+                {
+                    _introSawUnload = true;
+                    _paused = false;
+                    _stepping = false;
+                    Time.captureFramerate = 0;
+                    Time.timeScale = 8f;
+                    Time.fixedDeltaTime = 0.02f;
+                    return;
+                }
+
+                ServerKitchenFlowControllerBase flow;
+                bool active = IsRoundActive(out flow);
+                if (flow == null)
+                {
+                    _introSawUnload = true;
+                    // Still on loading screen / transition: run unthrottled so scene finishes fast
+                    Time.captureFramerate = 0;
+                    Time.timeScale = 8f;
+                    Time.fixedDeltaTime = 0.02f;
+                    _paused = false;
+                    return;
+                }
+                if (!_introSawUnload)
+                {
+                    if (!active)
+                    {
+                        _introSawUnload = true;
+                    }
+                    else
+                    {
+                        // Still on the OLD scene instance right after LoadLevel/RestartLevel was queued!
+                        // Must NOT freeze timeScale=0 or Unity's scene loader coroutine will stall!
+                        _paused = false;
+                        _stepping = false;
+                        Time.captureFramerate = 0;
+                        Time.timeScale = 8f;
+                        Time.fixedDeltaTime = 0.02f;
+                        return;
+                    }
+                }
+                if (!active)
+                {
+                    // Dismiss any active ClientTutorialPopupController immediately (skip 15s wait!)
+                    ClientTutorialPopupController[] popups = UnityEngine.Object.FindObjectsOfType<ClientTutorialPopupController>();
+                    for (int i = 0; i < popups.Length; i++)
+                    {
+                        ClientTutorialPopupController pop = popups[i];
+                        if (pop == null) continue;
+                        if (_fTutorialDismissed != null)
+                        {
+                            bool already = (bool)_fTutorialDismissed.GetValue(pop);
+                            if (!already)
+                            {
+                                _fTutorialDismissed.SetValue(pop, true);
+                                if (_fTutorialController != null)
+                                {
+                                    TutorialPopupController tc = _fTutorialController.GetValue(pop) as TutorialPopupController;
+                                    if (tc != null) tc.OnTutorialDismissed();
+                                }
+                                if (log != null) log.LogInfo("[OC2Bridge] auto-dismissed TutorialPopup!");
+                            }
+                        }
+                    }
+
+                    // Fast-forward Ready/Go UI timers cleanly
+                    _paused = false;
+                    _stepping = false;
+                    Time.captureFramerate = 0;
+                    Time.timeScale = 25f;
+                    if (log != null && Time.realtimeSinceStartup - _lastIntroLogTime > 3f)
+                    {
+                        _lastIntroLogTime = Time.realtimeSinceStartup;
+                        log.LogInfo("[OC2Bridge] fast-forwarding intro (scene=" + curScene + " inRound=" + flow.InRound + " mainPaused=" + TimeManager.IsPaused(TimeManager.PauseLayer.Main) + ")");
+                    }
+                    return;
+                }
+
+                // Round is NOW truly active in target scene! Freeze immediately at step 0, rehook inputs, strip visuals!
+                _autoSkipIntro = false;
+                _introTargetScene = null;
+                _introSawUnload = false;
+                _paused = true;
+                _stepping = false;
+                if (_headless)
+                {
+                    Time.captureFramerate = 25;
+                    StripVisualsAndAudio();
+                }
+                Time.timeScale = 0f;
+                Time.fixedDeltaTime = 0.02f;
+                InputInjector.ForceRehook(log);
+                InputInjector.ZeroAllInputs();
+                StateExtractor.InvalidateSceneCache();
+                if (log != null) log.LogInfo("[OC2Bridge] intro finished -> frozen at playable step 0 (scene=" + curScene + " users=" + GetUserCount() + ")");
+            }
+            catch (Exception e)
+            {
+                if (log != null) log.LogWarning("[OC2Bridge] TickIntroSkip warning: " + e.Message);
+            }
+        }
+
         public static bool RestartLevel(ManualLogSource log)
         {
             try
             {
+                string scene = SceneManager.GetActiveScene().name;
+                SkillExecutor.Cancel();
+                _paused = false;
+                _stepping = false;
+                _stepCallback = null;
+                _introTargetScene = scene;
+                _introSawUnload = false;
+                _autoSkipIntro = true;
+                Time.captureFramerate = 0;
+                Time.timeScale = 8f;
+                Time.fixedDeltaTime = 0.02f;
+                EnsureTwoPlayerCoop(log);
                 MultiplayerController mc = GameUtils.RequireManager<MultiplayerController>();
                 if (mc != null) mc.StopSynchronisation();
 
-                // ServerMessenger is internal -> invoke via reflection:
-                // LoadLevel(string sceneName, GameState setAtLoadingBegin, bool bUseLoadingScreen, GameState waitForHide)
-                string scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-                System.Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
-                System.Reflection.MethodInfo m = t.GetMethod("LoadLevel",
-                    System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
-                    null, new System.Type[] { typeof(string), typeof(GameState), typeof(bool), typeof(GameState) }, null);
-                m.Invoke(null, new object[] { scene, GameState.LoadKitchen, true, GameState.RunKitchen });
-                if (log != null) log.LogInfo("[OC2Bridge] level restart (LoadLevel) issued");
+                EnsureReflection();
+                _serverLoadLevel.Invoke(null, new object[] { scene, GameState.LoadKitchen, true, GameState.RunKitchen });
+                StateExtractor.InvalidateSceneCache();
+                if (log != null) log.LogInfo("[OC2Bridge] level restart issued (scene=" + scene + " 2P users=" + GetUserCount() + ")");
                 return true;
             }
-            catch (System.Exception e)
+            catch (Exception e)
             {
                 if (log != null) log.LogWarning("[OC2Bridge] RESET failed: " + e.Message);
                 return false;
             }
         }
 
-        /// <summary>
-        /// Programmatically pass the StartScreen "press any key" engagement
-        /// prompt: engage pad One (keyboard) through PlayerManager, then invoke
-        /// StartScreenFlow's private completion handler so the profile loads
-        /// and the frontend (main menu) activates — exactly what a real key
-        /// press would do. After this, T17FrontendFlow.Instance is available
-        /// and BootstrapCampaignSession can run.
-        /// </summary>
         public static bool Engage(ManualLogSource log)
         {
             try
@@ -69,7 +303,8 @@ namespace OC2StateBridge
                 PlayerManager pm = GameUtils.RequireManager<PlayerManager>();
                 if (pm.HasPlayer())
                 {
-                    if (log != null) log.LogInfo("[OC2Bridge] already engaged");
+                    EnsureTwoPlayerCoop(log);
+                    if (log != null) log.LogInfo("[OC2Bridge] already engaged (users=" + GetUserCount() + ")");
                     return true;
                 }
                 pm.StartGameownerEngagement(ControlPadInput.PadNum.One, null, delegate (GamepadUser user)
@@ -78,40 +313,56 @@ namespace OC2StateBridge
                     StartScreenFlow ssr = StartScreenFlow.Instance;
                     if (ssr != null && user != null)
                     {
-                        System.Reflection.MethodInfo m = typeof(StartScreenFlow).GetMethod("OnEngagementFinished",
-                            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                        MethodInfo m = typeof(StartScreenFlow).GetMethod("OnEngagementFinished",
+                            BindingFlags.Instance | BindingFlags.NonPublic);
                         if (m != null) m.Invoke(ssr, new object[] { user });
                     }
+                    EnsureTwoPlayerCoop(log);
                 });
                 return true;
             }
-            catch (System.Exception e)
+            catch (Exception e)
             {
                 if (log != null) log.LogWarning("[OC2Bridge] ENGAGE failed: " + e.Message);
                 return false;
             }
         }
 
-        /// <summary>
-        /// Replicate the story-mode button flow (SaveSlotElement.ServerLoadCampaign)
-        /// so level loads work from the StartScreen without a manual click:
-        /// create a fresh coop session, broadcast SetupCoopSession (registers the
-        /// session/progress on the client), set campaign mode. Without this the
-        /// kitchen loads but chefs are never assigned (black screen, no players).
-        /// </summary>
         private static bool BootstrapCampaignSession(ManualLogSource log)
         {
+            EnsureReflection();
             GameSession session = GameUtils.GetGameSession();
             if (session == null || session.Progress == null
                 || session.TypeSettings.Type != GameSession.GameType.Cooperative)
             {
+                if (T17FrontendFlow.Instance == null && StartScreenFlow.Instance != null)
+                {
+                    try
+                    {
+                        BindingFlags bf = BindingFlags.Instance | BindingFlags.NonPublic;
+                        StartScreenFlow ssr = StartScreenFlow.Instance;
+                        FieldInfo fSafe = typeof(StartScreenFlow).GetField("m_safeAreaAdjustmentScreen", bf);
+                        if (fSafe != null)
+                        {
+                            SafeAreaAdjusterMenu safeMenu = fSafe.GetValue(ssr) as SafeAreaAdjusterMenu;
+                            if (safeMenu != null && safeMenu.gameObject.activeSelf)
+                            {
+                                safeMenu.Hide();
+                                if (log != null) log.LogInfo("[OC2Bridge] auto-dismissed SafeAreaAdjusterMenu; deferring LoadLevel");
+                                return false;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (log != null) log.LogWarning("[OC2Bridge] frontend auto-activate warning: " + ex.Message);
+                    }
+                }
                 if (T17FrontendFlow.Instance == null)
                 {
                     if (log != null) log.LogWarning("[OC2Bridge] no frontend flow; cannot create session");
                     return false;
                 }
-                // SelectSaveDialog.CreateFreshGameSessionForSlot(-1, 0)
-                // (base-game campaign has DLC id -1, see FrontendCampaignTabOptions):
                 session = T17FrontendFlow.Instance.StartEmptySession(GameSession.GameType.Cooperative, -1);
                 if (session == null)
                 {
@@ -121,14 +372,17 @@ namespace OC2StateBridge
                 session.SaveSlot = 0;
                 if (log != null) log.LogInfo("[OC2Bridge] created fresh coop session");
             }
+
+            // Ensure true 2-player local co-op BEFORE broadcasting SetupCoopSession!
+            EnsureTwoPlayerCoop(log);
+
             session.FillShownMetaDialogStatus();
-            // ServerMessenger.SetupCoopSession(dlc, progressData, metaDialogs, sessionConfig)
-            System.Type t = typeof(GameUtils).Assembly.GetType("ServerMessenger");
-            System.Reflection.MethodInfo m = t.GetMethod("SetupCoopSession",
-                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-            m.Invoke(null, new object[] { -1, session.Progress.SaveData, session.m_shownMetaDialogs, session.GameModeSessionConfig });
+            if (_serverSetupCoop != null)
+            {
+                _serverSetupCoop.Invoke(null, new object[] { -1, session.Progress.SaveData, session.m_shownMetaDialogs, session.GameModeSessionConfig });
+            }
             ServerGameSetup.Mode = GameMode.Campaign;
-            if (log != null) log.LogInfo("[OC2Bridge] coop session broadcast, mode=Campaign");
+            if (log != null) log.LogInfo("[OC2Bridge] coop session broadcast, mode=Campaign, users=" + GetUserCount());
             return true;
         }
 
@@ -136,14 +390,10 @@ namespace OC2StateBridge
         private static float _pendingNextTry;
         private static int _pendingTries;
 
-        /// <summary>Deferred LOADLEVEL retry, driven from Plugin.Update.
-        /// Covers the fresh-boot race where the frontend flow does not exist
-        /// yet (bootstrap fails) or a bare load collapses back to StartScreen.
-        /// Re-engages when the pad user was lost along the way.</summary>
         public static void TickPendingLoad(ManualLogSource log)
         {
             if (_pendingScene == null) return;
-            if (Time.time < _pendingNextTry) return;
+            if (Time.realtimeSinceStartup < _pendingNextTry) return;
             if (_pendingTries-- <= 0)
             {
                 if (log != null) log.LogWarning("[OC2Bridge] pending LOADLEVEL gave up: " + _pendingScene);
@@ -151,87 +401,111 @@ namespace OC2StateBridge
                 return;
             }
             string scene = _pendingScene;
-            _pendingScene = null;  // LoadLevelBySceneName re-arms on failure
+            _pendingScene = null;
             PlayerManager pm = GameUtils.RequireManager<PlayerManager>();
             if (pm == null || !pm.HasPlayer()) Engage(log);
             if (log != null) log.LogInfo("[OC2Bridge] retrying deferred LOADLEVEL " + scene);
             LoadLevelBySceneName(scene, log);
         }
 
-        /// <summary>
-        /// Load a kitchen level by scene name, from anywhere (menu, map,
-        /// mid-round). Bootstraps a campaign session when none exists
-        /// (StartScreen), then resolves the scene directory entry, sets
-        /// GameSession.LevelSettings and takes the pause-menu load path.
-        /// Returns true if the scene was found.
-        /// </summary>
         public static bool LoadLevelBySceneName(string sceneName, ManualLogSource log)
         {
             try
             {
+                string curScene = SceneManager.GetActiveScene().name;
+                SkillExecutor.Cancel();
+                _paused = false;
+                _stepping = false;
+                _stepCallback = null;
+                _introTargetScene = sceneName;
+                _introSawUnload = (curScene != sceneName);
+                _autoSkipIntro = true;
+                Time.captureFramerate = 0;
+                Time.timeScale = 8f;
+                Time.fixedDeltaTime = 0.02f;
                 GameSession session = GameUtils.GetGameSession();
                 if (session == null || session.Progress == null
                     || session.TypeSettings.Type != GameSession.GameType.Cooperative)
                 {
                     if (!BootstrapCampaignSession(log))
                     {
-                        // frontend flow not up yet (fresh-boot race): defer
                         _pendingScene = sceneName;
-                        _pendingNextTry = Time.time + 2f;
-                        _pendingTries = 10;
+                        _pendingNextTry = Time.realtimeSinceStartup + 0.5f;
+                        _pendingTries = 40;
                         if (log != null) log.LogInfo("[OC2Bridge] LOADLEVEL deferred, will retry: " + sceneName);
                         return false;
                     }
                     session = GameUtils.GetGameSession();
                 }
-                else if (ServerGameSetup.Mode != GameMode.Campaign)
+                else
                 {
-                    // session exists but mode was never set (e.g. back to menu)
-                    ServerGameSetup.Mode = GameMode.Campaign;
+                    if (ServerGameSetup.Mode != GameMode.Campaign)
+                        ServerGameSetup.Mode = GameMode.Campaign;
+                    EnsureTwoPlayerCoop(log);
                 }
+
                 SceneDirectoryData dir = session.Progress.GetSceneDirectory();
                 if (dir == null || dir.Scenes == null)
                 {
                     if (log != null) log.LogWarning("[OC2Bridge] LOADLEVEL: no scene directory");
                     return false;
                 }
+
+                int matchedEntryIdx = -1;
+                SceneDirectoryData.PerPlayerCountDirectoryEntry matchedVariant = null;
                 for (int i = 0; i < dir.Scenes.Length; i++)
                 {
                     SceneDirectoryData.SceneDirectoryEntry entry = dir.Scenes[i];
+                    if (entry == null || entry.SceneVarients == null) continue;
+                    // Prefer true 2-player variant if matching sceneName!
+                    SceneDirectoryData.PerPlayerCountDirectoryEntry v2 = entry.GetSceneVarient(2);
+                    if (v2 != null && v2.SceneName == sceneName)
+                    {
+                        matchedEntryIdx = i;
+                        matchedVariant = v2;
+                        break;
+                    }
                     for (int v = 0; v < entry.SceneVarients.Length; v++)
                     {
                         SceneDirectoryData.PerPlayerCountDirectoryEntry variant = entry.SceneVarients[v];
-                        if (variant == null || variant.SceneName != sceneName) continue;
-
-                        GameSession.GameLevelSettings settings = new GameSession.GameLevelSettings();
-                        settings.SceneDirectoryVarientEntry = variant;
-                        session.LevelSettings = settings;
-                        session.Progress.SaveData.LastLevelEntered = i;
-                        // Use the pause-menu-restart path (ServerMessenger.LoadLevel):
-                        // it re-runs the full multiplayer/entity setup that
-                        // LoadingScreenFlow.LoadScene alone skips.
-                        InvokeServerLoadLevel(sceneName);
-                        if (log != null) log.LogInfo("[OC2Bridge] loading level " + sceneName + " (dir index " + i + ", variant " + v + ")");
-                        _pendingScene = null;
-                        return true;
+                        if (variant != null && variant.SceneName == sceneName)
+                        {
+                            matchedEntryIdx = i;
+                            matchedVariant = variant;
+                            if (variant.PlayerCount == 2) break;
+                        }
                     }
+                    if (matchedVariant != null) break;
                 }
+
+                if (matchedVariant != null)
+                {
+                    GameSession.GameLevelSettings settings = new GameSession.GameLevelSettings();
+                    settings.SceneDirectoryVarientEntry = matchedVariant;
+                    session.LevelSettings = settings;
+                    session.Progress.SaveData.LastLevelEntered = matchedEntryIdx;
+                    StateExtractor.InvalidateSceneCache();
+                    InvokeServerLoadLevel(sceneName);
+                    if (log != null) log.LogInfo("[OC2Bridge] loading 2P level " + sceneName +
+                        " (dir=" + matchedEntryIdx + ", varPC=" + matchedVariant.PlayerCount + ", users=" + GetUserCount() + ")");
+                    _pendingScene = null;
+                    return true;
+                }
+
                 if (log != null) log.LogWarning("[OC2Bridge] scene not in directory: " + sceneName);
                 return false;
             }
-            catch (System.Exception e)
+            catch (Exception e)
             {
                 if (log != null) log.LogWarning("[OC2Bridge] LOADLEVEL failed: " + e.Message);
                 return false;
             }
         }
 
-        /// <summary>Teleport a player (by sorted slot index) to a world position
-        /// and zero its velocity. For calibration and training scenario setup.</summary>
         public static bool SetPlayerPos(int player, Vector3 pos, ManualLogSource log)
         {
             GameObject[] players = GameObject.FindGameObjectsWithTag("Player");
-            System.Array.Sort(players, delegate (GameObject a, GameObject b)
+            Array.Sort(players, delegate (GameObject a, GameObject b)
             {
                 return string.CompareOrdinal(a.name, b.name);
             });
@@ -248,26 +522,223 @@ namespace OC2StateBridge
         }
 
         private static float _desiredTimeScale = 1f;
+        public static float SkillTimeScale = 2.0f; // 12.5Hz Update (dt=0.08s) + 50Hz exact FixedUpdate (0.02s)
+        private static bool _paused = false;
+        private static bool _headless = false;
 
-        /// <summary>Scale game speed for training. Clamped to [0.25, 8].
-        /// The game re-writes Time.timeScale every frame (TimeManager.Update,
-        /// GameDebugManager.Update), so the value is pinned in LateUpdate.</summary>
+        // Legacy primitive lockstep state (kept for backward compatibility)
+        private static bool _stepping = false;
+        private static float _stepRemaining = 0f;
+        private static float _stepWallStart = 0f;
+        private static int _stepFrames = 0;
+        private static float _stepAccumDt = 0f;
+        private static Action<string> _stepCallback = null;
+
+        public static float LastStepMs;
+        public static int LastStepFrames;
+        public static float LastStepDt;
+
+        public static bool IsPaused { get { return _paused; } }
+        public static bool IsStepping { get { return _stepping || SkillExecutor.IsActive; } }
+        public static bool IsHeadless { get { return _headless; } }
+
+        public static void SetPaused(bool paused, ManualLogSource log)
+        {
+            _paused = paused;
+            if (!paused) _stepping = false;
+            ApplyTimeScale();
+            if (log != null) log.LogInfo("[OC2Bridge] paused = " + paused);
+        }
+
+        public static void SetPausedSilent(bool paused)
+        {
+            _paused = paused;
+            ApplyTimeScale();
+        }
+
+        public static void StartLockstep(float dtGameSec, Action<string> onComplete)
+        {
+            _autoSkipIntro = false;
+            _stepping = true;
+            _paused = false;
+            _stepRemaining = Mathf.Max(dtGameSec, 0.001f);
+            _stepWallStart = Time.realtimeSinceStartup;
+            _stepFrames = 0;
+            _stepAccumDt = 0f;
+            _stepCallback = onComplete;
+            ApplyTimeScale();
+        }
+
+        public static void TickLockstep(ManualLogSource log)
+        {
+            if (!_stepping) return;
+            float dt = Time.deltaTime;
+            _stepFrames++;
+            _stepAccumDt += dt;
+            _stepRemaining -= dt;
+            bool timedOut = (Time.realtimeSinceStartup - _stepWallStart) > 5.0f;
+            if (_stepRemaining <= 0.005f || timedOut)
+            {
+                _stepping = false;
+                _paused = true;
+                InputInjector.ReleaseEdgeButtons();
+                ApplyTimeScale();
+                LastStepFrames = _stepFrames;
+                LastStepDt = _stepAccumDt;
+                Action<string> cb = _stepCallback;
+                _stepCallback = null;
+                if (cb != null)
+                {
+                    string json = StateExtractor.CollectStep();
+                    LastStepMs = (Time.realtimeSinceStartup - _stepWallStart) * 1000f;
+                    cb(json);
+                }
+                if (timedOut && log != null)
+                    log.LogWarning("[OC2Bridge] STEP_SYNC hit 5s wall-clock safety timeout");
+            }
+        }
+
+        private static string _lastSlimmedScene = "";
+
+        public static void SetHeadless(bool enable, ManualLogSource log)
+        {
+            _headless = enable;
+            try
+            {
+                Camera[] cams = UnityEngine.Object.FindObjectsOfType<Camera>();
+                for (int i = 0; i < cams.Length; i++)
+                {
+                    if (cams[i] != null) cams[i].enabled = !enable;
+                }
+                if (enable)
+                {
+                    QualitySettings.vSyncCount = 0;
+                    Application.targetFrameRate = 2000;
+                    // 25Hz deterministic Update + 50Hz FixedUpdate when timeScale=1.0 (0.04s per Update, 2x 0.02s PhysX ticks)
+                    Time.captureFramerate = 25;
+                    QualitySettings.SetQualityLevel(0, false);
+                    QualitySettings.masterTextureLimit = 3;
+                    QualitySettings.shadows = ShadowQuality.Disable;
+                    QualitySettings.softParticles = false;
+                    QualitySettings.antiAliasing = 0;
+                    AudioListener.pause = true;
+                    AudioListener.volume = 0f;
+                    _lastSlimmedScene = "";
+                    StripVisualsAndAudio();
+                }
+                else
+                {
+                    Time.captureFramerate = 0;
+                    Application.targetFrameRate = 60;
+                    AudioListener.pause = false;
+                    AudioListener.volume = 1f;
+                }
+            }
+            catch (Exception e)
+            {
+                if (log != null) log.LogWarning("[OC2Bridge] SetHeadless warning: " + e.Message);
+            }
+            if (log != null) log.LogInfo("[OC2Bridge] headless = " + enable);
+        }
+
+        public static void StripVisualsAndAudio()
+        {
+            try
+            {
+                Camera[] cams = Camera.allCameras;
+                for (int i = 0; i < cams.Length; i++)
+                    if (cams[i] != null && cams[i].enabled) cams[i].enabled = false;
+
+                Renderer[] rends = UnityEngine.Object.FindObjectsOfType<Renderer>();
+                for (int i = 0; i < rends.Length; i++)
+                {
+                    if (rends[i] == null) continue;
+                    rends[i].enabled = false;
+                    SkinnedMeshRenderer smr = rends[i] as SkinnedMeshRenderer;
+                    if (smr != null) smr.updateWhenOffscreen = false;
+                }
+                ParticleSystem[] pss = UnityEngine.Object.FindObjectsOfType<ParticleSystem>();
+                for (int i = 0; i < pss.Length; i++)
+                {
+                    if (pss[i] == null) continue;
+                    pss[i].Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    var em = pss[i].emission;
+                    em.enabled = false;
+                }
+                Light[] lights = UnityEngine.Object.FindObjectsOfType<Light>();
+                for (int i = 0; i < lights.Length; i++)
+                    if (lights[i] != null) lights[i].enabled = false;
+
+                Canvas[] canvases = UnityEngine.Object.FindObjectsOfType<Canvas>();
+                for (int i = 0; i < canvases.Length; i++)
+                    if (canvases[i] != null) canvases[i].enabled = false;
+
+                AudioSource[] srcs = UnityEngine.Object.FindObjectsOfType<AudioSource>();
+                for (int i = 0; i < srcs.Length; i++)
+                {
+                    if (srcs[i] == null) continue;
+                    srcs[i].Stop();
+                    srcs[i].enabled = false;
+                }
+                AudioClip[] clips = Resources.FindObjectsOfTypeAll<AudioClip>();
+                for (int i = 0; i < clips.Length; i++)
+                {
+                    if (clips[i] != null && clips[i].loadState == AudioDataLoadState.Loaded)
+                        try { clips[i].UnloadAudioData(); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        public static void MaintainHeadless()
+        {
+            if (!_headless) return;
+            string curScene = SceneManager.GetActiveScene().name;
+            if (curScene != _lastSlimmedScene)
+            {
+                _lastSlimmedScene = curScene;
+                StripVisualsAndAudio();
+            }
+        }
+
         public static float SetTimeScale(float scale, ManualLogSource log)
         {
-            scale = Mathf.Clamp(scale, 0.25f, 8f);
+            scale = Mathf.Clamp(scale, 0.25f, 25f);
             _desiredTimeScale = scale;
             ApplyTimeScale();
             if (log != null) log.LogInfo("[OC2Bridge] timeScale = " + scale);
             return scale;
         }
 
-        /// <summary>Called from Plugin.LateUpdate so our scale wins over the
-        /// game's own per-frame assignments. No-op while scale is 1.</summary>
         public static void ApplyTimeScale()
         {
-            if (_desiredTimeScale == 1f) return;
+            if (_autoSkipIntro)
+            {
+                // Intro skip / scene loading must NEVER be frozen at 0!
+                if (Time.timeScale < 1f) Time.timeScale = 8f;
+                Time.fixedDeltaTime = 0.02f;
+                return;
+            }
+            if (SkillExecutor.IsActive)
+            {
+                // Crisp 12.5Hz Update (captureFramerate=25, timeScale=2.0 -> dt=0.08s) + 50Hz FixedUpdate (4 x 0.02s PhysX ticks)
+                Time.timeScale = SkillTimeScale;
+                Time.fixedDeltaTime = 0.02f;
+                return;
+            }
+            if (_paused && !_stepping)
+            {
+                Time.timeScale = 0f;
+                return;
+            }
+            if (_desiredTimeScale == 1f)
+            {
+                if (Time.timeScale == 0f) Time.timeScale = 1f;
+                Time.fixedDeltaTime = 0.02f;
+                return;
+            }
             Time.timeScale = _desiredTimeScale;
-            Time.fixedDeltaTime = 0.02f * _desiredTimeScale;
+            Time.fixedDeltaTime = 0.02f;
         }
 
         public static float GetTimeScale()

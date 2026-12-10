@@ -1,0 +1,283 @@
+{
+  "seq": 5097,
+  "t": 200.982544,
+  "scene": "s_rapids_3_5",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 240,
+    "time_remaining": 240,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      5,
+      1,
+      3
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        8.976292,
+        0,
+        0.395805836
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        5,
+        0,
+        0
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        -1.78731716,
+        0,
+        -0.219752312
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        1,
+        0,
+        0
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 872794,
+      "name": "FrierBasket",
+      "pos": [
+        -8.213609,
+        0.269,
+        -1.27555823
+      ],
+      "grid": [
+        -4,
+        0,
+        -1
+      ],
+      "station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 873150,
+      "name": "FrierBasket (1)",
+      "pos": [
+        1.38639081,
+        0.269,
+        -1.27555823
+      ],
+      "grid": [
+        4,
+        0,
+        -1
+      ],
+      "station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [],
+  "sinks": [
+    {
+      "id": 872846,
+      "pos": [
+        10.807,
+        0,
+        -2.4
+      ],
+      "grid": [
+        5,
+        0,
+        -2
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        9.605,
+        0,
+        -2.4
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 872794,
+      "name": "FrierBasket",
+      "is_held": false,
+      "pos": [
+        -8.213609,
+        0.269,
+        -1.27555823
+      ],
+      "grid": [
+        -4,
+        0,
+        -1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 873150,
+      "name": "FrierBasket (1)",
+      "is_held": false,
+      "pos": [
+        1.38639081,
+        0.269,
+        -1.27555823
+      ],
+      "grid": [
+        4,
+        0,
+        -1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "DeepFatFryer",
+      "cook_step": "DeepFatFryer",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 874982,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        15.6,
+        0.5,
+        -1.2
+      ],
+      "grid": [
+        5,
+        0,
+        -1
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 875692,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        6,
+        0.5,
+        1.2
+      ],
+      "grid": [
+        5,
+        0,
+        1
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 875846,
+      "name": "equipment_plate_01 (3)",
+      "is_held": false,
+      "pos": [
+        6,
+        0.5,
+        -1.2
+      ],
+      "grid": [
+        5,
+        0,
+        -1
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

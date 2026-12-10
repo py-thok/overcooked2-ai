@@ -1,0 +1,301 @@
+{
+  "seq": 5716,
+  "t": 241.793625,
+  "scene": "s_mine_4_3",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 240,
+    "time_remaining": 240,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      8,
+      1,
+      5
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        6.986292,
+        1.1920929e-07,
+        6.665806
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -5,
+        0,
+        1
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        11.3362913,
+        0,
+        6.545806
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -2,
+        0,
+        0
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 987920,
+      "name": "utensil_frying_pan_01 (1)",
+      "pos": [
+        16.83,
+        0.603719056,
+        4.83
+      ],
+      "grid": [
+        3,
+        1,
+        -1
+      ],
+      "station_type": "Hob",
+      "cook_step": "FryingPan",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 987440,
+      "name": "utensil_frying_pan_01",
+      "pos": [
+        14.43,
+        0.603719056,
+        4.83
+      ],
+      "grid": [
+        1,
+        1,
+        -1
+      ],
+      "station_type": "Hob",
+      "cook_step": "FryingPan",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [],
+  "sinks": [
+    {
+      "id": 987732,
+      "pos": [
+        12.007,
+        0,
+        2.39999962
+      ],
+      "grid": [
+        -1,
+        0,
+        -3
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        10.8049994,
+        0,
+        2.39999962
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 984656,
+      "name": "equipment_plate_01",
+      "is_held": false,
+      "pos": [
+        10.7999992,
+        0.5,
+        8.4
+      ],
+      "grid": [
+        -2,
+        0,
+        2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 985898,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        22.8,
+        0.5,
+        9.599999
+      ],
+      "grid": [
+        8,
+        0,
+        3
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 986828,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        12,
+        0.5,
+        8.4
+      ],
+      "grid": [
+        -1,
+        0,
+        2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 987440,
+      "name": "utensil_frying_pan_01",
+      "is_held": false,
+      "pos": [
+        14.43,
+        0.603719056,
+        4.83
+      ],
+      "grid": [
+        1,
+        1,
+        -1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "FryingPan",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 987640,
+      "name": "equipment_plate_01 (1)",
+      "is_held": false,
+      "pos": [
+        9.599999,
+        0.5,
+        8.4
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 987920,
+      "name": "utensil_frying_pan_01 (1)",
+      "is_held": false,
+      "pos": [
+        16.83,
+        0.603719056,
+        4.83
+      ],
+      "grid": [
+        3,
+        1,
+        -1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "FryingPan",
+      "is_cooked": false,
+      "is_burning": false
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

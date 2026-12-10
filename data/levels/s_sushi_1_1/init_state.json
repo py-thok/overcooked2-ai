@@ -1,0 +1,185 @@
+{
+  "seq": 2532,
+  "t": 36.81517,
+  "scene": "s_sushi_1_1",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 150,
+    "time_remaining": 150,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      8,
+      1,
+      6
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        11.4262915,
+        0,
+        -1.58419418
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -2,
+        0,
+        2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        17.786293,
+        0,
+        -1.67419386
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        3,
+        0,
+        2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [],
+  "mixers": [],
+  "sinks": [],
+  "items": [
+    {
+      "id": 513144,
+      "name": "Plate 1 (3)",
+      "is_held": false,
+      "pos": [
+        10.8,
+        0.5,
+        -3.60000014
+      ],
+      "grid": [
+        -3,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 513928,
+      "name": "Plate 1 (1)",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        -3.60000014
+      ],
+      "grid": [
+        2,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 514696,
+      "name": "Plate 1",
+      "is_held": false,
+      "pos": [
+        12,
+        0.5,
+        -3.60000014
+      ],
+      "grid": [
+        -2,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 517076,
+      "name": "Plate 1 (4)",
+      "is_held": false,
+      "pos": [
+        18,
+        0.5,
+        -3.60000014
+      ],
+      "grid": [
+        3,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

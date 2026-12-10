@@ -1,0 +1,367 @@
+"""Comprehensive unit tests for v4 Native Real-Unity 2P Co-op Pointer-Skill RL stack."""
+from __future__ import annotations
+
+import glob
+import json
+import os
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+from oc2_rl.real_native.native_env import DynamicPortPool
+from oc2_rl.real_native.native_model import NativeRealMAPPOAgent
+from oc2_rl.real_native.native_obs import (
+    D_ENT,
+    D_GLOB,
+    EGO_GRID_C,
+    EGO_GRID_SZ,
+    MAX_ACTIONS,
+    MAX_ENT,
+    NATIVE_CURIOSITY_DIM,
+    NUM_ENTITY_SKILLS,
+    OP_INTERACT,
+    OP_RAW_MOVE,
+    OP_THROW_AT,
+    OP_WAIT,
+    OP_WORK,
+    NativeObsBuilderV4,
+    apply_d4_grid,
+    apply_d4_vec,
+    decode_skill_action,
+    invert_d4_vec,
+)
+from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
+from oc2_rl.real_native.train_native_real import compute_gae_vec_exact
+
+
+def test_d4_vec_and_grid_equivariance():
+    for sym in range(8):
+        for vx, vz in [(1.0, 0.0), (0.0, 1.0), (-0.7, 0.3), (0.5, -0.8)]:
+            tx, tz = apply_d4_vec(vx, vz, sym)
+            rx, rz = invert_d4_vec(tx, tz, sym)
+            assert abs(rx - vx) < 1e-6 and abs(rz - vz) < 1e-6
+
+        # Verify grid cell (dx=+1, dz=0) -> row=4, col=5 rotates identically to apply_d4_vec!
+        g = np.zeros((EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
+        g[0, 4, 5] = 1.0   # East (+X=1, +Z=0)
+        g[5, 4, 5] = 1.0   # travelator vel (+1, 0)
+        g[6, 4, 5] = 0.5   # travelator vel (1, 0.5)
+        g2 = apply_d4_grid(g, sym)
+        ex, ez = apply_d4_vec(1.0, 0.0, sym)
+        exp_r = 4 - int(round(ez))
+        exp_c = 4 + int(round(ex))
+        assert g2[0, exp_r, exp_c] == 1.0, f"D4 grid cell mismatch for sym={sym}"
+        tvx, tvz = apply_d4_vec(1.0, 0.5, sym)
+        assert abs(g2[5, exp_r, exp_c] - tvx) < 1e-5
+        assert abs(g2[6, exp_r, exp_c] - tvz) < 1e-5
+
+
+def test_all_44_exported_levels_zero_ing_collisions_and_valid_obs():
+    lvl_dirs = sorted(glob.glob(os.path.join("data", "levels", "*")))
+    assert len(lvl_dirs) >= 40, f"Expected >=40 exported campaign levels, got {len(lvl_dirs)}"
+    for d in lvl_dirs:
+        sc = os.path.basename(d)
+        st = json.load(open(os.path.join(d, "stations.json"), "r", encoding="utf-8"))
+        li = json.load(open(os.path.join(d, "levelinfo.json"), "r", encoding="utf-8"))
+        sn = json.load(open(os.path.join(d, "init_state.json"), "r", encoding="utf-8"))
+        builder = NativeObsBuilderV4(li, fallback_stations_json=st)
+        pair = builder.build_pair(sn, sym_id=3)
+        assert len(pair) == 2
+
+        # Assert ZERO intra-level ingredient slot collisions!
+        by_slot: dict[int, list[str]] = {}
+        for ing, sl in builder.ing_slot.items():
+            by_slot.setdefault(sl, []).append(ing)
+        collisions = {k: v for k, v in by_slot.items() if len(v) > 1}
+        assert not collisions, f"Intra-level IngSlot collision in {sc}: {collisions}"
+
+        for o in pair:
+            assert o.ego_grid.shape == (EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+            assert o.entities.shape == (MAX_ENT, D_ENT)
+            assert o.entity_mask.shape == (MAX_ENT,)
+            assert o.entity_ids.shape == (MAX_ENT,)
+            assert o.globals_vec.shape == (D_GLOB,)
+            assert o.action_mask.shape == (MAX_ACTIONS,)
+            assert o.curiosity_state.shape == (NATIVE_CURIOSITY_DIM,)
+            assert np.isfinite(o.ego_grid).all()
+            assert np.isfinite(o.entities).all()
+            assert np.isfinite(o.globals_vec).all()
+            assert np.isfinite(o.curiosity_state).all()
+            assert o.action_mask[MAX_ENT * NUM_ENTITY_SKILLS :].all()  # Escape actions always legal
+
+    # Explicit regression check for pizza Dough vs Tomato!
+    for sc in ("s_wizard_3_1", "s_wizard_3_2", "MovingPlatform3"):
+        d = os.path.join("data", "levels", sc)
+        if os.path.isdir(d):
+            st = json.load(open(os.path.join(d, "stations.json"), "r", encoding="utf-8"))
+            li = json.load(open(os.path.join(d, "levelinfo.json"), "r", encoding="utf-8"))
+            b = NativeObsBuilderV4(li, fallback_stations_json=st)
+            assert b.ing_slot["Dough"] != b.ing_slot["Tomato"], f"Dough collided with Tomato in {sc}"
+
+
+def test_curiosity_zero_noisy_tv_and_chop_subprogress():
+    li = {
+        "scene": "s_sushi_1_2",
+        "time_limit": 150.0,
+        "recipes": [{
+            "name": "Sushi_Fish",
+            "tree": {
+                "type": "CompositeOrderNode",
+                "children": [
+                    {"type": "IngredientOrderNode", "name": "Seaweed"},
+                    {"type": "IngredientOrderNode", "name": "SushiFish"},
+                    {"type": "CookedCompositeOrderNode", "cooking_step": "Pot",
+                     "children": [{"type": "IngredientOrderNode", "name": "SushiRice"}]},
+                ],
+            },
+        }],
+    }
+    stations = [
+        {"id": 101, "kind": "crate", "pos": [1.0, 0.0, 1.0], "spawns": "SushiFish", "choppable": True},
+        {"id": 102, "kind": "crate", "pos": [2.0, 0.0, 1.0], "spawns": "Seaweed", "choppable": False},
+        {"id": 103, "kind": "crate", "pos": [3.0, 0.0, 1.0], "spawns": "SushiRice", "choppable": False},
+        {"id": 104, "kind": "chopping_board", "pos": [4.0, 0.0, 1.0], "has_item": True},
+    ]
+    base_state = {
+        "round": {"score": 0, "combo": 0, "multiplier": 1, "deliveries": 0, "time_remaining": 150.0},
+        "players": [
+            {"pos": [0.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [5.0, 0.0, 5.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": stations,
+        "items": [],
+        "orders": [{"recipe": "Sushi_Fish", "remaining": 120.0, "lifetime": 150.0}],
+        "fires": [],
+        "sinks": [],
+    }
+    b = NativeObsBuilderV4(li)
+    c0 = b.build_pair(base_state)[0].curiosity_state
+
+    # Moving chefs around, order expiring (-10 score), new order spawning -> ZERO change in curiosity_state!
+    moved_state = json.loads(json.dumps(base_state))
+    moved_state["players"][0]["pos"] = [12.5, 0.0, -7.3]
+    moved_state["players"][1]["pos"] = [-4.2, 0.0, 9.1]
+    moved_state["round"]["score"] = -20
+    moved_state["round"]["time_remaining"] = 45.0
+    moved_state["orders"].append({"recipe": "Sushi_Fish", "remaining": 150.0, "lifetime": 150.0})
+    c_moved = b.build_pair(moved_state)[0].curiosity_state
+    assert np.allclose(c0, c_moved), f"Noisy-TV leaked into curiosity_state: diff={c_moved - c0}"
+
+    # Spawning naturally unchoppable Seaweed / SushiRice MUST NOT inflate work_progress or ready_chopped!
+    nori_state = json.loads(json.dumps(base_state))
+    nori_state["items"] = [
+        {"id": 201, "name": "Seaweed", "kind": "carryable", "order_node": "Seaweed", "pos": [2.0, 0.0, 1.0]},
+        {"id": 202, "name": "SushiRice", "kind": "carryable", "order_node": "SushiRice", "pos": [3.0, 0.0, 1.0]},
+    ]
+    c_nori = b.build_pair(nori_state)[0].curiosity_state
+    assert c_nori[10] == 0.0 and c_nori[11] == 0.0, "Seaweed/Rice falsely counted as chopped!"
+
+    # Raw fish on board with 1 sub-chop (work_progress=0.14) -> immediate curiosity increase!
+    chop_state = json.loads(json.dumps(base_state))
+    chop_state["items"] = [
+        {"id": 203, "name": "SushiFish", "kind": "carryable", "order_node": "SushiFish",
+         "is_workable": True, "work_progress": 0.14, "pos": [4.0, 0.0, 1.0]},
+    ]
+    o_chop = b.build_pair(chop_state)[0]
+    assert o_chop.curiosity_state[10] > 0.0, "Sub-chop progress missing from curiosity_state!"
+    # Pure physical WORK action on that fish item MUST be legal!
+    item_tok_idx = int(np.where(o_chop.entity_ids == 203)[0][0])
+    assert o_chop.action_mask[item_tok_idx * NUM_ENTITY_SKILLS + 1], "WORK on workable fish on board should be legal!"
+
+    # Finished ChoppedSushiFish (no WorkableItem left) -> increments ready_chopped!
+    done_state = json.loads(json.dumps(base_state))
+    done_state["items"] = [
+        {"id": 204, "name": "ChoppedSushiFish", "kind": "carryable", "order_node": "SushiFish", "pos": [4.0, 0.0, 1.0]},
+    ]
+    c_done = b.build_pair(done_state)[0].curiosity_state
+    assert c_done[11] > 0.0 and c_done[10] > o_chop.curiosity_state[10]
+
+
+def test_model_zero_dropout_independent_critic_and_bptt_equivalence():
+    agent = NativeRealMAPPOAgent(d_model=64, n_heads=4, actor_layers=2, critic_d_model=64, critic_layers=2, hidden_dim=64)
+    # 1. Zero Dropout strictly enforced!
+    dropouts = [m for m in agent.modules() if isinstance(m, (nn.Dropout, nn.Dropout2d, nn.Dropout3d))]
+    assert len(dropouts) == 0, f"Found forbidden Dropout layers: {dropouts}"
+
+    # 2. Critic loss MUST produce exact zero gradient on Actor!
+    E = 2
+    ego = torch.randn(E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+    ent = torch.randn(E, 2, MAX_ENT, D_ENT)
+    em = torch.ones(E, 2, MAX_ENT, dtype=torch.bool)
+    gv = torch.randn(E, 2, D_GLOB)
+    ve, vi = agent.critic_values(ego, ent, em, gv)
+    (ve.sum() + vi.sum()).backward()
+    actor_grad_norm = sum(p.grad.abs().sum().item() for p in agent.actor.parameters() if p.grad is not None)
+    assert actor_grad_norm == 0.0, f"Critic leaked gradients into Actor! norm={actor_grad_norm}"
+    agent.zero_grad()
+
+    # 3. Chunked BPTT forward_seq with resets == step-by-step rollout!
+    agent.eval()
+    B, L = 2, 4
+    ego_s = torch.randn(B, L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+    ent_s = torch.randn(B, L, MAX_ENT, D_ENT)
+    em_s = torch.ones(B, L, MAX_ENT, dtype=torch.bool)
+    g_s = torch.randn(B, L, D_GLOB)
+    resets = torch.tensor([[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0]])
+    h0 = torch.randn(1, B, 64)
+    with torch.no_grad():
+        seq_logits, _, seq_h = agent.actor.forward_seq(ego_s, ent_s, em_s, g_s, h0, resets=resets)
+        h_cur = h0.clone()
+        step_logits = []
+        for t in range(L):
+            h_cur = h_cur * (1.0 - resets[:, t]).view(1, B, 1)
+            lg_t, _, h_cur = agent.actor.forward_seq(
+                ego_s[:, t : t + 1], ent_s[:, t : t + 1], em_s[:, t : t + 1], g_s[:, t : t + 1], h_cur
+            )
+            step_logits.append(lg_t)
+        step_logits = torch.cat(step_logits, dim=1)
+        assert torch.allclose(seq_logits, step_logits, atol=1e-5)
+        assert torch.allclose(seq_h, h_cur, atol=1e-5)
+
+
+def test_exact_gae_terminated_vs_truncated():
+    # T=4, E=2:
+    # Env 0: terminated at t=1 (round over -> NO bootstrap from t=2!)
+    # Env 1: truncated at t=1 (artificial cap -> bootstrap final_values[1, 1] = 10.0, NOT values[2, 1] = 999.0!)
+    rewards = np.array([[1.0, 1.0], [2.0, 2.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+    values = np.array([[0.5, 0.5], [1.0, 1.0], [500.0, 999.0], [0.0, 0.0]], dtype=np.float32)
+    last_val = np.array([0.0, 0.0], dtype=np.float32)
+    terminated = np.array([[False, False], [True, False], [False, False], [False, False]], dtype=bool)
+    truncated = np.array([[False, False], [False, True], [False, False], [False, False]], dtype=bool)
+    final_vals = np.array([[0.0, 0.0], [123.0, 10.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+
+    adv, ret = compute_gae_vec_exact(rewards, values, last_val, terminated, truncated, final_vals, gamma=0.9, lam=0.95)
+    # Env 0 at t=1 (terminated): delta = 2.0 + 0.9*0 - 1.0 = 1.0 -> ret = 2.0 (NEVER sees 500.0 or 123.0!)
+    assert abs(adv[1, 0] - 1.0) < 1e-5 and abs(ret[1, 0] - 2.0) < 1e-5
+    # Env 1 at t=1 (truncated): delta = 2.0 + 0.9*10.0 - 1.0 = 10.0 -> ret = 11.0 (NEVER sees 999.0!)
+    assert abs(adv[1, 1] - 10.0) < 1e-5 and abs(ret[1, 1] - 11.0) < 1e-5
+
+
+def test_decode_skill_action_and_dynamic_port_pool():
+    eids = np.zeros(MAX_ENT, dtype=np.int64)
+    eids[5] = 77777
+    assert decode_skill_action(5 * 3 + 0, eids, sym_id=0) == (OP_INTERACT, 77777, 0.0, 0.0)
+    assert decode_skill_action(5 * 3 + 1, eids, sym_id=0) == (OP_WORK, 77777, 0.0, 0.0)
+    assert decode_skill_action(5 * 3 + 2, eids, sym_id=0) == (OP_THROW_AT, 77777, 0.0, 0.0)
+    assert decode_skill_action(MAX_ENT * 3 + 0, eids, sym_id=0) == (OP_WAIT, 0, 0.0, 0.0)
+    # RAW_MOVE N (esc=1 -> (0, 1) in sym=1 frame -> inverted back to world (1, 0)!)
+    op, tid, wx, wz = decode_skill_action(MAX_ENT * 3 + 1, eids, sym_id=1)
+    assert op == OP_RAW_MOVE and tid == 0 and abs(wx - 1.0) < 1e-5 and abs(wz) < 1e-5
+
+    pool = DynamicPortPool(port_min=19100, port_max=19110)
+    p1 = pool.acquire(preferred=19100)
+    p2 = pool.acquire(preferred=19100)
+    assert p1 == 19100 and p2 != p1
+    pool.release(p1)
+    assert pool.acquire(preferred=19100) == 19100
+
+
+def test_plr_curriculum_unlock():
+    plr = RealCampaignPLR(unlock_threshold=40.0, start_unlocked_tiers=1, seed=7)
+    assert plr.unlocked_tiers == 1
+    for sc in REAL_CAMPAIGN_TIERS[0]:
+        for _ in range(15):
+            plr.record_episode(sc, 60.0)
+    assert plr.unlocked_tiers == 2
+
+
+def test_shm_layout_alignment_and_zero_overlap():
+    from multiprocessing import shared_memory
+    from oc2_rl.real_native.native_env import _shm_layout, _attach_shm_views
+
+    E = 8
+    nbytes, layout = _shm_layout(E)
+    assert nbytes > 0
+    intervals = []
+    for name, (off, shape, dtype) in layout.items():
+        assert off % 8 == 0, f"{name} offset {off} not 8-byte aligned"
+        sz = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        intervals.append((off, off + sz, name))
+    intervals.sort()
+    for i in range(len(intervals) - 1):
+        assert intervals[i][1] <= intervals[i + 1][0], f"Overlap between {intervals[i][2]} and {intervals[i + 1][2]}"
+
+    shm = shared_memory.SharedMemory(create=True, size=nbytes)
+    try:
+        v1 = _attach_shm_views(shm.buf, layout)
+        v2 = _attach_shm_views(shm.buf, layout)
+        v1["ego_grid"][3, 1, 2, 4, 4] = 7.5
+        v1["entities"][5, 0, 10, 3] = -2.25
+        v1["action_mask"][7, 1, 344] = True
+        v1["term_curiosity"][2, 11] = 0.875
+        assert v2["ego_grid"][3, 1, 2, 4, 4] == 7.5
+        assert v2["entities"][5, 0, 10, 3] == -2.25
+        assert bool(v2["action_mask"][7, 1, 344]) is True
+        assert v2["term_curiosity"][2, 11] == 0.875
+    finally:
+        shm.close()
+        shm.unlink()
+
+
+def test_async_ring_buffer_layout_plr_dist_and_ep_nov_single():
+    from multiprocessing import shared_memory
+    from oc2_rl.algo.curiosity import EpisodicNoveltyTracker
+    from oc2_rl.real_native.async_env import async_traj_shm_layout, attach_async_shm_views
+
+    nbytes, layout = async_traj_shm_layout(n_slots=6, T=16, hidden_dim=64)
+    intervals = []
+    for name, (off, shape, dtype) in layout.items():
+        assert off % 8 == 0, f"{name} not 8-byte aligned"
+        sz = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        intervals.append((off, off + sz, name))
+    intervals.sort()
+    for i in range(len(intervals) - 1):
+        assert intervals[i][1] <= intervals[i + 1][0], f"Overlap: {intervals[i][2]} vs {intervals[i + 1][2]}"
+
+    shm = shared_memory.SharedMemory(create=True, size=nbytes)
+    try:
+        v = attach_async_shm_views(shm.buf, layout)
+        v["actions"][4, 15, 1] = 337
+        v["trunc_t"][4, 0] = 7
+        assert v["actions"][4, 15, 1] == 337
+        assert v["trunc_t"][4, 0] == 7
+    finally:
+        shm.close()
+        shm.unlink()
+
+    # Per-env episodic novelty isolation
+    ep = EpisodicNoveltyTracker(num_envs=4, state_dim=8, capacity=32, k=3)
+    z = np.ones(8, dtype=np.float32)
+    r_first_e2 = ep.score_and_add_one(2, z)
+    r_repeat_e2 = ep.score_and_add_one(2, z)
+    r_first_e0 = ep.score_and_add_one(0, z)
+    assert r_repeat_e2 < r_first_e2
+    assert abs(r_first_e0 - r_first_e2) < 1e-6
+
+    # PLR sampling distribution sums to 1.0
+    plr = RealCampaignPLR(unlock_threshold=40.0, start_unlocked_tiers=2, seed=7)
+    scs, probs = plr.sampling_distribution()
+    assert len(scs) == len(probs) and len(scs) > 6
+    assert abs(sum(probs) - 1.0) < 1e-6
+    assert all(p > 0.0 for p in probs)
+
+
+def test_semi_mdp_continuous_time_gae_no_time_dilation():
+    """Verify Semi-MDP discounting gamma^(dt/dt_ref) gives IDENTICAL return whether 1.0s is 1 step or 5 x 0.2s steps."""
+    gamma = 0.99
+    dt_ref = 0.65
+    # Trajectory A: 1 step of 1.0s followed by terminal penalty -0.5 at t=1.0s
+    r_a = np.array([[0.0], [-0.5]], dtype=np.float32)
+    v_a = np.zeros_like(r_a)
+    term_a = np.array([[False], [True]], dtype=bool)
+    trunc_a = np.zeros_like(term_a)
+    fv_a = np.zeros_like(r_a)
+    dt_a = np.array([[1.0], [0.4]], dtype=np.float32)
+    _, ret_a = compute_gae_vec_exact(r_a, v_a, np.zeros(1, dtype=np.float32), term_a, trunc_a, fv_a, gamma=gamma, lam=1.0, dt_used=dt_a, dt_ref=dt_ref)
+
+    # Trajectory B: 5 short 0.2s RAW_MOVE steps summing to 1.0s followed by same terminal penalty -0.5
+    r_b = np.array([[0.0], [0.0], [0.0], [0.0], [0.0], [-0.5]], dtype=np.float32)
+    v_b = np.zeros_like(r_b)
+    term_b = np.array([[False], [False], [False], [False], [False], [True]], dtype=bool)
+    trunc_b = np.zeros_like(term_b)
+    fv_b = np.zeros_like(r_b)
+    dt_b = np.array([[0.2], [0.2], [0.2], [0.2], [0.2], [0.4]], dtype=np.float32)
+    _, ret_b = compute_gae_vec_exact(r_b, v_b, np.zeros(1, dtype=np.float32), term_b, trunc_b, fv_b, gamma=gamma, lam=1.0, dt_used=dt_b, dt_ref=dt_ref)
+
+    assert abs(float(ret_a[0, 0]) - float(ret_b[0, 0])) < 1e-5, f"Time-dilation mismatch: {ret_a[0,0]} vs {ret_b[0,0]}"

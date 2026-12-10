@@ -10,10 +10,8 @@ using BepInEx.Logging;
 namespace OC2StateBridge
 {
     /// <summary>
-    /// Single-client TCP server. The game thread publishes the latest state
-    /// snapshot; client threads only read the published string, so no game
-    /// API is ever touched off the main thread. Action lines are queued and
-    /// drained by the main thread (Plugin.Update).
+    /// Low-latency TCP bridge server (v4: adds GET_STATUS, GET_V4, STEP_SKILL_2P, SETUP_2P,
+    /// and thread-safe activity timestamp for background deadlock/idle watchdog).
     /// </summary>
     public class StateServer
     {
@@ -22,13 +20,38 @@ namespace OC2StateBridge
         private TcpListener _listener;
         private Thread _acceptThread;
         private volatile bool _running;
+        private volatile int _clientCount;
+        private long _lastCommandTicks = DateTime.UtcNow.Ticks;
+
+        public bool HasClient { get { return _clientCount > 0; } }
+        public long LastCommandTicks { get { return Interlocked.Read(ref _lastCommandTicks); } }
+
+        public bool HasPendingWork
+        {
+            get
+            {
+                lock (_actionLock)
+                {
+                    return _pendingActions.Count > 0 || _pendingSync.Count > 0;
+                }
+            }
+        }
 
         private readonly object _stateLock = new object();
         private string _latestState = "{}";
         private string _latestStations = "{}";
+        private string _latestLevelInfo = "{}";
 
         private readonly object _actionLock = new object();
         private readonly Queue<string> _pendingActions = new Queue<string>();
+
+        public class SyncRequest
+        {
+            public string Command;
+            public string Response;
+            public ManualResetEvent Done = new ManualResetEvent(false);
+        }
+        private readonly Queue<SyncRequest> _pendingSync = new Queue<SyncRequest>();
 
         public StateServer(int port, ManualLogSource log)
         {
@@ -39,6 +62,7 @@ namespace OC2StateBridge
         public void Start()
         {
             _running = true;
+            Interlocked.Exchange(ref _lastCommandTicks, DateTime.UtcNow.Ticks);
             _acceptThread = new Thread(AcceptLoop);
             _acceptThread.IsBackground = true;
             _acceptThread.Start();
@@ -60,7 +84,29 @@ namespace OC2StateBridge
             lock (_stateLock) { _latestStations = json; }
         }
 
-        /// <summary>Called on the main thread; applies every queued action line.</summary>
+        public void PublishLevelInfo(string json)
+        {
+            lock (_stateLock) { _latestLevelInfo = json; }
+        }
+
+        public void DrainSync(Action<SyncRequest> handle)
+        {
+            lock (_actionLock)
+            {
+                while (_pendingSync.Count > 0)
+                {
+                    SyncRequest req = _pendingSync.Dequeue();
+                    try { handle(req); }
+                    catch (Exception e)
+                    {
+                        _log.LogError("[OC2Bridge] sync req failed: " + e.Message);
+                        req.Response = "{\"error\":\"" + e.Message.Replace("\"", "'") + "\"}";
+                        req.Done.Set();
+                    }
+                }
+            }
+        }
+
         public void DrainActions(Action<string> apply)
         {
             lock (_actionLock)
@@ -92,7 +138,7 @@ namespace OC2StateBridge
             {
                 TcpClient client;
                 try { client = _listener.AcceptTcpClient(); }
-                catch { break; } // listener stopped
+                catch { break; }
                 _log.LogInfo("[OC2Bridge] client connected");
                 Thread t = new Thread(delegate () { HandleClient(client); });
                 t.IsBackground = true;
@@ -100,83 +146,114 @@ namespace OC2StateBridge
             }
         }
 
+        private static void WriteLineFast(NetworkStream stream, UTF8Encoding enc, string text, ref byte[] buf)
+        {
+            if (text == null) text = "";
+            int maxBytes = enc.GetMaxByteCount(text.Length) + 1;
+            if (buf.Length < maxBytes) buf = new byte[Math.Max(maxBytes, buf.Length * 2)];
+            int n = enc.GetBytes(text, 0, text.Length, buf, 0);
+            buf[n++] = (byte)'\n';
+            stream.Write(buf, 0, n);
+        }
+
         private void HandleClient(TcpClient client)
         {
+            Interlocked.Increment(ref _clientCount);
+            ManualResetEvent syncEvt = new ManualResetEvent(false);
+            SyncRequest reusableReq = new SyncRequest { Done = syncEvt };
             try
             {
+                client.NoDelay = true;
                 using (client)
                 using (NetworkStream stream = client.GetStream())
                 {
-                    // UTF8 without BOM: a BOM on the first reply would corrupt client parsing
                     UTF8Encoding enc = new UTF8Encoding(false);
-                    StreamReader reader = new StreamReader(stream, enc);
-                    StreamWriter writer = new StreamWriter(stream, enc);
-                    writer.AutoFlush = true;
+                    StreamReader reader = new StreamReader(stream, enc, false, 4096);
+                    byte[] txBuf = new byte[65536];
 
                     string line;
                     while (_running && (line = reader.ReadLine()) != null)
                     {
+                        Interlocked.Exchange(ref _lastCommandTicks, DateTime.UtcNow.Ticks);
+
                         if (line == "GET")
                         {
                             string snapshot;
                             lock (_stateLock) { snapshot = _latestState; }
-                            writer.WriteLine(snapshot);
+                            WriteLineFast(stream, enc, snapshot, ref txBuf);
                         }
                         else if (line == "STATIONS")
                         {
                             string stations;
                             lock (_stateLock) { stations = _latestStations; }
-                            writer.WriteLine(stations);
+                            WriteLineFast(stream, enc, stations, ref txBuf);
+                        }
+                        else if (line == "LEVELINFO")
+                        {
+                            string info;
+                            lock (_stateLock) { info = _latestLevelInfo; }
+                            WriteLineFast(stream, enc, info, ref txBuf);
+                        }
+                        else if (line == "GET_STATUS" || line == "GET_V4" || line == "GET_FRESH" || line == "GET_LEVELINFO_FRESH"
+                                 || line.StartsWith("STEP_SYNC ") || line.StartsWith("STEP_2P ")
+                                 || line.StartsWith("STEP_SKILL_2P ")
+                                 || line.StartsWith("REC_START ") || line == "REC_FRAME" || line == "REC_STOP"
+                                 || line.StartsWith("SCREENSHOT "))
+                        {
+                            reusableReq.Command = line;
+                            reusableReq.Response = null;
+                            syncEvt.Reset();
+                            lock (_actionLock) { _pendingSync.Enqueue(reusableReq); }
+                            bool ok = syncEvt.WaitOne(15000);
+                            WriteLineFast(stream, enc, ok && reusableReq.Response != null ? reusableReq.Response : "{\"error\":\"timeout\"}", ref txBuf);
+                        }
+                        else if (line.StartsWith("PAUSE ") || line.StartsWith("HEADLESS ") || line.StartsWith("CONFIG "))
+                        {
+                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
+                            WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line.StartsWith("ACTION "))
                         {
                             lock (_actionLock) { _pendingActions.Enqueue(line.Substring(7)); }
-                            writer.WriteLine("OK");
+                            WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
-                        else if (line == "RESET")
-                        {
-                            lock (_actionLock) { _pendingActions.Enqueue("@RESET"); }
-                            writer.WriteLine("OK");
-                        }
-                        else if (line == "ENGAGE")
-                        {
-                            lock (_actionLock) { _pendingActions.Enqueue("@ENGAGE"); }
-                            writer.WriteLine("OK");
-                        }
-                        else if (line.StartsWith("TIMESCALE "))
+                        else if (line == "RESET" || line == "ENGAGE" || line == "SETUP_2P")
                         {
                             lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
-                            writer.WriteLine("OK");
+                            WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
-                        else if (line.StartsWith("LOADLEVEL "))
-                        {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
-                            writer.WriteLine("OK");
-                        }
-                        else if (line.StartsWith("SETPOS "))
-                        {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
-                            writer.WriteLine("OK");
-                        }
-                        else if (line.StartsWith("MODE "))
-                        {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
-                            writer.WriteLine("OK");
-                        }
-                        else if (line.StartsWith("INTERACT ") || line.StartsWith("THROW ")
+                        else if (line.StartsWith("TIMESCALE ") || line.StartsWith("LOADLEVEL ")
+                                 || line.StartsWith("SETPOS ") || line.StartsWith("MODE ")
+                                 || line.StartsWith("INTERACT ") || line.StartsWith("THROW ")
                                  || line.StartsWith("FETCHCRATE ") || line.StartsWith("PLACEBOARD ")
                                  || line.StartsWith("FETCHPLATE "))
                         {
                             lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
-                            writer.WriteLine("OK");
+                            WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line == "PING")
                         {
-                            writer.WriteLine("PONG");
+                            WriteLineFast(stream, enc, "PONG", ref txBuf);
+                        }
+                        else if (line == "TIMING")
+                        {
+                            string tstr = string.Format(
+                                System.Globalization.CultureInfo.InvariantCulture,
+                                "{{\"step_ms\":{0:F2},\"collect_ms\":{1:F2},\"frames\":{2},\"dt\":{3:F4},\"target_fps\":{4},\"capture_fps\":{5},\"users\":{6}}}",
+                                EnvControl.LastStepMs, StateExtractor.LastCollectMs, EnvControl.LastStepFrames,
+                                EnvControl.LastStepDt, UnityEngine.Application.targetFrameRate, UnityEngine.Time.captureFramerate,
+                                EnvControl.GetUserCount());
+                            WriteLineFast(stream, enc, tstr, ref txBuf);
+                        }
+                        else if (line == "QUIT")
+                        {
+                            lock (_actionLock) { _pendingActions.Enqueue("@QUIT"); }
+                            WriteLineFast(stream, enc, "OK", ref txBuf);
+                            break;
                         }
                         else
                         {
-                            writer.WriteLine("ERR unknown command");
+                            WriteLineFast(stream, enc, "ERR unknown command", ref txBuf);
                         }
                     }
                 }
@@ -184,6 +261,11 @@ namespace OC2StateBridge
             catch (Exception e)
             {
                 _log.LogInfo("[OC2Bridge] client disconnected: " + e.Message);
+            }
+            finally
+            {
+                try { syncEvt.Close(); } catch { }
+                Interlocked.Decrement(ref _clientCount);
             }
         }
     }

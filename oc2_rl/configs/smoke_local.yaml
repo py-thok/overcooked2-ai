@@ -1,0 +1,65 @@
+# Gate 3 Local Smoke Config (runs in ~30-60s on CPU/4060 to prove end-to-end learning & zero bugs)
+exp_name: smoke_local
+seed: 42
+device: cpu
+runs_root: runs
+total_macro_steps: 4096
+eval_every_updates: 2
+
+model:
+  d_model: 128
+  n_heads: 4
+  actor_layers: 3
+  critic_layers: 2
+  hidden_dim: 256
+  use_gru: true
+
+env:
+  train_levels:
+    - data/levels/s_sushi_1_4
+    - data/levels/s_sushi_1_1
+    - data/levels/s_sushi_1_2
+  num_workers: 4
+  envs_per_worker: 2
+  procgen_prob: 0.4
+  procgen_difficulty: medium
+  dt: 0.2
+  macro_ticks: 5
+  shaping_start: 1.0
+  shaping_end: 0.2
+  shaping_anneal_frac: 0.8
+  domain_rand: false
+
+bc_dagger:
+  rounds: 1
+  steps_per_round: 25
+  epochs: 2
+  batch_size: 128
+  lr: 5.0e-4
+
+ppo:
+  lr_actor: 3.0e-4
+  lr_critic: 5.0e-4
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_eps: 0.2
+  vf_clip_eps: 0.2
+  vf_coef: 0.5
+  ent_coef_start: 0.02
+  ent_coef_end: 0.005
+  max_grad_norm: 0.5
+  rollout_steps: 64
+  ppo_epochs: 3
+  minibatch_size: 128
+  target_kl: 0.025
+  critic_warmup_updates: 1
+  kl_ref_coef: 0.02
+  use_amp: false
+
+eval:
+  target_level: data/levels/s_sushi_1_4
+  heldout_levels:
+    - data/levels/s_sushi_1_3
+  n_episodes_target: 2
+  n_episodes_heldout: 1
+  n_procgen_unseen: 2

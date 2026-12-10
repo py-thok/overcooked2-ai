@@ -1,0 +1,219 @@
+{
+  "seq": 4767,
+  "t": 179.737686,
+  "scene": "s_wizard_3_2",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0.379018,
+    "time_limit": 240,
+    "time_remaining": 239.620987,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      8,
+      1,
+      5
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        15.866291,
+        0,
+        -4.944194
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        3,
+        0,
+        2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        8.146292,
+        0,
+        -9.334194
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -3,
+        0,
+        -2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [],
+  "mixers": [],
+  "sinks": [
+    {
+      "id": 835454,
+      "pos": [
+        3.58900023,
+        0,
+        -7.20000172
+      ],
+      "grid": [
+        -7,
+        0,
+        0
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        4.79100037,
+        0,
+        -7.199998
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 834148,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        -7.2
+      ],
+      "grid": [
+        4,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 835482,
+      "name": "equipment_plate_01 (3)",
+      "is_held": false,
+      "pos": [
+        7.2,
+        0.5,
+        -7.2
+      ],
+      "grid": [
+        -4,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 835796,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        -2.39999962
+      ],
+      "grid": [
+        4,
+        0,
+        4
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 836404,
+      "name": "equipment_plate_01 (4)",
+      "is_held": false,
+      "pos": [
+        12,
+        0.5,
+        -7.2
+      ],
+      "grid": [
+        0,
+        0,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [
+    {
+      "id": 1,
+      "remaining": 209.686874,
+      "lifetime": 210,
+      "recipe": "MargheritaPizza"
+    },
+    {
+      "id": 2,
+      "remaining": 209.755173,
+      "lifetime": 210,
+      "recipe": "MargheritaPizza"
+    }
+  ],
+  "fires": []
+}

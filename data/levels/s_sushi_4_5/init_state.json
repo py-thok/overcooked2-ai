@@ -1,0 +1,413 @@
+{
+  "seq": 6065,
+  "t": 264.7819,
+  "scene": "s_sushi_4_5",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0.87202996,
+    "time_limit": 240,
+    "time_remaining": 239.127975,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      11,
+      1,
+      6
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        13.89,
+        0,
+        18.9558067
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        21.6262913,
+        0,
+        14.2258062
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 1025922,
+      "name": "utensil_pot_01 (1)",
+      "pos": [
+        25.2,
+        0.603719056,
+        18
+      ],
+      "grid": [
+        6,
+        1,
+        1
+      ],
+      "station_type": "Hob",
+      "cook_step": "Pot",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1024674,
+      "name": "utensil_pot_01",
+      "pos": [
+        21.6,
+        0.603719056,
+        18
+      ],
+      "grid": [
+        3,
+        1,
+        1
+      ],
+      "station_type": "Hob",
+      "cook_step": "Pot",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [],
+  "sinks": [
+    {
+      "id": 1024216,
+      "pos": [
+        26.4,
+        0,
+        15.595
+      ],
+      "grid": [
+        7,
+        0,
+        -1
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        26.4,
+        0,
+        14.393
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 1024614,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        18,
+        0.5,
+        10.7999992
+      ],
+      "grid": [
+        0,
+        0,
+        -5
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 1024674,
+      "name": "utensil_pot_01",
+      "is_held": false,
+      "pos": [
+        21.6,
+        0.603719056,
+        18
+      ],
+      "grid": [
+        3,
+        1,
+        1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Pot",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1025590,
+      "name": "SushiFish (1)",
+      "is_held": false,
+      "pos": [
+        28.8,
+        0.5,
+        13.6001873
+      ],
+      "grid": [
+        9,
+        0,
+        -3
+      ],
+      "kind": "carryable",
+      "order_node": "SushiFish",
+      "is_throwable": true,
+      "work_progress": 0,
+      "work_stages": 8,
+      "chops_per_slice": 5
+    },
+    {
+      "id": 1025922,
+      "name": "utensil_pot_01 (1)",
+      "is_held": false,
+      "pos": [
+        25.2,
+        0.603719056,
+        18
+      ],
+      "grid": [
+        6,
+        1,
+        1
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Pot",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1026268,
+      "name": "Seaweed (3)",
+      "is_held": false,
+      "pos": [
+        5.59981251,
+        0.5,
+        19.2
+      ],
+      "grid": [
+        -10,
+        0,
+        2
+      ],
+      "kind": "carryable",
+      "order_node": "Seaweed",
+      "is_throwable": true
+    },
+    {
+      "id": 1026894,
+      "name": "Seaweed (2)",
+      "is_held": false,
+      "pos": [
+        25.60019,
+        0.5,
+        10.7999992
+      ],
+      "grid": [
+        6,
+        0,
+        -5
+      ],
+      "kind": "carryable",
+      "order_node": "Seaweed",
+      "is_throwable": true
+    },
+    {
+      "id": 1026964,
+      "name": "Seaweed (1)",
+      "is_held": false,
+      "pos": [
+        28.8,
+        0.5,
+        22.0001888
+      ],
+      "grid": [
+        9,
+        0,
+        4
+      ],
+      "kind": "carryable",
+      "order_node": "Seaweed",
+      "is_throwable": true
+    },
+    {
+      "id": 1027596,
+      "name": "SushiFish (2)",
+      "is_held": false,
+      "pos": [
+        10.0001869,
+        0.5,
+        10.7999992
+      ],
+      "grid": [
+        -7,
+        0,
+        -5
+      ],
+      "kind": "carryable",
+      "order_node": "SushiFish",
+      "is_throwable": true,
+      "work_progress": 0,
+      "work_stages": 8,
+      "chops_per_slice": 5
+    },
+    {
+      "id": 1028280,
+      "name": "SushiFish",
+      "is_held": false,
+      "pos": [
+        11.5998125,
+        0.5,
+        22.8
+      ],
+      "grid": [
+        -5,
+        0,
+        5
+      ],
+      "kind": "carryable",
+      "order_node": "SushiFish",
+      "is_throwable": true,
+      "work_progress": 0,
+      "work_stages": 8,
+      "chops_per_slice": 5
+    },
+    {
+      "id": 1028448,
+      "name": "Plate 3 (1)",
+      "is_held": false,
+      "pos": [
+        9.599999,
+        0.5,
+        18
+      ],
+      "grid": [
+        -7,
+        0,
+        1
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 1029390,
+      "name": "Plate 2",
+      "is_held": false,
+      "pos": [
+        26.4,
+        0.5,
+        13.2
+      ],
+      "grid": [
+        7,
+        0,
+        -3
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [
+    {
+      "id": 1,
+      "remaining": 169.194946,
+      "lifetime": 170,
+      "recipe": "Sushi_Fish"
+    },
+    {
+      "id": 2,
+      "remaining": 169.26033,
+      "lifetime": 170,
+      "recipe": "Sushi_Fish"
+    }
+  ],
+  "fires": []
+}

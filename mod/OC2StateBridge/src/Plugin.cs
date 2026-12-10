@@ -1,3 +1,5 @@
+using System;
+using System.Threading;
 using BepInEx;
 using BepInEx.Logging;
 using UnityEngine;
@@ -5,47 +7,138 @@ using UnityEngine;
 namespace OC2StateBridge
 {
     /// <summary>
-    /// BepInEx entry point. Every frame (main thread) it collects the full
-    /// kitchen state, hands it to the TCP state server, and keeps the input
-    /// injector hooked onto the bot-controlled player.
-    ///
-    /// Protocol (newline-delimited text on 127.0.0.1:8765):
-    ///   C->S "GET"            -> S->C one line of JSON state
-    ///   C->S "ACTION {json}"  -> S->C "OK"   (json: {"move":[x,y],"pickup":bool,"use":bool,"dash":bool,"player":0})
-    ///   C->S "PING"           -> S->C "PONG"
-    /// Press F9 in-game to dump a discovery report (component/type census) to
-    /// <game dir>\oc2bridge_discovery.log for validating field assumptions.
+    /// BepInEx entry point (v4: 2P Co-op, 25Hz In-Engine Pure-Geometry Skill Executor,
+    /// Dynamic Entity & Ego Terrain Extraction, Dedicated Background Deadlock Watchdog).
     /// </summary>
-    [BepInPlugin("com.oc2.statebridge", "OC2 State Bridge", "0.1.0")]
+    [BepInPlugin("com.oc2.statebridge", "OC2 State Bridge", "0.4.0")]
     public class Plugin : BaseUnityPlugin
     {
         private StateServer _server;
-        private float _nextDebugLog;
         private float _nextJanitor;
+        private float _nextPassiveCollect;
+        private float _lastWorkRealTime;
+        private float _maxIdleSec = 300f;
+        private float _watchdogSec = 45f;
+        private long _lastMainTickTicks = DateTime.UtcNow.Ticks;
+        private volatile bool _watchdogRunning = false;
+        private Thread _watchdogThread;
+
+        private System.IO.FileStream _recStream;
+        private Texture2D _recTex;
+        private int _recW;
+        private int _recH;
 
         private void Awake()
         {
-            // Port override lets a second game instance run its own bridge
-            // (parallel RL): OC2BRIDGE_PORT=8766 Overcooked2.exe
             int port = 8765;
-            string envPort = System.Environment.GetEnvironmentVariable("OC2BRIDGE_PORT");
+            string envPort = Environment.GetEnvironmentVariable("OC2BRIDGE_PORT");
             if (!string.IsNullOrEmpty(envPort)) int.TryParse(envPort, out port);
-            Logger.LogInfo("[OC2Bridge] awake, starting state server on 127.0.0.1:" + port);
+            if (Environment.GetEnvironmentVariable("OC2BRIDGE_SLIM") == "1")
+            {
+                QualitySettings.masterTextureLimit = 3;
+                QualitySettings.shadows = ShadowQuality.Disable;
+                AudioListener.pause = true;
+                AudioListener.volume = 0f;
+            }
+            string idleEnv = Environment.GetEnvironmentVariable("OC2BRIDGE_MAX_IDLE_SEC");
+            if (!string.IsNullOrEmpty(idleEnv))
+            {
+                float.TryParse(idleEnv, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out _maxIdleSec);
+            }
+            string wdEnv = Environment.GetEnvironmentVariable("OC2BRIDGE_WATCHDOG_SEC");
+            if (!string.IsNullOrEmpty(wdEnv))
+            {
+                float.TryParse(wdEnv, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out _watchdogSec);
+            }
+
+            _lastWorkRealTime = Time.realtimeSinceStartup;
+            Interlocked.Exchange(ref _lastMainTickTicks, DateTime.UtcNow.Ticks);
+            Logger.LogInfo("[OC2Bridge v4] awake, starting state server on 127.0.0.1:" + port +
+                " (watchdog=" + _watchdogSec + "s, idle=" + _maxIdleSec + "s)");
             _server = new StateServer(port, Logger);
             _server.Start();
+
+            // Dedicated background heartbeat watchdog: survives Unity main-thread deadlocks
+            // and prevents immortal zombies under Seccomp: 2 where kill() is blocked!
+            _watchdogRunning = true;
+            _watchdogThread = new Thread(WatchdogLoop);
+            _watchdogThread.IsBackground = true;
+            _watchdogThread.Start();
+        }
+
+        private void WatchdogLoop()
+        {
+            while (_watchdogRunning)
+            {
+                Thread.Sleep(2000);
+                if (!_watchdogRunning) break;
+                long now = DateTime.UtcNow.Ticks;
+
+                // 1. Main-thread deadlock detection (works even if a TCP client is connected!)
+                if (_watchdogSec > 0f)
+                {
+                    double stallSec = (now - Interlocked.Read(ref _lastMainTickTicks)) / 10000000.0;
+                    if (stallSec > _watchdogSec)
+                    {
+                        try { Logger.LogError("[OC2Bridge v4] WATCHDOG: Unity main thread stalled " + stallSec.ToString("F1") + "s -> Environment.Exit(0)"); } catch { }
+                        try { if (_server != null) _server.Stop(); } catch { }
+                        Environment.Exit(0);
+                    }
+                }
+
+                // 2. Command idle timeout (does NOT reset merely because a dead TCP socket stays open!)
+                if (_maxIdleSec > 0f && _server != null)
+                {
+                    double idleCmdSec = (now - _server.LastCommandTicks) / 10000000.0;
+                    if (idleCmdSec > _maxIdleSec)
+                    {
+                        try { Logger.LogInfo("[OC2Bridge v4] WATCHDOG: no commands for " + idleCmdSec.ToString("F1") + "s -> Environment.Exit(0)"); } catch { }
+                        try { if (_server != null) _server.Stop(); } catch { }
+                        Environment.Exit(0);
+                    }
+                }
+            }
         }
 
         private void Update()
         {
-            // GameObject APIs must run on the main thread -> collect here,
-            // the network thread only serves the latest snapshot string.
-            string json = StateExtractor.Collect();
-            _server.PublishState(json);
-            _server.PublishStations(StateExtractor.StationsJson);
+            Interlocked.Exchange(ref _lastMainTickTicks, DateTime.UtcNow.Ticks);
+
+            EnvControl.MaintainHeadless();
+            EnvControl.TickIntroSkip(Logger);
+            SkillExecutor.Tick(Logger);
+            EnvControl.TickLockstep(Logger);
+
+            if (!EnvControl.IsStepping && !EnvControl.IsPaused && !EnvControl.AutoSkipIntro && _server.HasClient
+                && Time.realtimeSinceStartup >= _nextPassiveCollect)
+            {
+                _nextPassiveCollect = Time.realtimeSinceStartup + 0.10f;
+                string json = StateExtractor.Collect(false, false);
+                _server.PublishState(json);
+            }
 
             InputInjector.EnsureHooked(Logger);
+            bool hadWork = _server.HasPendingWork || EnvControl.IsStepping || EnvControl.AutoSkipIntro;
             _server.DrainActions(DispatchCommand);
+            _server.DrainSync(DispatchSync);
             EnvControl.TickPendingLoad(Logger);
+            if (hadWork || EnvControl.IsStepping || EnvControl.AutoSkipIntro)
+            {
+                _lastWorkRealTime = Time.realtimeSinceStartup;
+            }
+
+            float idleSec = Time.realtimeSinceStartup - _lastWorkRealTime;
+            if (EnvControl.IsPaused && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
+            {
+                if (idleSec > 0.10f) Thread.Sleep(5);
+                else if (idleSec > 0.025f) Thread.Sleep(1);
+            }
+            else if (!_server.HasClient && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
+            {
+                Thread.Sleep(15);
+            }
 
             if (Time.time >= _nextJanitor)
             {
@@ -57,26 +150,209 @@ namespace OC2StateBridge
             {
                 Discovery.Dump(Logger);
             }
+        }
 
-            if (Time.time >= _nextDebugLog)
+        private void PerformCleanQuit()
+        {
+            _watchdogRunning = false;
+            try { if (_recStream != null) { _recStream.Flush(); _recStream.Close(); _recStream = null; } } catch { }
+            try { if (_server != null) _server.Stop(); } catch { }
+            try { Application.Quit(); } catch { }
+            Thread t = new Thread(delegate ()
             {
-                _nextDebugLog = Time.time + 2f;
-                Logger.LogInfo("[OC2Bridge] btn reads: JustPressed true/calls=" +
-                    PluginLogicalButton.s_justPressedTrue + "/" + PluginLogicalButton.s_justPressedCalls +
-                    " IsDown true/calls=" + PluginLogicalButton.s_isDownTrue + "/" + PluginLogicalButton.s_isDownCalls);
+                Thread.Sleep(200);
+                Environment.Exit(0);
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void DispatchSync(StateServer.SyncRequest req)
+        {
+            if (req.Command == "GET_STATUS")
+            {
+                // Ultra-lightweight status probe: ZERO PhysX / ZERO FindObjectsOfType! Safe during scene unload!
+                req.Response = StateExtractor.CollectStatus();
+                req.Done.Set();
+            }
+            else if (req.Command == "GET_LEVELINFO_FRESH")
+            {
+                string li = StateExtractor.CollectLevelInfoSafe();
+                _server.PublishLevelInfo(li);
+                req.Response = li;
+                req.Done.Set();
+            }
+            else if (req.Command == "GET_V4")
+            {
+                InputInjector.ForceRehook(Logger);
+                string json = StateExtractor.CollectStepV4(null);
+                _server.PublishState(json);
+                req.Response = json;
+                req.Done.Set();
+            }
+            else if (req.Command == "GET_FRESH")
+            {
+                string json = StateExtractor.Collect(true);
+                _server.PublishState(json);
+                _server.PublishStations(StateExtractor.StationsJson);
+                _server.PublishLevelInfo(StateExtractor.LevelInfoJson);
+                req.Response = json;
+                req.Done.Set();
+            }
+            else if (req.Command.StartsWith("STEP_SKILL_2P "))
+            {
+                // Format: STEP_SKILL_2P op0 tid0 dx0 dz0 op1 tid1 dx1 dz1 max_dt
+                string[] parts = req.Command.Substring(14).Trim().Split(' ');
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
+                int op0 = 0, tid0 = 0, op1 = 0, tid1 = 0;
+                float dx0 = 0f, dz0 = 0f, dx1 = 0f, dz1 = 0f, maxDt = 1.0f;
+                if (parts.Length >= 9)
+                {
+                    int.TryParse(parts[0], out op0);
+                    int.TryParse(parts[1], out tid0);
+                    float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out dx0);
+                    float.TryParse(parts[3], System.Globalization.NumberStyles.Float, inv, out dz0);
+                    int.TryParse(parts[4], out op1);
+                    int.TryParse(parts[5], out tid1);
+                    float.TryParse(parts[6], System.Globalization.NumberStyles.Float, inv, out dx1);
+                    float.TryParse(parts[7], System.Globalization.NumberStyles.Float, inv, out dz1);
+                    float.TryParse(parts[8], System.Globalization.NumberStyles.Float, inv, out maxDt);
+                }
+                SkillExecutor.StartSkillStep(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, delegate (string json)
+                {
+                    _server.PublishState(json);
+                    req.Response = json;
+                    req.Done.Set();
+                }, Logger);
+            }
+            else if (req.Command.StartsWith("STEP_SYNC "))
+            {
+                float dt = 0.2f;
+                float.TryParse(req.Command.Substring(10).Trim(),
+                    System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out dt);
+                EnvControl.StartLockstep(dt, delegate (string json)
+                {
+                    _server.PublishState(json);
+                    req.Response = json;
+                    req.Done.Set();
+                });
+            }
+            else if (req.Command.StartsWith("STEP_2P "))
+            {
+                string[] parts = req.Command.Substring(8).Trim().Split(' ');
+                float dt = 0.2f;
+                if (parts.Length >= 11)
+                {
+                    var inv = System.Globalization.CultureInfo.InvariantCulture;
+                    float mx0 = float.Parse(parts[0], inv);
+                    float my0 = float.Parse(parts[1], inv);
+                    bool p0 = parts[2] == "1";
+                    bool u0 = parts[3] == "1";
+                    bool d0 = parts[4] == "1";
+                    float mx1 = float.Parse(parts[5], inv);
+                    float my1 = float.Parse(parts[6], inv);
+                    bool p1 = parts[7] == "1";
+                    bool u1 = parts[8] == "1";
+                    bool d1 = parts[9] == "1";
+                    dt = float.Parse(parts[10], inv);
+                    InputInjector.ApplyFast(0, mx0, my0, p0, u0, d0);
+                    InputInjector.ApplyFast(1, mx1, my1, p1, u1, d1);
+                }
+                EnvControl.StartLockstep(dt, delegate (string json)
+                {
+                    _server.PublishState(json);
+                    req.Response = json;
+                    req.Done.Set();
+                });
+            }
+            else if (req.Command.StartsWith("REC_START "))
+            {
+                string path = req.Command.Substring(10).Trim();
+                try
+                {
+                    if (_recStream != null) { _recStream.Close(); _recStream = null; }
+                    string dir = System.IO.Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                    _recStream = new System.IO.FileStream(path, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.Read, 1024 * 1024);
+                    req.Response = "OK";
+                }
+                catch (Exception e) { req.Response = "ERR " + e.Message; }
+                req.Done.Set();
+            }
+            else if (req.Command == "REC_STOP")
+            {
+                if (_recStream != null) { _recStream.Flush(); _recStream.Close(); _recStream = null; }
+                req.Response = "OK";
+                req.Done.Set();
+            }
+            else if (req.Command == "REC_FRAME")
+            {
+                StartCoroutine(CaptureFrameCoroutine(req, null));
+            }
+            else if (req.Command.StartsWith("SCREENSHOT "))
+            {
+                string path = req.Command.Substring(11).Trim();
+                StartCoroutine(CaptureFrameCoroutine(req, path));
+            }
+            else
+            {
+                req.Response = "{\"error\":\"unknown sync\"}";
+                req.Done.Set();
             }
         }
 
-        /// <summary>Main-thread dispatch of queued client commands.</summary>
+        private System.Collections.IEnumerator CaptureFrameCoroutine(StateServer.SyncRequest req, string singlePath)
+        {
+            yield return new WaitForEndOfFrame();
+            try
+            {
+                int w = Screen.width;
+                int h = Screen.height;
+                if (_recTex == null || _recW != w || _recH != h)
+                {
+                    if (_recTex != null) UnityEngine.Object.Destroy(_recTex);
+                    _recTex = new Texture2D(w, h, TextureFormat.RGB24, false);
+                    _recW = w;
+                    _recH = h;
+                }
+                _recTex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                _recTex.Apply(false, false);
+                byte[] jpg = ImageConversion.EncodeToJPG(_recTex, 88);
+                if (!string.IsNullOrEmpty(singlePath))
+                {
+                    string dir = System.IO.Path.GetDirectoryName(singlePath);
+                    if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
+                    System.IO.File.WriteAllBytes(singlePath, jpg);
+                }
+                else if (_recStream != null)
+                {
+                    _recStream.Write(jpg, 0, jpg.Length);
+                }
+                req.Response = "OK " + w + " " + h + " " + jpg.Length;
+            }
+            catch (Exception e) { req.Response = "ERR " + e.Message; }
+            req.Done.Set();
+        }
+
         private void DispatchCommand(string cmd)
         {
             if (cmd == "@RESET")
             {
                 EnvControl.RestartLevel(Logger);
             }
+            else if (cmd == "@QUIT")
+            {
+                Logger.LogInfo("[OC2Bridge] QUIT requested, shutting down cleanly...");
+                PerformCleanQuit();
+            }
             else if (cmd == "@ENGAGE")
             {
                 EnvControl.Engage(Logger);
+            }
+            else if (cmd == "@SETUP_2P")
+            {
+                EnvControl.EnsureTwoPlayerCoop(Logger);
             }
             else if (cmd.StartsWith("@TIMESCALE "))
             {
@@ -89,6 +365,34 @@ namespace OC2StateBridge
             else if (cmd.StartsWith("@LOADLEVEL "))
             {
                 EnvControl.LoadLevelBySceneName(cmd.Substring(11).Trim(), Logger);
+            }
+            else if (cmd.StartsWith("@PAUSE "))
+            {
+                EnvControl.SetPaused(cmd.Substring(7).Trim() == "1", Logger);
+            }
+            else if (cmd.StartsWith("@HEADLESS "))
+            {
+                EnvControl.SetHeadless(cmd.Substring(10).Trim() == "1", Logger);
+            }
+            else if (cmd.StartsWith("@CONFIG "))
+            {
+                string[] kv = cmd.Substring(8).Trim().Split('=');
+                if (kv.Length == 2)
+                {
+                    int iv = 0;
+                    int.TryParse(kv[1], out iv);
+                    if (kv[0] == "janitor") Janitor.Enabled = (kv[1] == "1");
+                    else if (kv[0] == "clean_interact") SemanticActions.CleanMode = (kv[1] == "1");
+                    else if (kv[0] == "target_fps") Application.targetFrameRate = iv;
+                    else if (kv[0] == "capture_fps") Time.captureFramerate = iv;
+                    else if (kv[0] == "skill_timescale")
+                    {
+                        float fv = 2.0f;
+                        if (float.TryParse(kv[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out fv))
+                            EnvControl.SkillTimeScale = Mathf.Clamp(fv, 1.0f, 3.0f);
+                    }
+                    Logger.LogInfo("[OC2Bridge] config " + kv[0] + "=" + kv[1]);
+                }
             }
             else if (cmd.StartsWith("@MODE "))
             {
@@ -106,7 +410,6 @@ namespace OC2StateBridge
             }
             else if (cmd.StartsWith("@FETCHCRATE "))
             {
-                // @FETCHCRATE <player> <x> <z>
                 string[] parts = cmd.Substring(12).Split(' ');
                 Logger.LogInfo("[OC2Bridge] fetchcrate: " + SemanticActions.FetchCrate(
                     int.Parse(parts[0]),
@@ -115,7 +418,6 @@ namespace OC2StateBridge
             }
             else if (cmd.StartsWith("@PLACEBOARD "))
             {
-                // @PLACEBOARD <player> <x> <z>
                 string[] parts = cmd.Substring(12).Split(' ');
                 Logger.LogInfo("[OC2Bridge] placeboard: " + SemanticActions.PlaceOnBoard(
                     int.Parse(parts[0]),
@@ -129,12 +431,11 @@ namespace OC2StateBridge
             }
             else if (cmd.StartsWith("@SETPOS "))
             {
-                // @SETPOS <player> <x> <y> <z>
                 string[] parts = cmd.Substring(8).Split(' ');
                 if (parts.Length == 4)
                 {
                     int p = int.Parse(parts[0]);
-                    UnityEngine.Vector3 pos = new UnityEngine.Vector3(
+                    Vector3 pos = new Vector3(
                         float.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
                         float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture),
                         float.Parse(parts[3], System.Globalization.CultureInfo.InvariantCulture));
@@ -149,12 +450,14 @@ namespace OC2StateBridge
 
         private void OnDestroy()
         {
+            _watchdogRunning = false;
+            if (_recStream != null) { _recStream.Close(); _recStream = null; }
+            if (_recTex != null) { UnityEngine.Object.Destroy(_recTex); _recTex = null; }
             if (_server != null) _server.Stop();
         }
 
         private void LateUpdate()
         {
-            // runs after the game's own Update-pass timeScale writes
             EnvControl.ApplyTimeScale();
         }
     }

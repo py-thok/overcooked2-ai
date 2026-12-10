@@ -1,0 +1,344 @@
+{
+  "seq": 2681,
+  "t": 46.4577522,
+  "scene": "s_sushi_1_2",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 150,
+    "time_remaining": 150,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      8,
+      1,
+      5
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        8.376291,
+        0,
+        6.99580574
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -4,
+        0,
+        1
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        15.6062918,
+        0,
+        4.845806
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        2,
+        0,
+        -1
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 532234,
+      "name": "utensil_pot_01 (2)",
+      "pos": [
+        14.4,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        1,
+        1,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "Pot",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 537930,
+      "name": "utensil_pot_01 (1)",
+      "pos": [
+        15.6,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        2,
+        1,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "Pot",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 532870,
+      "name": "utensil_pot_01",
+      "pos": [
+        13.2,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        0,
+        1,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "Pot",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [],
+  "sinks": [],
+  "items": [
+    {
+      "id": 532234,
+      "name": "utensil_pot_01 (2)",
+      "is_held": false,
+      "pos": [
+        14.4,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        1,
+        1,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Pot",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 532626,
+      "name": "Plate 5",
+      "is_held": false,
+      "pos": [
+        13.2,
+        0.5,
+        9.6
+      ],
+      "grid": [
+        0,
+        0,
+        3
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 532870,
+      "name": "utensil_pot_01",
+      "is_held": false,
+      "pos": [
+        13.2,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        0,
+        1,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Pot",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 534632,
+      "name": "equipment_plate_01 (2)",
+      "is_held": false,
+      "pos": [
+        12,
+        0.5,
+        1.19999981
+      ],
+      "grid": [
+        -1,
+        0,
+        -4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 534710,
+      "name": "equipment_plate_01",
+      "is_held": false,
+      "pos": [
+        16.8,
+        0.5,
+        1.19999981
+      ],
+      "grid": [
+        3,
+        0,
+        -4
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 536060,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        5.99999952,
+        0.5,
+        9.6
+      ],
+      "grid": [
+        -6,
+        0,
+        3
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 537324,
+      "name": "equipment_plate_01 (1)",
+      "is_held": false,
+      "pos": [
+        12,
+        0.5,
+        9.6
+      ],
+      "grid": [
+        -1,
+        0,
+        3
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 537930,
+      "name": "utensil_pot_01 (1)",
+      "is_held": false,
+      "pos": [
+        15.6,
+        0.603719056,
+        1.19999981
+      ],
+      "grid": [
+        2,
+        1,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "Pot",
+      "is_cooked": false,
+      "is_burning": false
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

@@ -1,0 +1,413 @@
+"""v4 Hybrid Ego-Terrain CNN + Pre-LN Entity Transformer + RL^2 GRU + Pointer Skill Head + Independent CTDE Dual-Head Critic.
+
+Key v4 architectural upgrades:
+  1. ZERO nn.Dropout everywhere (exact PPO logp ratio == 1.0 + clean High-UTD compatibility).
+  2. EgoTerrainResNet over live 9x9 PhysX terrain (10 ch) — zero static GridManager, full obstacle/chasm/belt vision.
+  3. Dynamic Pointer Skill Head over MAX_ENT=112 live entity tokens x 3 skills (INTERACT, WORK, THROW_AT)
+     + 9 universal escape actions (WAIT + 8-dir RAW_MOVE for moving-platform piloting / unsticking).
+  4. COMPLETELY INDEPENDENT CTDE Centralized Critic Transformer (`V_ext`, `V_int` with Dual PopArt):
+     fixes v3's shared-backbone gradient corruption where non-stationary V_int destroyed Actor features!
+  5. Exact Chunked Recurrent BPTT (`forward_seq`) with episode-boundary GRU hidden resets.
+"""
+from __future__ import annotations
+
+import math
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from oc2_rl.real_native.native_obs import (
+    D_ENT,
+    D_GLOB,
+    EGO_GRID_C,
+    MAX_ACTIONS,
+    MAX_ENT,
+    NUM_ENTITY_SKILLS,
+    NUM_ESCAPE_ACTIONS,
+)
+
+
+class PopArtValueHead(nn.Module):
+    """Output-preserving PopArt value head (van Hasselt et al., 2016)."""
+
+    def __init__(self, in_dim: int, beta: float = 0.01, min_std: float = 0.1):
+        super().__init__()
+        self.linear = nn.Linear(in_dim, 1)
+        nn.init.orthogonal_(self.linear.weight, gain=1.0)
+        nn.init.zeros_(self.linear.bias)
+        self.beta = float(beta)
+        self.min_std = float(min_std)
+        self.register_buffer("mu", torch.zeros(1))
+        self.register_buffer("nu", torch.ones(1))
+        self.register_buffer("sigma", torch.ones(1))
+        self.register_buffer("initialized", torch.zeros(1, dtype=torch.bool))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x) * self.sigma + self.mu
+
+    def normalize(self, v: torch.Tensor) -> torch.Tensor:
+        return (v - self.mu) / self.sigma
+
+    @torch.no_grad()
+    def update_stats(self, targets: torch.Tensor) -> None:
+        if targets.numel() == 0:
+            return
+        flat = targets.detach().float().reshape(-1)
+        batch_mean = flat.mean()
+        batch_sq = (flat ** 2).mean()
+        old_mu = self.mu.clone()
+        old_sigma = self.sigma.clone()
+        if not bool(self.initialized.item()):
+            self.mu.copy_(batch_mean.view(1))
+            self.nu.copy_(batch_sq.view(1))
+            self.initialized.fill_(True)
+        else:
+            self.mu.mul_(1.0 - self.beta).add_(batch_mean.view(1) * self.beta)
+            self.nu.mul_(1.0 - self.beta).add_(batch_sq.view(1) * self.beta)
+        var = torch.clamp(self.nu - self.mu ** 2, min=self.min_std ** 2)
+        new_sigma = torch.sqrt(var)
+        self.sigma.copy_(new_sigma)
+        # Preserve denormalized output exactly
+        self.linear.weight.mul_(old_sigma / new_sigma)
+        self.linear.bias.mul_(old_sigma).add_(old_mu - self.mu).div_(new_sigma)
+
+
+def _ortho_init(m: nn.Module, gain: float = math.sqrt(2.0)) -> None:
+    if isinstance(m, (nn.Linear, nn.Conv2d)):
+        nn.init.orthogonal_(m.weight, gain=gain)
+        if m.bias is not None:
+            nn.init.zeros_(m.bias)
+
+
+class ResBlock2D(nn.Module):
+    def __init__(self, ch: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(ch, ch, kernel_size=3, padding=1)
+        self.gn1 = nn.GroupNorm(8, ch)
+        self.conv2 = nn.Conv2d(ch, ch, kernel_size=3, padding=1)
+        self.gn2 = nn.GroupNorm(8, ch)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.gelu(self.gn1(self.conv1(x)))
+        h = self.gn2(self.conv2(h))
+        return F.gelu(x + h)
+
+
+class EgoTerrainResNet(nn.Module):
+    """Compact zero-BatchNorm, zero-Dropout ResNet over live 9x9 PhysX ego terrain (10 ch)."""
+
+    def __init__(self, in_ch: int = EGO_GRID_C, out_dim: int = 192):
+        super().__init__()
+        self.stem = nn.Conv2d(in_ch, 32, kernel_size=3, padding=1)
+        self.gn0 = nn.GroupNorm(8, 32)
+        self.b1 = ResBlock2D(32)
+        self.down = nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1)  # 9x9 -> 5x5
+        self.gn1 = nn.GroupNorm(8, 64)
+        self.b2 = ResBlock2D(64)
+        self.pool = nn.AdaptiveAvgPool2d((3, 3))  # 64 * 9 = 576
+        self.proj = nn.Sequential(
+            nn.Linear(64 * 9, out_dim),
+            nn.LayerNorm(out_dim),
+            nn.GELU(),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = F.gelu(self.gn0(self.stem(x)))
+        h = self.b1(h)
+        h = F.gelu(self.gn1(self.down(h)))
+        h = self.b2(h)
+        return self.proj(self.pool(h).flatten(1))
+
+
+class PreLNTransformerBlock(nn.Module):
+    """Zero-dropout Pre-LayerNorm Multi-Head Self-Attention + GELU FFN."""
+
+    def __init__(self, d_model: int, n_heads: int):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=0.0, batch_first=True)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * 2),
+            nn.GELU(),
+            nn.Linear(d_model * 2, d_model),
+        )
+
+    def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+        h = self.ln1(x)
+        attn_out, _ = self.attn(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)
+        x = x + attn_out
+        x = x + self.ffn(self.ln2(x))
+        return x
+
+
+class NativeV4PointerActor(nn.Module):
+    """Ego Terrain CNN + Entity Transformer + RL^2 GRU + Pointer Skill Head (3*MAX_ENT + 9)."""
+
+    def __init__(
+        self,
+        d_model: int = 192,
+        n_heads: int = 6,
+        n_layers: int = 4,
+        hidden_dim: int = 256,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.hidden_dim = hidden_dim
+
+        self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model)
+        self.ent_proj = nn.Sequential(
+            nn.Linear(D_ENT, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.glob_proj = nn.Sequential(
+            nn.Linear(D_GLOB, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.final_ln = nn.LayerNorm(d_model)
+
+        self.pool_q = nn.Linear(d_model, d_model)
+        self.pool_k = nn.Linear(d_model, d_model)
+        self.pool_v = nn.Linear(d_model, d_model)
+
+        self.pre_gru = nn.Sequential(
+            nn.Linear(d_model * 4, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.gru = nn.GRU(hidden_dim, hidden_dim, batch_first=True)
+
+        # Dynamic Pointer Skill Head (INTERACT, WORK, THROW_AT per live entity) + 9 escape actions
+        self.skill_queries = nn.Linear(hidden_dim, NUM_ENTITY_SKILLS * d_model)
+        self.ent_keys = nn.Linear(d_model, d_model)
+        self.ent_skill_bias = nn.Linear(d_model, NUM_ENTITY_SKILLS)
+        self.escape_head = nn.Linear(hidden_dim, NUM_ESCAPE_ACTIONS)
+
+        self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
+        _ortho_init(self.skill_queries, gain=0.01)
+        _ortho_init(self.ent_skill_bias, gain=0.01)
+        _ortho_init(self.escape_head, gain=0.01)
+
+    def encode_frame(
+        self,
+        ego_grid: torch.Tensor,     # (N, C, 9, 9)
+        entities: torch.Tensor,     # (N, K, D_ENT)
+        entity_mask: torch.Tensor,  # (N, K) True=valid
+        globals_vec: torch.Tensor,  # (N, D_GLOB)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        cnn_feat = self.cnn(ego_grid)
+        h = self.ent_proj(entities)
+        g = self.glob_proj(globals_vec)
+
+        valid = entity_mask.clone()
+        valid[:, 0] = True
+        pad_mask = ~valid
+        for blk in self.blocks:
+            h = blk(h, key_padding_mask=pad_mask)
+        h = self.final_ln(h)  # (N, K, d)
+
+        q = self.pool_q(g).unsqueeze(1)
+        k = self.pool_k(h)
+        v = self.pool_v(h)
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_model)
+        scores = scores.masked_fill(pad_mask.unsqueeze(1), -1e9)
+        w = torch.softmax(scores, dim=-1)
+        pooled = torch.matmul(w, v).squeeze(1)
+
+        self_tok = h[:, 0, :]
+        fused = self.pre_gru(torch.cat([cnn_feat, self_tok, pooled, g], dim=-1))  # (N, hidden_dim)
+        return fused, h
+
+    def forward_seq(
+        self,
+        ego_grid: torch.Tensor,     # (B, L, C, 9, 9)
+        entities: torch.Tensor,     # (B, L, K, D_ENT)
+        entity_mask: torch.Tensor,  # (B, L, K)
+        globals_vec: torch.Tensor,  # (B, L, D_GLOB)
+        h_in: torch.Tensor,         # (1, B, hidden_dim)
+        resets: Optional[torch.Tensor] = None,  # (B, L) float 1.0 where episode reset BEFORE step t
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, L, K, _ = entities.shape
+        M = B * L
+        feat_flat, h_ent_flat = self.encode_frame(
+            ego_grid.reshape(M, *ego_grid.shape[2:]),
+            entities.reshape(M, K, D_ENT),
+            entity_mask.reshape(M, K),
+            globals_vec.reshape(M, D_GLOB),
+        )
+        feat = feat_flat.reshape(B, L, self.hidden_dim)
+
+        if resets is None or not torch.any(resets > 0.5):
+            out, h_next = self.gru(feat, h_in)
+        else:
+            outs = []
+            h_cur = h_in
+            for t in range(L):
+                m = (1.0 - resets[:, t]).view(1, B, 1)
+                h_cur = h_cur * m
+                o_t, h_cur = self.gru(feat[:, t : t + 1, :], h_cur)
+                outs.append(o_t)
+            out = torch.cat(outs, dim=1)
+            h_next = h_cur
+
+        # Pointer skill logits over all K entities
+        out_flat = out.reshape(M, self.hidden_dim)
+        sq = self.skill_queries(out_flat).view(M, NUM_ENTITY_SKILLS, self.d_model)
+        ek = self.ent_keys(h_ent_flat)  # (M, K, d)
+        ptr = torch.einsum("msd,mkd->mks", sq, ek) / math.sqrt(self.d_model)
+        ptr = ptr + self.ent_skill_bias(h_ent_flat)  # (M, K, 3)
+        ptr_flat = ptr.reshape(M, K * NUM_ENTITY_SKILLS)
+        esc_flat = self.escape_head(out_flat)  # (M, 9)
+        logits = torch.cat([ptr_flat, esc_flat], dim=-1).reshape(B, L, MAX_ACTIONS)
+        return logits, out, h_next
+
+
+class NativeV4IndependentDualCritic(nn.Module):
+    """Independent Centralized Dual-Head CTDE Critic (zero weight sharing with Actor!).
+
+    Consumes Chef 0's global entity view + BOTH chefs' ego terrain & global vectors so
+    V_ext and V_int never corrupt the Actor's Transformer/GRU representation!
+    """
+
+    def __init__(
+        self,
+        d_model: int = 160,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        hidden_dim: int = 256,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model // 2)
+        self.ent_proj = nn.Sequential(
+            nn.Linear(D_ENT, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+        )
+        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.final_ln = nn.LayerNorm(d_model)
+        self.pool1 = nn.Linear(d_model, 1)
+        self.pool2 = nn.Linear(d_model, 1)
+
+        # Features: p0_tok(d) + p1_tok(d) + pool1(d) + pool2(d) + cnn0(d/2) + cnn1(d/2) + g0(32) + g1(32)
+        in_dim = d_model * 5 + D_GLOB * 2
+        self.trunk = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.v_ext_head = PopArtValueHead(hidden_dim, beta=0.01, min_std=0.1)
+        self.v_int_head = PopArtValueHead(hidden_dim, beta=0.02, min_std=0.1)
+        self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
+
+    def _attn_pool(self, h: torch.Tensor, pad_mask: torch.Tensor, scorer: nn.Linear) -> torch.Tensor:
+        w = scorer(h).squeeze(-1).masked_fill(pad_mask, -1e9)
+        alpha = torch.softmax(w, dim=-1).unsqueeze(-1)
+        return (h * alpha).sum(dim=1)
+
+    def forward(
+        self,
+        ego0: torch.Tensor,        # (N, C, 9, 9)
+        ego1: torch.Tensor,        # (N, C, 9, 9)
+        ent0: torch.Tensor,        # (N, K, D_ENT)
+        emask0: torch.Tensor,      # (N, K) True=valid
+        g0: torch.Tensor,          # (N, D_GLOB)
+        g1: torch.Tensor,          # (N, D_GLOB)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        c0 = self.cnn(ego0)
+        c1 = self.cnn(ego1)
+        h = self.ent_proj(ent0)
+        valid = emask0.clone()
+        valid[:, 0] = True
+        pad_mask = ~valid
+        for blk in self.blocks:
+            h = blk(h, key_padding_mask=pad_mask)
+        h = self.final_ln(h)
+
+        p0_tok = h[:, 0, :]
+        p1_tok = h[:, 1, :]
+        g_pool1 = self._attn_pool(h, pad_mask, self.pool1)
+        g_pool2 = self._attn_pool(h, pad_mask, self.pool2)
+
+        feat = self.trunk(torch.cat([p0_tok, p1_tok, g_pool1, g_pool2, c0, c1, g0, g1], dim=-1))
+        return self.v_ext_head(feat).squeeze(-1), self.v_int_head(feat).squeeze(-1)
+
+
+class NativeRealMAPPOAgent(nn.Module):
+    """v4 Native Real-Unity 2P Co-op MAPPO Agent (Pointer Actor + Independent Dual-Head CTDE Critic)."""
+
+    def __init__(
+        self,
+        d_model: int = 192,
+        n_heads: int = 6,
+        actor_layers: int = 4,
+        critic_d_model: int = 160,
+        critic_layers: int = 2,
+        hidden_dim: int = 256,
+    ):
+        super().__init__()
+        self.actor = NativeV4PointerActor(
+            d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim
+        )
+        self.critic = NativeV4IndependentDualCritic(
+            d_model=critic_d_model, n_heads=4, n_layers=critic_layers, hidden_dim=hidden_dim
+        )
+        self.hidden_dim = hidden_dim
+
+    def init_hidden(self, batch_agents: int, device: torch.device) -> torch.Tensor:
+        return torch.zeros(1, batch_agents, self.hidden_dim, device=device)
+
+    def critic_values(
+        self,
+        ego_grid: torch.Tensor,     # (E, 2, C, 9, 9)
+        entities: torch.Tensor,     # (E, 2, K, D_ENT)
+        entity_mask: torch.Tensor,  # (E, 2, K)
+        globals_vec: torch.Tensor,  # (E, 2, D_GLOB)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.critic(
+            ego_grid[:, 0], ego_grid[:, 1],
+            entities[:, 0], entity_mask[:, 0],
+            globals_vec[:, 0], globals_vec[:, 1],
+        )
+
+    def act(
+        self,
+        ego_grid: torch.Tensor,     # (E*2, C, 9, 9)
+        entities: torch.Tensor,     # (E*2, K, D_ENT)
+        entity_mask: torch.Tensor,  # (E*2, K)
+        globals_vec: torch.Tensor,  # (E*2, D_GLOB)
+        action_mask: torch.Tensor,  # (E*2, MAX_ACTIONS)
+        h_in: torch.Tensor,         # (1, E*2, H)
+        deterministic: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        logits, _, h_next = self.actor.forward_seq(
+            ego_grid.unsqueeze(1),
+            entities.unsqueeze(1),
+            entity_mask.unsqueeze(1),
+            globals_vec.unsqueeze(1),
+            h_in,
+        )
+        safe_mask = action_mask.clone()
+        safe_mask[:, MAX_ENT * NUM_ENTITY_SKILLS] = True  # WAIT always safe
+        logits = logits.squeeze(1).masked_fill(~safe_mask, -1e9)
+        dist = torch.distributions.Categorical(logits=logits)
+        acts = logits.argmax(dim=-1) if deterministic else dist.sample()
+        logp = dist.log_prob(acts)
+
+        E = ego_grid.shape[0] // 2
+        v_ext, v_int = self.critic_values(
+            ego_grid.reshape(E, 2, *ego_grid.shape[1:]),
+            entities.reshape(E, 2, *entities.shape[1:]),
+            entity_mask.reshape(E, 2, *entity_mask.shape[1:]),
+            globals_vec.reshape(E, 2, *globals_vec.shape[1:]),
+        )
+        return acts, logp, v_ext, v_int, h_next

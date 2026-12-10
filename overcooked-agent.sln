@@ -1,0 +1,41 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.5.2.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "mod", "mod", "{4721CDBE-9835-733F-D50B-18F505229922}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "work", "work", "{169F9964-4321-BFA7-3D0F-CC406FE73C48}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OC2StateBridge", "mod\OC2StateBridge\OC2StateBridge.csproj", "{31C41BF7-F590-FA05-E7F4-73D045205C0E}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "decomp", "decomp", "{A3F46E30-DF61-A04C-B88C-D4B22BFC92B0}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Assembly-CSharp", "work\decomp\AssemblyCSharp\Assembly-CSharp.csproj", "{4E576BB8-869F-EE11-89AE-085FAE8E140F}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{31C41BF7-F590-FA05-E7F4-73D045205C0E}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{31C41BF7-F590-FA05-E7F4-73D045205C0E}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{31C41BF7-F590-FA05-E7F4-73D045205C0E}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{31C41BF7-F590-FA05-E7F4-73D045205C0E}.Release|Any CPU.Build.0 = Release|Any CPU
+		{4E576BB8-869F-EE11-89AE-085FAE8E140F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{4E576BB8-869F-EE11-89AE-085FAE8E140F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{4E576BB8-869F-EE11-89AE-085FAE8E140F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{4E576BB8-869F-EE11-89AE-085FAE8E140F}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{31C41BF7-F590-FA05-E7F4-73D045205C0E} = {4721CDBE-9835-733F-D50B-18F505229922}
+		{A3F46E30-DF61-A04C-B88C-D4B22BFC92B0} = {169F9964-4321-BFA7-3D0F-CC406FE73C48}
+		{4E576BB8-869F-EE11-89AE-085FAE8E140F} = {A3F46E30-DF61-A04C-B88C-D4B22BFC92B0}
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {3D12EF55-8897-4701-93DC-2501E3355F4D}
+	EndGlobalSection
+EndGlobal

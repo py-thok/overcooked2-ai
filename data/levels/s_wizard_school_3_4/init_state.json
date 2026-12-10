@@ -1,0 +1,426 @@
+{
+  "seq": 6843,
+  "t": 316.83432,
+  "scene": "s_wizard_school_3_4",
+  "in_round": true,
+  "round": {
+    "time_elapsed": 0,
+    "time_limit": 240,
+    "time_remaining": 240,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "multiplier": 0,
+    "combo": 0,
+    "deliveries": 0
+  },
+  "grid": {
+    "active": true,
+    "half_size": [
+      10,
+      2,
+      4
+    ]
+  },
+  "players": [
+    {
+      "i": 0,
+      "name": "Player 1",
+      "pos": [
+        16.09629,
+        -1.83562374,
+        3.055806
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        -3,
+        -2,
+        -4
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    },
+    {
+      "i": 1,
+      "name": "Player 2",
+      "pos": [
+        21.8962917,
+        -1.83562374,
+        2.91580582
+      ],
+      "fwd": [
+        -8.742278e-08,
+        0,
+        -1
+      ],
+      "vel": [
+        0,
+        0,
+        0
+      ],
+      "grid": [
+        2,
+        -2,
+        -4
+      ],
+      "player_id": 0,
+      "move_sign": [
+        1,
+        1
+      ],
+      "input": {
+        "move": [
+          0,
+          0
+        ],
+        "pickup": false,
+        "use": false,
+        "dash": false
+      },
+      "held": null
+    }
+  ],
+  "cookers": [
+    {
+      "id": 1155986,
+      "name": "utensil_frying_pan_01 (1)",
+      "pos": [
+        25.2,
+        -1.231281,
+        3.59999943
+      ],
+      "grid": [
+        5,
+        -2,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "FryingPan",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1155558,
+      "name": "utensil_frying_pan_01",
+      "pos": [
+        13.2,
+        -1.231281,
+        3.59999943
+      ],
+      "grid": [
+        -5,
+        -2,
+        -4
+      ],
+      "station_type": "Hob",
+      "cook_step": "FryingPan",
+      "progress": 0,
+      "cook_time": 12,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1156918,
+      "name": "utensil_mixer_01 (1)",
+      "pos": [
+        21.608,
+        -1.235,
+        1.395
+      ],
+      "grid": [
+        2,
+        -2,
+        -4
+      ],
+      "station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    },
+    {
+      "id": 1156234,
+      "name": "utensil_mixer_01",
+      "pos": [
+        16.8079987,
+        -1.235,
+        1.39500046
+      ],
+      "grid": [
+        -2,
+        -2,
+        -4
+      ],
+      "station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "progress": 0,
+      "cook_time": 10,
+      "is_cooked": false,
+      "is_burning": false,
+      "on_fire": false,
+      "state": "Raw",
+      "contents": []
+    }
+  ],
+  "mixers": [
+    {
+      "id": 1156918,
+      "name": "utensil_mixer_01 (1)",
+      "pos": [
+        21.608,
+        -1.235,
+        1.395
+      ],
+      "grid": [
+        2,
+        -2,
+        -4
+      ],
+      "progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false,
+      "state": "Unmixed",
+      "contents": []
+    },
+    {
+      "id": 1156234,
+      "name": "utensil_mixer_01",
+      "pos": [
+        16.8079987,
+        -1.235,
+        1.39500046
+      ],
+      "grid": [
+        -2,
+        -2,
+        -4
+      ],
+      "progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false,
+      "state": "Unmixed",
+      "contents": []
+    }
+  ],
+  "sinks": [
+    {
+      "id": 1157154,
+      "pos": [
+        10.807,
+        0,
+        9.6
+      ],
+      "grid": [
+        -7,
+        -1,
+        -2
+      ],
+      "plate_count": 0,
+      "cleaning_timer": 0,
+      "clean_plate_time": 3,
+      "drying_pos": [
+        9.605,
+        0,
+        9.6
+      ]
+    }
+  ],
+  "items": [
+    {
+      "id": 1153606,
+      "name": "utensil_fire_extinguisher_01",
+      "is_held": false,
+      "pos": [
+        25.2,
+        -1.335,
+        2.4
+      ],
+      "grid": [
+        5,
+        -2,
+        -4
+      ],
+      "kind": "carryable",
+      "is_throwable": false
+    },
+    {
+      "id": 1155526,
+      "name": "Plate 5 (1)",
+      "is_held": false,
+      "pos": [
+        8.4,
+        0.5,
+        10.8
+      ],
+      "grid": [
+        -9,
+        -1,
+        -1
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    },
+    {
+      "id": 1155558,
+      "name": "utensil_frying_pan_01",
+      "is_held": false,
+      "pos": [
+        13.2,
+        -1.231281,
+        3.59999943
+      ],
+      "grid": [
+        -5,
+        -2,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "FryingPan",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1155986,
+      "name": "utensil_frying_pan_01 (1)",
+      "is_held": false,
+      "pos": [
+        25.2,
+        -1.231281,
+        3.59999943
+      ],
+      "grid": [
+        5,
+        -2,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 12,
+      "cook_station_type": "Hob",
+      "cook_step": "FryingPan",
+      "is_cooked": false,
+      "is_burning": false
+    },
+    {
+      "id": 1156234,
+      "name": "utensil_mixer_01",
+      "is_held": false,
+      "pos": [
+        16.8079987,
+        -1.235,
+        1.39500046
+      ],
+      "grid": [
+        -2,
+        -2,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "is_cooked": false,
+      "is_burning": false,
+      "mix_progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false
+    },
+    {
+      "id": 1156918,
+      "name": "utensil_mixer_01 (1)",
+      "is_held": false,
+      "pos": [
+        21.608,
+        -1.235,
+        1.395
+      ],
+      "grid": [
+        2,
+        -2,
+        -4
+      ],
+      "kind": "utensil",
+      "is_throwable": false,
+      "contents": [],
+      "cook_progress": 0,
+      "cook_time": 10,
+      "cook_station_type": "Oven",
+      "cook_step": "OvenCakeTin",
+      "is_cooked": false,
+      "is_burning": false,
+      "mix_progress": 0,
+      "mix_time": 12,
+      "is_mixed": false,
+      "is_overmixed": false
+    },
+    {
+      "id": 1157820,
+      "name": "equipment_plate_01",
+      "is_held": false,
+      "pos": [
+        8.4,
+        0.5,
+        12
+      ],
+      "grid": [
+        -9,
+        -1,
+        0
+      ],
+      "kind": "plate",
+      "is_throwable": false,
+      "contents": []
+    }
+  ],
+  "orders": [],
+  "fires": []
+}

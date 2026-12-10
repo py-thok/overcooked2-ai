@@ -1,0 +1,213 @@
+{
+  "scene": "s_city_h6",
+  "time_limit": 240,
+  "order_lifetime": 185,
+  "time_between_orders": 15,
+  "plate_return_time": 10,
+  "recipes_before_timer_starts": 0,
+  "fire_config": {
+    "flammability_time": 5,
+    "fire_recovery_time": 5,
+    "cooldown_time": 1,
+    "encouragement_supressed_time": 2,
+    "cooldown_supressed_time": 2
+  },
+  "recipes": [
+    {
+      "name": "SteamedSpecial_Fish",
+      "score": 40,
+      "weight": 1,
+      "tree": {
+        "type": "CookedCompositeOrderNode",
+        "name": "SteamedSpecial_Fish",
+        "cooking_step": "Steamer",
+        "progress": "Cooked",
+        "children": [
+          {
+            "type": "IngredientOrderNode",
+            "name": "UncookedFish"
+          }
+        ]
+      }
+    },
+    {
+      "name": "SteamedSpecial_Prawns",
+      "score": 60,
+      "weight": 1,
+      "tree": {
+        "type": "CookedCompositeOrderNode",
+        "name": "SteamedSpecial_Prawns",
+        "cooking_step": "Steamer",
+        "progress": "Cooked",
+        "children": [
+          {
+            "type": "MixedCompositeOrderNode",
+            "name": "MixedFlourPrawns",
+            "cooking_step": "Mixer",
+            "progress": "Mixed",
+            "children": [
+              {
+                "type": "IngredientOrderNode",
+                "name": "Flour"
+              },
+              {
+                "type": "IngredientOrderNode",
+                "name": "Prawn"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "SteamedSpecial_Meat",
+      "score": 80,
+      "weight": 1,
+      "tree": {
+        "type": "CookedCompositeOrderNode",
+        "name": "SteamedSpecial_Meat",
+        "cooking_step": "Steamer",
+        "progress": "Cooked",
+        "children": [
+          {
+            "type": "MixedCompositeOrderNode",
+            "name": "MixedFlourMeat",
+            "cooking_step": "Mixer",
+            "progress": "Mixed",
+            "children": [
+              {
+                "type": "IngredientOrderNode",
+                "name": "Flour"
+              },
+              {
+                "type": "IngredientOrderNode",
+                "name": "Meat"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "SteamedSpecial_Carrot",
+      "score": 80,
+      "weight": 1,
+      "tree": {
+        "type": "CookedCompositeOrderNode",
+        "name": "SteamedSpecial_Carrot",
+        "cooking_step": "Steamer",
+        "progress": "Cooked",
+        "children": [
+          {
+            "type": "MixedCompositeOrderNode",
+            "name": "MixedFlourCarrot",
+            "cooking_step": "Mixer",
+            "progress": "Mixed",
+            "children": [
+              {
+                "type": "IngredientOrderNode",
+                "name": "Flour"
+              },
+              {
+                "type": "IngredientOrderNode",
+                "name": "Carrot"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "timeout_penalty": 30,
+  "singleplayer_chop_multiplier": 5,
+  "tip_boundaries": [
+    {
+      "pct": 0,
+      "score": 3
+    },
+    {
+      "pct": 0.33,
+      "score": 5
+    },
+    {
+      "pct": 0.66,
+      "score": 8
+    }
+  ],
+  "max_orders": 5,
+  "extinguisher_config": {
+    "extinguish_time": 0.5,
+    "spray_angle": 15,
+    "spray_distance": 4
+  },
+  "wash_time": 3,
+  "movement": {
+    "run_speed": 6,
+    "turn_speed": 20,
+    "dash_speed": 18,
+    "dash_time": 0.3,
+    "dash_cooldown": 0.4,
+    "max_speed": 18,
+    "pickup_delay": 0.5
+  },
+  "throw": {
+    "force": 18,
+    "inclination": 12
+  },
+  "chop_clip_duration": 0.2,
+  "chop_trigger_time": 0.2,
+  "campaign_scenes": [
+    "s_tutorial_01",
+    "s_sushi_1_1",
+    "s_sushi_1_2",
+    "s_sushi_1_3",
+    "s_sushi_1_4",
+    "s_balloon_1_5",
+    "s_dynamic_Stage_01",
+    "s_rapids_2_1",
+    "s_balloon_2_3",
+    "s_balloon_2_2",
+    "s_mine_2_4",
+    "s_mine_2_5",
+    "s_mine_2_6",
+    "s_wizard_3_1",
+    "s_wizard_5_5",
+    "s_wizard_3_2",
+    "s_wizard_3_3",
+    "s_rapids_3_5",
+    "s_dynamic_stage_02",
+    "s_sushi_4_1",
+    "s_rapids_4_2A",
+    "s_mine_4_3",
+    "s_mine_5_3",
+    "s_sushi_4_5",
+    "s_mine_4_6",
+    "MovingPlatform4",
+    "s_balloon_5_2",
+    "MovingPlatform5",
+    "s_wizard_school_3_4",
+    "MovingPlatform2",
+    "s_dynamic_stage_03",
+    "s_balloon_6_4",
+    "s_space_6_2",
+    "s_sushi_5_1",
+    "MovingPlatform3",
+    "s_space_6_5_GTG",
+    "s_dynamic_stage_04",
+    "s_city_h1",
+    "s_city_h2",
+    "s_city_h3",
+    "s_city_h4",
+    "s_city_h5",
+    "s_city_h6",
+    "s_city_h7",
+    "s_city_h8",
+    "Throne_Room_01",
+    "Throne_Room_02",
+    "Throne_Room_03",
+    "Throne_Room_04",
+    "Throne_Room_05",
+    "Throne_Room_06",
+    "Throne_Room_07"
+  ]
+}

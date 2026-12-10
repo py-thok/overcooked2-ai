@@ -1,0 +1,1318 @@
+"""v4 Native Real-Unity 2P Co-op Trainer (Single Closed-Loop CTDE MAPPO + Pointer Skills + RND x NGU + PLR).
+
+Fixes ALL 15 architectural & mathematical bugs identified across v3:
+  1. True 2P Co-op mode (1x normal chop speed = 1.4s) + 0-step intro freeze + 25Hz C# skill execution.
+  2. Live dynamic stations + 9x9 live PhysX Ego Terrain Grid + zero-collision IngSlots + structured order trees.
+  3. COMPLETELY INDEPENDENT Critic Transformer (zero V_int gradient corruption of Actor features!).
+  4. Exact `terminated` vs `truncated` GAE with pre-reset `final_v` bootstrapping (zero cross-episode leakage!).
+  5. Exact pre-reset `terminal_curiosity_state` scoring for RND x Episodic NGU (zero end-of-episode spike!).
+  6. Combined advantage re-normalization + zero-delivery negative-timeout variance guard + healthy `ent_coef` (`0.012 -> 0.002`).
+  7. Dynamic port pool + single-slot fault isolation + rich real-time cooking funnel telemetry.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from oc2_rl.algo.curiosity import EpisodicNoveltyTracker, RNDModule
+from oc2_rl.real_native.native_env import (
+    ALL_44_REAL_SCENES,
+    MVP_4_SCENES,
+    ParallelNativeRealVecEnv,
+    make_native_vec_env,
+)
+from oc2_rl.real_native.native_model import NativeRealMAPPOAgent
+from oc2_rl.real_native.native_obs import (
+    D_ENT,
+    D_GLOB,
+    EGO_GRID_C,
+    EGO_GRID_SZ,
+    MAX_ACTIONS,
+    MAX_ENT,
+    NATIVE_CURIOSITY_DIM,
+)
+from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
+
+
+def compute_gae_vec_exact(
+    rewards: np.ndarray,      # (T, E)
+    values: np.ndarray,       # (T, E)
+    last_val: np.ndarray,     # (E,)
+    terminated: np.ndarray,   # (T, E) bool — TRUE episode end (round over -> NO bootstrap)
+    truncated: np.ndarray,    # (T, E) bool — artificial cutoff -> bootstrap `final_values[t]`!
+    final_values: np.ndarray, # (T, E) float32 — critic value of pre-reset terminal obs where truncated[t] is True
+    gamma: float,
+    lam: float,
+    dt_used: Optional[np.ndarray] = None,  # (T, E) real game seconds per macro step (Semi-MDP continuous-time discounting!)
+    dt_ref: float = 0.65,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact Gymnasium-compliant Semi-MDP GAE separating terminated vs truncated with pre-reset final_values.
+
+    When `dt_used` is provided, uses exact continuous-time discounting `gamma_t = gamma ** (dt_used / dt_ref)`
+    so spamming short-duration actions (e.g. 0.40s RAW_MOVE) yields ZERO discounting advantage over full skills!
+    """
+    T, E = rewards.shape
+    adv = np.zeros((T, E), dtype=np.float32)
+    last_gae = np.zeros(E, dtype=np.float32)
+    ref = max(float(dt_ref), 1e-3)
+    for t in reversed(range(T)):
+        next_is_last = (t == T - 1)
+        next_val_roll = last_val if next_is_last else values[t + 1]
+        term_f = terminated[t].astype(np.float32)
+        done_f = np.logical_or(terminated[t], truncated[t]).astype(np.float32)
+        if dt_used is not None:
+            dt_t = np.clip(dt_used[t], 0.04, 2.0).astype(np.float32)
+            g_t = np.power(np.float32(gamma), dt_t / np.float32(ref))
+        else:
+            g_t = np.float32(gamma)
+        # If terminated -> bootstrap 0.0; if truncated -> bootstrap final_values[t]; else -> next_val_roll!
+        nxt_v = np.where(truncated[t], final_values[t], next_val_roll) * (1.0 - term_f)
+        delta = rewards[t] + g_t * nxt_v - values[t]
+        last_gae = delta + g_t * lam * (1.0 - done_f) * last_gae
+        adv[t] = last_gae
+    ret = adv + values
+    return adv, ret
+
+
+class NativeV4RolloutBuffer:
+    def __init__(self, T: int, E: int, hidden_dim: int):
+        self.T, self.E, self.H = T, E, hidden_dim
+        self.ego_grid = np.zeros((T, E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
+        self.entities = np.zeros((T, E, 2, MAX_ENT, D_ENT), dtype=np.float32)
+        self.entity_mask = np.zeros((T, E, 2, MAX_ENT), dtype=bool)
+        self.globals_vec = np.zeros((T, E, 2, D_GLOB), dtype=np.float32)
+        self.action_mask = np.zeros((T, E, 2, MAX_ACTIONS), dtype=bool)
+        self.curiosity_state = np.zeros((T, E, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+        self.h_in = np.zeros((T, E, 2, hidden_dim), dtype=np.float32)
+        self.resets = np.zeros((T, E), dtype=np.float32)
+        self.actions = np.zeros((T, E, 2), dtype=np.int64)
+        self.logp = np.zeros((T, E, 2), dtype=np.float32)
+        self.v_ext = np.zeros((T, E), dtype=np.float32)
+        self.v_int = np.zeros((T, E), dtype=np.float32)
+        self.final_v_ext = np.zeros((T, E), dtype=np.float32)
+        self.final_v_int = np.zeros((T, E), dtype=np.float32)
+        self.r_ext = np.zeros((T, E), dtype=np.float32)
+        self.r_int = np.zeros((T, E), dtype=np.float32)
+        self.terminated = np.zeros((T, E), dtype=bool)
+        self.truncated = np.zeros((T, E), dtype=bool)
+        self.dt_used = np.full((T, E), 0.65, dtype=np.float32)
+
+
+def train_native(cfg: Dict[str, Any]) -> str:
+    if bool((cfg.get("env") or {}).get("async_mode", False)):
+        return train_native_async(cfg)
+    seed = int(cfg.get("seed", 42))
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    device = torch.device(cfg.get("device", "cuda" if torch.cuda.is_available() else "cpu"))
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    exp_name = str(cfg.get("exp_name", "native_v4_2p"))
+    run_dir = os.path.join(cfg.get("runs_root", "runs"), f"{ts}_{exp_name}")
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "config.yaml"), "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+
+    e_cfg = cfg["env"]
+    m_cfg = cfg.get("model", {})
+    p_cfg = cfg["ppo"]
+    c_cfg = cfg.get("curiosity", {})
+
+    agent = NativeRealMAPPOAgent(
+        d_model=int(m_cfg.get("d_model", 192)),
+        n_heads=int(m_cfg.get("n_heads", 6)),
+        actor_layers=int(m_cfg.get("actor_layers", 4)),
+        critic_d_model=int(m_cfg.get("critic_d_model", 160)),
+        critic_layers=int(m_cfg.get("critic_layers", 2)),
+        hidden_dim=int(m_cfg.get("hidden_dim", 256)),
+    ).to(device)
+    n_params = sum(p.numel() for p in agent.parameters())
+    n_act = sum(p.numel() for p in agent.actor.parameters())
+    n_cri = sum(p.numel() for p in agent.critic.parameters())
+    print(
+        f"[NativeV4-2P] Device={device} | Params={n_params:,} (Actor={n_act:,}, IndepCritic={n_cri:,}) | "
+        f"ZERO Dropout, ZERO Shaping, 2P Co-op Pointer Skills + Live Ego Terrain",
+        flush=True,
+    )
+
+    rnd = RNDModule(
+        in_dim=NATIVE_CURIOSITY_DIM,
+        feat_dim=int(c_cfg.get("feat_dim", 128)),
+        lr=float(c_cfg.get("rnd_lr", 3e-4)),
+        min_rms=float(c_cfg.get("min_rms", 0.25)),
+    ).to(device)
+
+    scenes = list(e_cfg.get("scenes", MVP_4_SCENES))
+    plr_cfg = cfg.get("plr", {})
+    use_plr = bool(plr_cfg.get("enabled", len(scenes) >= 2))
+    plr: Optional[RealCampaignPLR] = None
+    if use_plr:
+        scene_set = set(scenes)
+        custom_tiers = plr_cfg.get("custom_tiers")
+        if custom_tiers:
+            filtered_tiers = [[s for s in tier if s in scene_set] for tier in custom_tiers]
+            filtered_tiers = [t for t in filtered_tiers if t]
+        else:
+            filtered_tiers = [[s for s in tier if s in scene_set] for tier in REAL_CAMPAIGN_TIERS]
+            filtered_tiers = [t for t in filtered_tiers if t]
+        if not filtered_tiers:
+            filtered_tiers = [list(scenes)]
+        plr = RealCampaignPLR(
+            tiers=filtered_tiers,
+            unlock_threshold=float(plr_cfg.get("unlock_threshold", 40.0)),
+            ema_alpha=float(plr_cfg.get("ema_alpha", 0.15)),
+            seed=seed,
+            start_unlocked_tiers=int(plr_cfg.get("start_unlocked_tiers", 1)),
+        )
+
+    resume_ckpt = cfg.get("resume_ckpt")
+    start_upd = 1
+    global_steps = 0
+    if resume_ckpt and os.path.exists(resume_ckpt):
+        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        agent.load_state_dict(ck["model"])
+        if "rnd" in ck and ck["rnd"] is not None:
+            rnd.load_state_dict(ck["rnd"])
+        if plr is not None and "plr" in ck and ck["plr"] is not None:
+            plr.load_state_dict(ck["plr"])
+        if bool(cfg.get("resume_keep_step", True)):
+            start_upd = int(ck.get("update", 0)) + 1
+            global_steps = int(ck.get("global_steps", 0))
+        print(f"[NativeV4-2P] Resumed from {resume_ckpt} (start_upd={start_upd}, global_steps={global_steps:,})", flush=True)
+
+    opt = torch.optim.Adam(
+        [
+            {"params": list(agent.actor.parameters()), "lr": float(p_cfg.get("lr_actor", 2.5e-4))},
+            {"params": list(agent.critic.parameters()), "lr": float(p_cfg.get("lr_critic", 4e-4))},
+        ],
+        eps=1e-5,
+    )
+    use_amp = bool(p_cfg.get("use_amp", device.type == "cuda"))
+    amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda" and amp_dtype == torch.float16))
+
+    E = int(e_cfg.get("num_envs", 24))
+    T = int(p_cfg.get("rollout_steps", 64))
+    chunk_len = int(p_cfg.get("chunk_len", 16))
+    assert T % chunk_len == 0
+
+    skill_timescale = float(e_cfg.get("skill_timescale", 2.0))
+    use_subproc = bool(e_cfg.get("use_subproc", True))
+    num_proc_shards = int(e_cfg.get("num_proc_shards", 0))
+    vec_env = make_native_vec_env(
+        game_dir=str(e_cfg["game_dir"]),
+        num_envs=E,
+        base_port=int(e_cfg.get("base_port", 8810)),
+        port_max=int(e_cfg.get("port_max", 9600)),
+        scenes=scenes,
+        max_skill_dt=float(e_cfg.get("max_skill_dt", 1.0)),
+        skill_timescale=skill_timescale,
+        max_steps=int(e_cfg.get("max_steps", 360)),
+        d4_augment=bool(e_cfg.get("d4_augment", True)),
+        max_rss_mb=float(e_cfg.get("max_rss_mb", 1500.0)),
+        pin_cores=bool(e_cfg.get("pin_cores", False)),
+        fake_nprocs=int(e_cfg.get("fake_nprocs", 2)),
+        stagger_episodes=bool(e_cfg.get("stagger_episodes", True)),
+        use_subproc=use_subproc,
+        num_proc_shards=num_proc_shards,
+        seed=seed,
+    )
+
+    ep_nov = EpisodicNoveltyTracker(
+        num_envs=E,
+        state_dim=NATIVE_CURIOSITY_DIM,
+        capacity=int(c_cfg.get("ep_capacity", 128)),
+        k=int(c_cfg.get("ep_k", 5)),
+    )
+
+    buf = NativeV4RolloutBuffer(T=T, E=E, hidden_dim=agent.hidden_dim)
+    total_steps = int(cfg.get("total_steps", 4_000_000))
+    rem_steps = max(T * E, total_steps - global_steps)
+    num_updates = start_upd - 1 + max(1, rem_steps // (T * E))
+    stop_file = os.path.join(run_dir, "STOP")
+    metrics_path = os.path.join(run_dir, "metrics.jsonl")
+    archive_dir = cfg.get("archive_dir")
+    archive_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    if archive_dir:
+        os.makedirs(archive_dir, exist_ok=True)
+        archive_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    print(
+        f"[NativeV4-2P] Booting {E} real headless 2P Overcooked! 2 instances across {len(scenes)} scenes "
+        f"(PLR={use_plr}, max_skill_dt={e_cfg.get('max_skill_dt', 1.0)}s, skill_ts={skill_timescale}x, "
+        f"subproc={use_subproc}, shards={getattr(vec_env, 'num_shards', 1)})...",
+        flush=True,
+    )
+    init_scenes = [plr.sample() for _ in range(E)] if plr is not None else [scenes[i % len(scenes)] for i in range(E)]
+    obs = vec_env.reset(scene_list=init_scenes)
+    if not (resume_ckpt and os.path.exists(resume_ckpt)):
+        rnd.warmup_stats(torch.as_tensor(obs["curiosity_state"], device=device))
+    ep_nov.score_and_add(obs["curiosity_state"])
+    h = agent.init_hidden(E * 2, device)
+    prev_done = np.zeros(E, dtype=bool)
+
+    recent_scores: List[float] = []
+    recent_delivs: List[int] = []
+    best_score50 = -1e9
+    t_start = time.time()
+
+    def _save_archive_atomic(path: str, payload: Dict[str, np.ndarray]) -> None:
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, path)
+
+    try:
+        for upd in range(start_upd, num_updates + 1):
+            if (
+                os.path.exists(stop_file)
+                or os.path.exists(os.path.join(os.path.dirname(run_dir), "STOP_ALL"))
+                or os.path.exists("/tmp/oc2_stop_all")
+            ):
+                print(f"[NativeV4-2P] STOP detected at upd {upd}, saving & shutting down workers cleanly...", flush=True)
+                break
+
+            progress = min(1.0, global_steps / max(total_steps, 1))
+            lr_scale = 1.0 - 0.75 * progress
+            opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
+            opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
+
+            ent_coef = float(p_cfg.get("ent_coef_start", 0.012)) + (
+                float(p_cfg.get("ent_coef_end", 0.002)) - float(p_cfg.get("ent_coef_start", 0.012))
+            ) * progress
+            int_coef = float(c_cfg.get("int_coef_start", 0.35)) + (
+                float(c_cfg.get("int_coef_end", 0.04)) - float(c_cfg.get("int_coef_start", 0.35))
+            ) * progress
+
+            agent.eval()
+            t_r0 = time.time()
+            roll_game_dt = 0.0
+            op_counts = np.zeros(5, dtype=np.int64)
+            changed_sum = 0.0
+            changed_cnt = 0
+
+            for t in range(T):
+                buf.ego_grid[t] = obs["ego_grid"]
+                buf.entities[t] = obs["entities"]
+                buf.entity_mask[t] = obs["entity_mask"]
+                buf.globals_vec[t] = obs["globals_vec"]
+                buf.action_mask[t] = obs["action_mask"]
+                buf.curiosity_state[t] = obs["curiosity_state"]
+                buf.resets[t] = prev_done.astype(np.float32)
+
+                if np.any(prev_done):
+                    mask_h = torch.as_tensor(np.repeat(~prev_done, 2), device=device, dtype=torch.float32).view(1, E * 2, 1)
+                    h = h * mask_h
+                buf.h_in[t] = h.squeeze(0).detach().cpu().numpy().reshape(E, 2, -1)
+
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
+                    ego_t = torch.as_tensor(obs["ego_grid"].reshape(E * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), device=device)
+                    ent_t = torch.as_tensor(obs["entities"].reshape(E * 2, MAX_ENT, D_ENT), device=device)
+                    em_t = torch.as_tensor(obs["entity_mask"].reshape(E * 2, MAX_ENT), device=device)
+                    g_t = torch.as_tensor(obs["globals_vec"].reshape(E * 2, D_GLOB), device=device)
+                    am_t = torch.as_tensor(obs["action_mask"].reshape(E * 2, MAX_ACTIONS), device=device)
+                    acts, logp, ve, vi, h = agent.act(ego_t, ent_t, em_t, g_t, am_t, h, deterministic=False)
+                h = h.float()
+
+                acts_np = acts.cpu().numpy().reshape(E, 2)
+                buf.actions[t] = acts_np
+                buf.logp[t] = logp.float().cpu().numpy().reshape(E, 2)
+                buf.v_ext[t] = ve.float().cpu().numpy()
+                buf.v_int[t] = vi.float().cpu().numpy()
+
+                obs, r_ext, term, trunc, infos = vec_env.step(
+                    acts_np,
+                    scene_sampler=(plr.sample if plr is not None else None),
+                )
+                done = np.logical_or(term, trunc)
+                buf.r_ext[t] = r_ext
+                buf.terminated[t] = term
+                buf.truncated[t] = trunc
+                buf.final_v_ext[t].fill(0.0)
+                buf.final_v_int[t].fill(0.0)
+
+                # Gather PRE-RESET terminal curiosity states (ZERO cross-episode/cross-level spike!)
+                term_cs = np.stack([inf["terminal_curiosity_state"] for inf in infos], axis=0)
+                with torch.no_grad():
+                    r_rnd = rnd.compute_intrinsic(torch.as_tensor(term_cs, device=device)).cpu().numpy()
+                r_ep = ep_nov.score_and_add(term_cs)
+                buf.r_int[t] = np.clip(r_ep * r_rnd, 0.0, 5.0)
+
+                # Exact truncated bootstrapping using PRE-RESET final_obs!
+                trunc_idxs = [
+                    int(idx_d)
+                    for idx_d in np.where(trunc)[0]
+                    if (infos[int(idx_d)].get("has_final_obs") or infos[int(idx_d)].get("final_obs") is not None)
+                ]
+                if trunc_idxs:
+                    f_pack = vec_env.get_final_obs_batch(trunc_idxs, infos)
+                    if f_pack is not None:
+                        with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
+                            f_ve, f_vi = agent.critic_values(
+                                torch.as_tensor(f_pack["ego_grid"], device=device),
+                                torch.as_tensor(f_pack["entities"], device=device),
+                                torch.as_tensor(f_pack["entity_mask"], device=device),
+                                torch.as_tensor(f_pack["globals_vec"], device=device),
+                            )
+                        f_ve_np = f_ve.float().cpu().numpy()
+                        f_vi_np = f_vi.float().cpu().numpy()
+                        for k_i, idx_d in enumerate(trunc_idxs):
+                            buf.final_v_ext[t, idx_d] = float(f_ve_np[k_i])
+                            buf.final_v_int[t, idx_d] = float(f_vi_np[k_i])
+
+                for idx_e, inf in enumerate(infos):
+                    dt_e = float(inf.get("dt_used", 0.65))
+                    buf.dt_used[t, idx_e] = dt_e
+                    roll_game_dt += dt_e
+                    ops_e = inf.get("ops")
+                    if ops_e:
+                        for op_v in ops_e:
+                            if 0 <= int(op_v) < 5:
+                                op_counts[int(op_v)] += 1
+                    chg_e = inf.get("changed")
+                    if chg_e:
+                        changed_sum += float(chg_e[0]) + float(chg_e[1])
+                        changed_cnt += 2
+
+                if np.any(done):
+                    for idx_d in np.where(done)[0]:
+                        ep_nov.reset_env(int(idx_d))
+                        # Seed fresh episode's step 0 into this exact env's episodic memory cleanly
+                        ep_nov.score_and_add_one(int(idx_d), obs["curiosity_state"][idx_d])
+                        if "episode_score" in infos[idx_d] and not infos[idx_d].get("is_stagger_ep", False):
+                            ep_sc = float(infos[idx_d]["episode_score"])
+                            recent_scores.append(ep_sc)
+                            recent_delivs.append(int(infos[idx_d].get("episode_deliveries", 0)))
+                            if plr is not None and infos[idx_d].get("scene"):
+                                plr.record_episode(str(infos[idx_d]["scene"]), ep_sc)
+                prev_done = done
+
+            roll_sec = time.time() - t_r0
+            global_steps += T * E
+
+            # Bootstrap final step values
+            with torch.no_grad():
+                last_ve, last_vi = agent.critic_values(
+                    torch.as_tensor(obs["ego_grid"], device=device),
+                    torch.as_tensor(obs["entities"], device=device),
+                    torch.as_tensor(obs["entity_mask"], device=device),
+                    torch.as_tensor(obs["globals_vec"], device=device),
+                )
+                last_ve_np = last_ve.cpu().numpy()
+                last_vi_np = last_vi.cpu().numpy()
+
+            dt_ref = float(p_cfg.get("dt_ref", 0.65))
+            adv_ext, ret_ext = compute_gae_vec_exact(
+                buf.r_ext, buf.v_ext, last_ve_np, buf.terminated, buf.truncated, buf.final_v_ext,
+                gamma=float(p_cfg.get("gamma", 0.995)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                dt_used=buf.dt_used, dt_ref=dt_ref,
+            )
+            adv_int, ret_int = compute_gae_vec_exact(
+                buf.r_int, buf.v_int, last_vi_np, buf.terminated, buf.truncated, buf.final_v_int,
+                gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                dt_used=buf.dt_used, dt_ref=dt_ref,
+            )
+
+            def _ev(y_pred: np.ndarray, y_true: np.ndarray) -> float:
+                var_y = float(np.var(y_true))
+                if var_y < 1e-8:
+                    return 0.0
+                return float(np.clip(1.0 - float(np.var(y_true - y_pred)) / var_y, -1.0, 1.0))
+
+            ev_ext = _ev(buf.v_ext, ret_ext)
+            ev_int = _ev(buf.v_int, ret_int)
+
+            has_pos_ext = bool(np.max(buf.r_ext) > 1e-4)
+            has_any_ext = bool(np.max(np.abs(buf.r_ext)) > 1e-6)
+            ret_ext_t = torch.as_tensor(ret_ext, device=device)
+            ret_int_t = torch.as_tensor(ret_int, device=device)
+            if has_any_ext:
+                agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
+            agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
+            rnd_loss = rnd.update_predictor(
+                torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
+                update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+            )
+
+            # Combined advantage with:
+            #   (a) Negative-timeout bomb guard during 0-delivery exploration (denominator floor 0.25 when max r_ext <= 0)
+            #   (b) Full post-combination re-normalization so ent_coef never crushes PG!
+            ext_std = float(adv_ext.std())
+            if has_pos_ext and ext_std > 1e-5:
+                adv_ext_n = (adv_ext - adv_ext.mean()) / (ext_std + 1e-8)
+            elif has_any_ext and ext_std > 1e-5:
+                # Only timeout penalties occurred -> clamp variance amplification so a single timeout != -10 sigma!
+                adv_ext_n = np.clip((adv_ext - adv_ext.mean()) / max(ext_std, 0.25), -2.5, 2.5)
+            else:
+                adv_ext_n = np.zeros_like(adv_ext)
+
+            int_std = float(adv_int.std())
+            adv_int_n = (adv_int - adv_int.mean()) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
+            adv_raw = adv_ext_n + int_coef * adv_int_n
+            comb_std = float(adv_raw.std())
+            adv_comb = ((adv_raw - adv_raw.mean()) / (comb_std + 1e-8)).astype(np.float32) if comb_std > 1e-6 else np.zeros_like(adv_raw, dtype=np.float32)
+
+            # Chunked Recurrent BPTT PPO update
+            agent.train()
+            n_chunks_t = T // chunk_len
+            N_chunks = n_chunks_t * E
+
+            def to_chunks(arr):
+                rest = arr.shape[2:]
+                return arr.reshape(n_chunks_t, chunk_len, E, *rest).transpose(0, 2, 1, *range(3, len(rest) + 3)).reshape(N_chunks, chunk_len, *rest)
+
+            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device)
+            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device)
+            c_em = torch.as_tensor(to_chunks(buf.entity_mask), device=device)
+            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device)
+            c_am = torch.as_tensor(to_chunks(buf.action_mask), device=device)
+            c_h0 = torch.as_tensor(buf.h_in[::chunk_len].reshape(N_chunks, 2, agent.hidden_dim), device=device)
+            c_rst = torch.as_tensor(to_chunks(buf.resets), device=device)
+            c_act = torch.as_tensor(to_chunks(buf.actions), device=device)
+            c_old_lp = torch.as_tensor(to_chunks(buf.logp), device=device)
+            c_adv = torch.as_tensor(to_chunks(adv_comb), device=device)
+            c_ret_e = torch.as_tensor(to_chunks(ret_ext), device=device)
+            c_ret_i = torch.as_tensor(to_chunks(ret_int), device=device)
+
+            batch_chunks = min(int(p_cfg.get("batch_chunks", 32)), N_chunks)
+            ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
+            clip_eps = float(p_cfg.get("clip_eps", 0.2))
+            target_kl = float(p_cfg.get("target_kl", 0.025))
+
+            pg_l, vf_l, ent_m, kl_m = [], [], [], []
+            t_u0 = time.time()
+            early_stop = False
+            for _ep in range(ppo_epochs):
+                perm = torch.randperm(N_chunks, device=device)
+                for start in range(0, N_chunks, batch_chunks):
+                    mb = perm[start : start + batch_chunks]
+                    B = mb.shape[0]
+                    BL = B * chunk_len
+
+                    # Actor sequences (B*2, L, ...)
+                    mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, D_ENT)
+                    mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT)
+                    mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB)
+                    mb_am = c_am[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ACTIONS)
+                    mb_h0 = c_h0[mb].reshape(1, B * 2, agent.hidden_dim)
+                    mb_rst = c_rst[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
+                    mb_act = c_act[mb].transpose(1, 2).reshape(B * 2, chunk_len)
+                    mb_old_lp = c_old_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len)
+                    mb_adv = c_adv[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
+
+                    # Independent Critic flat batch (B*L, ...)
+                    cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, D_ENT)
+                    cr_em0 = c_em[mb, :, 0].reshape(BL, MAX_ENT)
+                    cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB)
+                    cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB)
+
+                    with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
+                        logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
+                        safe_am = mb_am.clone()
+                        safe_am[:, :, MAX_ENT * 3] = True
+                        logits = logits.masked_fill(~safe_am, -1e9)
+                        dist = torch.distributions.Categorical(logits=logits)
+                        new_lp = dist.log_prob(mb_act)
+                        ent_val = dist.entropy().mean()
+
+                        log_ratio = new_lp - mb_old_lp
+                        ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                        surr1 = ratio * mb_adv
+                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
+                        pg_loss = -torch.min(surr1, surr2).mean()
+
+                        ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
+                        ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
+                        vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL))
+                        ve_p_n = agent.critic.v_ext_head.normalize(ve_pred)
+                        vi_p_n = agent.critic.v_int_head.normalize(vi_pred)
+                        vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
+                        loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+
+                    opt.zero_grad(set_to_none=True)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    nn.utils.clip_grad_norm_(agent.parameters(), float(p_cfg.get("max_grad_norm", 0.5)))
+                    scaler.step(opt)
+                    scaler.update()
+
+                    pg_l.append(float(pg_loss.item()))
+                    vf_l.append(float(vf_loss.item()))
+                    ent_m.append(float(ent_val.item()))
+                    kl_m.append(float(approx_kl.item()))
+                    if float(approx_kl.item()) > target_kl * 1.5:
+                        early_stop = True
+                        break
+                if early_stop:
+                    break
+            upd_sec = time.time() - t_u0
+
+            # Optional trajectory lake archive
+            if archive_dir and archive_pool is not None and (upd % int(cfg.get("archive_every_updates", 10)) == 0):
+                shard_path = os.path.join(archive_dir, f"v4_s{global_steps:010d}_u{upd:06d}.npz")
+                payload = {
+                    "ego_grid": buf.ego_grid.astype(np.float16).copy(),
+                    "entities": buf.entities.astype(np.float16).copy(),
+                    "entity_mask": buf.entity_mask.copy(),
+                    "globals_vec": buf.globals_vec.astype(np.float16).copy(),
+                    "curiosity_state": buf.curiosity_state.astype(np.float16).copy(),
+                    "actions": buf.actions.astype(np.uint16).copy(),
+                    "r_ext": buf.r_ext.copy(),
+                    "r_int": buf.r_int.astype(np.float16).copy(),
+                    "terminated": buf.terminated.copy(),
+                    "truncated": buf.truncated.copy(),
+                }
+                archive_pool.submit(_save_archive_atomic, shard_path, payload)
+
+            # Cooking funnel diagnostics straight from clean curiosity_state!
+            cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
+            held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
+            chop_pct = 100.0 * float(np.mean((cs_flat[:, 10] > 0.01) | (cs_flat[:, 11] > 0.01)))
+            pot_pct = 100.0 * float(np.mean(cs_flat[:, 28] > 0.01))
+            plate_pct = 100.0 * float(np.mean(cs_flat[:, 14] > 0.01))
+            chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
+            tot_ops = max(int(op_counts.sum()), 1)
+            op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
+
+            wall_tot = max(roll_sec + upd_sec, 1e-3)
+            macro_tps = (T * E) / wall_tot
+            game_speed_x = roll_game_dt / max(roll_sec, 1e-3)
+            rss_gb = vec_env.get_total_rss_mb() / 1024.0
+            rec = {
+                "update": upd,
+                "global_steps": global_steps,
+                "episodes": len(recent_scores),
+                "elapsed_sec": round(time.time() - t_start, 1),
+                "roll_sec": round(roll_sec, 2),
+                "upd_sec": round(upd_sec, 2),
+                "macro_tps": round(macro_tps, 1),
+                "game_speed_x": round(game_speed_x, 1),
+                "rss_gb": round(rss_gb, 2),
+                "score_50": round(float(np.mean(recent_scores[-50:])) if recent_scores else 0.0, 1),
+                "score_max": round(float(max(recent_scores)) if recent_scores else 0.0, 1),
+                "deliv_50": round(float(np.mean(recent_delivs[-50:])) if recent_delivs else 0.0, 2),
+                "held_pct": round(held_pct, 1),
+                "chop_pct": round(chop_pct, 1),
+                "pot_pct": round(pot_pct, 1),
+                "plate_pct": round(plate_pct, 1),
+                "chg_pct": round(chg_pct, 1),
+                "r_int": round(float(buf.r_int.mean()), 4),
+                "pg_loss": round(float(np.mean(pg_l)), 5),
+                "vf_loss": round(float(np.mean(vf_l)), 5),
+                "ev_ext": round(ev_ext, 3),
+                "ev_int": round(ev_int, 3),
+                "ent": round(float(np.mean(ent_m)), 4),
+                "kl": round(float(np.mean(kl_m)), 5),
+                "rnd_loss": round(float(rnd_loss), 5),
+                **(plr.summary() if plr is not None else {}),
+            }
+            with open(metrics_path, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
+            if upd == 1 or upd % 2 == 0:
+                plr_str = (
+                    f" | PLR=T{int(plr.unlocked_tiers)}[{plr.tier_mean_ema(0):.0f}]"
+                    if plr is not None else ""
+                )
+                print(
+                    f"[upd {upd:4d}/{num_updates}] msteps={global_steps:8,d} ep={rec['episodes']:4d} | "
+                    f"{macro_tps:5.1f} mstep/s ({game_speed_x:4.1f}x RT, roll={roll_sec:.1f}s upd={upd_sec:.2f}s) rss={rss_gb:.1f}G | "
+                    f"sc50={rec['score_50']:5.1f} (max={rec['score_max']:.0f}) del={rec['deliv_50']:4.2f} | "
+                    f"funnel[h={held_pct:4.1f}% c={chop_pct:4.1f}% p={pot_pct:4.1f}% pl={plate_pct:4.1f}% chg={chg_pct:4.0f}%] "
+                    f"op[W/I/WK/T/M={op_pcts[0]}/{op_pcts[1]}/{op_pcts[2]}/{op_pcts[3]}/{op_pcts[4]}%] | "
+                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f} kl={rec['kl']:.4f}{plr_str}",
+                    flush=True,
+                )
+            if upd % int(cfg.get("save_every_updates", 20)) == 0 or upd == num_updates:
+                ckpt_payload = {
+                    "arch": "v4_2p_pointer_ego",
+                    "model": agent.state_dict(),
+                    "rnd": rnd.state_dict(),
+                    "plr": plr.state_dict() if plr is not None else None,
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "score_50": rec["score_50"],
+                }
+                torch.save(ckpt_payload, os.path.join(run_dir, "latest.pt"))
+                if len(recent_scores) >= 8 and rec["score_50"] > best_score50:
+                    best_score50 = rec["score_50"]
+                    torch.save(ckpt_payload, os.path.join(run_dir, "best.pt"))
+                if upd % 200 == 0:
+                    torch.save(ckpt_payload, os.path.join(run_dir, f"ckpt_upd_{upd:05d}.pt"))
+    finally:
+        if archive_pool is not None:
+            archive_pool.shutdown(wait=True)
+        torch.save(
+            {
+                "arch": "v4_2p_pointer_ego",
+                "model": agent.state_dict(),
+                "rnd": rnd.state_dict(),
+                "plr": plr.state_dict() if plr is not None else None,
+                "update": upd if "upd" in locals() else start_upd - 1,
+                "global_steps": global_steps,
+            },
+            os.path.join(run_dir, "final.pt"),
+        )
+        vec_env.close()
+    return run_dir
+
+
+def train_native_async(cfg: Dict[str, Any]) -> str:
+    """Zero-Barrier Async Actor-Learner Trainer (32 independent Unity actors + coalesced GPU inference + Learner)."""
+    from oc2_rl.real_native.async_env import AsyncNativeV4Pool
+
+    seed = int(cfg.get("seed", 42))
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+    device = torch.device(cfg.get("device", "cuda:0" if torch.cuda.is_available() else "cpu"))
+    infer_dev_raw = str(cfg.get("infer_device", "auto"))
+    if infer_dev_raw == "auto":
+        if device.type == "cuda" and torch.cuda.device_count() >= 2:
+            infer_device = torch.device("cuda:1" if device.index != 1 else "cuda:0")
+        else:
+            infer_device = device
+    else:
+        infer_device = torch.device(infer_dev_raw)
+
+    e_cfg = cfg["env"]
+    m_cfg = cfg.get("model", {})
+    p_cfg = cfg.get("ppo", {})
+    c_cfg = cfg.get("curiosity", {})
+    plr_cfg = cfg.get("plr", {})
+
+    exp_name = cfg.get("exp_name", "native_v4_2p_async")
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(cfg.get("runs_root", "runs"), f"{exp_name}_{ts}")
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "config.yaml"), "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+
+    model_kw = dict(
+        d_model=int(m_cfg.get("d_model", 192)),
+        n_heads=int(m_cfg.get("n_heads", 6)),
+        actor_layers=int(m_cfg.get("actor_layers", 4)),
+        critic_d_model=int(m_cfg.get("critic_d_model", 160)),
+        critic_layers=int(m_cfg.get("critic_layers", 2)),
+        hidden_dim=int(m_cfg.get("hidden_dim", 256)),
+    )
+    agent = NativeRealMAPPOAgent(**model_kw).to(device)
+    infer_agent = NativeRealMAPPOAgent(**model_kw).to(infer_device).eval()
+
+    n_actor = sum(p.numel() for p in agent.actor.parameters())
+    n_critic = sum(p.numel() for p in agent.critic.parameters())
+    print(
+        f"[NativeV4-2P-ASYNC] Learner={device} | InferServer={infer_device} | "
+        f"Params={n_actor + n_critic:,} (Actor={n_actor:,}, IndepCritic={n_critic:,}) | ZERO Sync Barrier",
+        flush=True,
+    )
+
+    rnd = RNDModule(
+        in_dim=NATIVE_CURIOSITY_DIM,
+        feat_dim=int(c_cfg.get("feat_dim", 128)),
+        lr=float(c_cfg.get("rnd_lr", 3e-4)),
+        min_rms=float(c_cfg.get("min_rms", 0.25)),
+    ).to(device)
+
+    scenes = list(e_cfg.get("scenes", MVP_4_SCENES))
+    use_plr = bool(plr_cfg.get("enabled", True))
+    plr: Optional[RealCampaignPLR] = None
+    if use_plr:
+        custom_tiers = plr_cfg.get("custom_tiers")
+        if custom_tiers:
+            tiers = [list(t) for t in custom_tiers]
+        else:
+            scene_set = set(scenes)
+            tiers = [[s for s in t if s in scene_set] for t in REAL_CAMPAIGN_TIERS]
+            tiers = [t for t in tiers if t]
+            if not tiers:
+                tiers = [scenes]
+        plr = RealCampaignPLR(
+            tiers=tiers,
+            unlock_threshold=float(plr_cfg.get("unlock_threshold", 40.0)),
+            ema_alpha=float(plr_cfg.get("ema_alpha", 0.15)),
+            seed=seed,
+            start_unlocked_tiers=int(plr_cfg.get("start_unlocked_tiers", 1)),
+        )
+
+    resume_ckpt = cfg.get("resume_ckpt")
+    start_upd = 1
+    global_steps = 0
+    if resume_ckpt and os.path.exists(resume_ckpt):
+        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
+        agent.load_state_dict(ck["model"])
+        if "rnd" in ck and ck["rnd"] is not None:
+            rnd.load_state_dict(ck["rnd"])
+        if plr is not None and "plr" in ck and ck["plr"] is not None:
+            plr.load_state_dict(ck["plr"])
+        if bool(cfg.get("resume_keep_step", True)):
+            start_upd = int(ck.get("update", 0)) + 1
+            global_steps = int(ck.get("global_steps", 0))
+        print(f"[NativeV4-2P-ASYNC] Resumed from {resume_ckpt} (start_upd={start_upd}, global_steps={global_steps:,})", flush=True)
+
+    opt = torch.optim.Adam(
+        [
+            {"params": list(agent.actor.parameters()), "lr": float(p_cfg.get("lr_actor", 2.5e-4))},
+            {"params": list(agent.critic.parameters()), "lr": float(p_cfg.get("lr_critic", 4e-4))},
+        ],
+        eps=1e-5,
+    )
+    use_amp = bool(p_cfg.get("use_amp", device.type == "cuda"))
+    amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(use_amp and device.type == "cuda" and amp_dtype == torch.float16))
+
+    E = int(e_cfg.get("num_envs", 32))
+    T = int(p_cfg.get("rollout_steps", 64))
+    B_TRAJ = int(p_cfg.get("batch_trajs", E))
+    chunk_len = int(p_cfg.get("chunk_len", 16))
+    max_policy_lag = int(p_cfg.get("max_policy_lag", 4))
+    assert T % chunk_len == 0
+
+    init_scenes = [plr.sample() for _ in range(E)] if plr is not None else [scenes[i % len(scenes)] for i in range(E)]
+    infer_agent.load_state_dict({k: v.detach().to(infer_device) for k, v in agent.state_dict().items()})
+
+    pool = AsyncNativeV4Pool(
+        game_dir=str(e_cfg["game_dir"]),
+        num_envs=E,
+        rollout_steps=T,
+        hidden_dim=agent.hidden_dim,
+        infer_agent=infer_agent,
+        infer_device=infer_device,
+        use_amp=use_amp,
+        base_port=int(e_cfg.get("base_port", 8810)),
+        port_max=int(e_cfg.get("port_max", 9600)),
+        scenes=scenes,
+        init_scenes=init_scenes,
+        max_skill_dt=float(e_cfg.get("max_skill_dt", 1.0)),
+        skill_timescale=float(e_cfg.get("skill_timescale", 2.0)),
+        max_steps=int(e_cfg.get("max_steps", 360)),
+        d4_augment=bool(e_cfg.get("d4_augment", True)),
+        max_rss_mb=float(e_cfg.get("max_rss_mb", 1350.0)),
+        fake_nprocs=int(e_cfg.get("fake_nprocs", 2)),
+        num_proc_shards=int(e_cfg.get("num_proc_shards", 0)),
+        max_batch_wait_ms=float(e_cfg.get("max_batch_wait_ms", 1.5)),
+        seed=seed,
+    )
+    if plr is not None:
+        sc_p, pr_p = plr.sampling_distribution()
+        pool.update_scene_probs(sc_p, pr_p)
+
+    print(
+        f"[NativeV4-2P-ASYNC] Booting {E} independent 2P Unity actors across {pool.num_shards} OS shards "
+        f"(ring={pool.n_slots} slots = {pool.shm_mb:.0f} MB SHM, skill_ts={e_cfg.get('skill_timescale', 2.0)}x, "
+        f"B_TRAJ={B_TRAJ}, max_lag={max_policy_lag})...",
+        flush=True,
+    )
+
+    ep_nov = EpisodicNoveltyTracker(
+        num_envs=E,
+        state_dim=NATIVE_CURIOSITY_DIM,
+        capacity=int(c_cfg.get("ep_capacity", 128)),
+        k=int(c_cfg.get("ep_k", 5)),
+    )
+    seeded_envs: set[int] = set()
+
+    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim)
+    term_cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+    last_ego_buf = np.zeros((B_TRAJ, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
+    last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, D_ENT), dtype=np.float32)
+    last_em_buf = np.zeros((B_TRAJ, 2, MAX_ENT), dtype=bool)
+    last_g_buf = np.zeros((B_TRAJ, 2, D_GLOB), dtype=np.float32)
+    last_cs_buf = np.zeros((B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
+
+    total_steps = int(cfg.get("total_steps", 4_000_000))
+    rem_steps = max(T * B_TRAJ, total_steps - global_steps)
+    num_updates = start_upd - 1 + max(1, rem_steps // (T * B_TRAJ))
+    stop_file = os.path.join(run_dir, "STOP")
+    metrics_path = os.path.join(run_dir, "metrics.jsonl")
+    archive_dir = cfg.get("archive_dir")
+    archive_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+    if archive_dir:
+        os.makedirs(archive_dir, exist_ok=True)
+        archive_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    def _save_archive_atomic(path: str, payload: Dict[str, np.ndarray]) -> None:
+        tmp = path + ".tmp.npz"
+        np.savez_compressed(tmp, **payload)
+        os.replace(tmp, path)
+
+    recent_scores: List[float] = []
+    recent_delivs: List[int] = []
+    best_score50 = -1e9
+    t_start = time.time()
+
+    try:
+        # Wait until at least half the envs have booted so initial RND stats are representative
+        n_boot = pool.wait_booted(min_ready=max(1, (E * 3) // 4), timeout=240.0)
+        print(f"[NativeV4-2P-ASYNC] {n_boot}/{E} actors booted in {time.time() - t_start:.1f}s -> starting async training!", flush=True)
+        if pool.booted_curiosities and not (resume_ckpt and os.path.exists(resume_ckpt)):
+            cs_init = np.stack(list(pool.booted_curiosities.values()), axis=0)
+            rnd.warmup_stats(torch.as_tensor(cs_init, device=device))
+        for gid, cs0 in list(pool.booted_curiosities.items()):
+            ep_nov.score_and_add_one(gid, cs0)
+            seeded_envs.add(gid)
+
+        t_prev_upd = time.time()
+        for upd in range(start_upd, num_updates + 1):
+            if (
+                os.path.exists(stop_file)
+                or os.path.exists(os.path.join(os.path.dirname(run_dir), "STOP_ALL"))
+                or os.path.exists("/tmp/oc2_stop_all")
+            ):
+                print(f"[NativeV4-2P-ASYNC] STOP detected at upd {upd}, shutting down cleanly...", flush=True)
+                break
+
+            progress = min(1.0, global_steps / max(total_steps, 1))
+            lr_scale = 1.0 - 0.75 * progress
+            opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
+            opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
+            ent_coef = float(p_cfg.get("ent_coef_start", 0.012)) + (
+                float(p_cfg.get("ent_coef_end", 0.002)) - float(p_cfg.get("ent_coef_start", 0.012))
+            ) * progress
+            int_coef = float(c_cfg.get("int_coef_start", 0.35)) + (
+                float(c_cfg.get("int_coef_end", 0.04)) - float(c_cfg.get("int_coef_start", 0.35))
+            ) * progress
+
+            # 1. Gather B_TRAJ fresh completed length-T trajectories (ZERO barrier wait for slow/resetting actors!)
+            t_w0 = time.time()
+            collected: List[Dict[str, Any]] = []
+            stale_dropped = 0
+            lags: List[int] = []
+            while len(collected) < B_TRAJ:
+                if pool._server_error is not None:
+                    raise RuntimeError(f"GPU Inference Server error: {pool._server_error}") from pool._server_error
+                if os.path.exists(stop_file) or os.path.exists("/tmp/oc2_stop_all"):
+                    break
+                try:
+                    item = pool.ready_trajs.get(timeout=0.5)
+                except Exception:
+                    continue
+                cur_pv = pool.policy_version
+                lag = max(0, cur_pv - int(item["min_pol_ver"]))
+                # Always record episode scores & PLR even if chunk is stale
+                for ep_sc_name, ep_sc, ep_del in item["ep_records"]:
+                    recent_scores.append(float(ep_sc))
+                    recent_delivs.append(int(ep_del))
+                    if plr is not None and ep_sc_name:
+                        plr.record_episode(str(ep_sc_name), float(ep_sc))
+                if lag > max_policy_lag:
+                    stale_dropped += 1
+                    # Keep episodic memory aligned on reset boundaries
+                    sl_drop = int(item["slot_id"])
+                    gid_drop = int(item["env_id"])
+                    if np.any(pool.views["terminated"][sl_drop] | pool.views["truncated"][sl_drop]):
+                        ep_nov.reset_env(gid_drop)
+                        ep_nov.score_and_add_one(gid_drop, pool.views["last_curiosity"][sl_drop])
+                    pool.release_slot(sl_drop)
+                    continue
+                lags.append(lag)
+                collected.append(item)
+
+            if len(collected) < B_TRAJ:
+                for it in collected:
+                    pool.release_slot(int(it["slot_id"]))
+                break
+
+            wait_sec = time.time() - t_w0
+
+            # 2. Fast contiguous copy out of SharedMemory + IMMEDIATELY release slots back to actors!
+            roll_game_dt = 0.0
+            op_counts = np.zeros(5, dtype=np.int64)
+            changed_sum = 0.0
+            changed_cnt = 0
+            buf.final_v_ext.fill(0.0)
+            buf.final_v_int.fill(0.0)
+            trunc_eval_meta: List[Tuple[int, int]] = []  # (t, b)
+            trunc_ego_l, trunc_ent_l, trunc_em_l, trunc_g_l = [], [], [], []
+
+            v = pool.views
+            for b, item in enumerate(collected):
+                sl = int(item["slot_id"])
+                buf.ego_grid[:, b] = v["ego_grid"][sl]
+                buf.entities[:, b] = v["entities"][sl]
+                buf.entity_mask[:, b] = v["entity_mask"][sl]
+                buf.globals_vec[:, b] = v["globals_vec"][sl]
+                buf.action_mask[:, b] = v["action_mask"][sl]
+                buf.curiosity_state[:, b] = v["curiosity_state"][sl]
+                term_cs_buf[:, b] = v["term_curiosity"][sl]
+                buf.h_in[:, b] = v["h_in"][sl]
+                buf.resets[:, b] = v["resets"][sl]
+                buf.actions[:, b] = v["actions"][sl]
+                buf.logp[:, b] = v["logp"][sl]
+                buf.v_ext[:, b] = v["v_ext"][sl]
+                buf.v_int[:, b] = v["v_int"][sl]
+                buf.r_ext[:, b] = v["r_ext"][sl]
+                buf.terminated[:, b] = v["terminated"][sl]
+                buf.truncated[:, b] = v["truncated"][sl]
+                buf.dt_used[:, b] = v["dt_used"][sl]
+
+                last_ego_buf[b] = v["last_ego_grid"][sl]
+                last_ent_buf[b] = v["last_entities"][sl]
+                last_em_buf[b] = v["last_entity_mask"][sl]
+                last_g_buf[b] = v["last_globals_vec"][sl]
+                last_cs_buf[b] = v["last_curiosity"][sl]
+
+                roll_game_dt += float(v["dt_used"][sl].sum())
+                ops_sl = v["ops"][sl].reshape(-1)
+                for op_v in range(5):
+                    op_counts[op_v] += int(np.sum(ops_sl == op_v))
+                changed_sum += float(v["changed"][sl].sum())
+                changed_cnt += T * 2
+
+                tc = int(v["trunc_count"][sl])
+                for k in range(tc):
+                    tk = int(v["trunc_t"][sl, k])
+                    if 0 <= tk < T:
+                        trunc_eval_meta.append((tk, b))
+                        trunc_ego_l.append(v["final_ego_grid"][sl, k].astype(np.float32, copy=True))
+                        trunc_ent_l.append(v["final_entities"][sl, k].astype(np.float32, copy=True))
+                        trunc_em_l.append(v["final_entity_mask"][sl, k].copy())
+                        trunc_g_l.append(v["final_globals_vec"][sl, k].astype(np.float32, copy=True))
+
+                # Release slot immediately BEFORE GPU backward pass so all 32 Unity actors run non-stop!
+                pool.release_slot(sl)
+
+            # 3. Exact per-env ordered RND x NGU intrinsic rewards!
+            with torch.no_grad():
+                r_rnd_flat = rnd.compute_intrinsic(
+                    torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
+                ).cpu().numpy()
+            r_rnd = r_rnd_flat.reshape(T, B_TRAJ)
+            r_ep = np.empty((T, B_TRAJ), dtype=np.float32)
+            done_arr = np.logical_or(buf.terminated, buf.truncated)
+            for b, item in enumerate(collected):
+                gid = int(item["env_id"])
+                if gid not in seeded_envs:
+                    ep_nov.score_and_add_one(gid, buf.curiosity_state[0, b])
+                    seeded_envs.add(gid)
+                for t in range(T):
+                    r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
+                    if done_arr[t, b]:
+                        ep_nov.reset_env(gid)
+                        nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
+                        ep_nov.score_and_add_one(gid, nxt_cs)
+            buf.r_int = np.clip(r_ep * r_rnd, 0.0, 5.0)
+
+            # 4. Exact Critic bootstrap values (last_obs + truncated final_obs)
+            agent.eval()
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
+                last_ve, last_vi = agent.critic_values(
+                    torch.as_tensor(last_ego_buf, device=device),
+                    torch.as_tensor(last_ent_buf, device=device),
+                    torch.as_tensor(last_em_buf, device=device),
+                    torch.as_tensor(last_g_buf, device=device),
+                )
+                last_ve_np = last_ve.float().cpu().numpy()
+                last_vi_np = last_vi.float().cpu().numpy()
+                if trunc_eval_meta:
+                    f_ve, f_vi = agent.critic_values(
+                        torch.as_tensor(np.stack(trunc_ego_l, axis=0), device=device),
+                        torch.as_tensor(np.stack(trunc_ent_l, axis=0), device=device),
+                        torch.as_tensor(np.stack(trunc_em_l, axis=0), device=device),
+                        torch.as_tensor(np.stack(trunc_g_l, axis=0), device=device),
+                    )
+                    f_ve_np = f_ve.float().cpu().numpy()
+                    f_vi_np = f_vi.float().cpu().numpy()
+                    for k_i, (tk, b_i) in enumerate(trunc_eval_meta):
+                        buf.final_v_ext[tk, b_i] = float(f_ve_np[k_i])
+                        buf.final_v_int[tk, b_i] = float(f_vi_np[k_i])
+
+            dt_ref = float(p_cfg.get("dt_ref", 0.65))
+            adv_ext, ret_ext = compute_gae_vec_exact(
+                buf.r_ext, buf.v_ext, last_ve_np, buf.terminated, buf.truncated, buf.final_v_ext,
+                gamma=float(p_cfg.get("gamma", 0.995)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                dt_used=buf.dt_used, dt_ref=dt_ref,
+            )
+            adv_int, ret_int = compute_gae_vec_exact(
+                buf.r_int, buf.v_int, last_vi_np, buf.terminated, buf.truncated, buf.final_v_int,
+                gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
+                dt_used=buf.dt_used, dt_ref=dt_ref,
+            )
+
+            def _ev(y_pred: np.ndarray, y_true: np.ndarray) -> float:
+                var_y = float(np.var(y_true))
+                if var_y < 1e-8:
+                    return 0.0
+                return float(np.clip(1.0 - float(np.var(y_true - y_pred)) / var_y, -1.0, 1.0))
+
+            ev_ext = _ev(buf.v_ext, ret_ext)
+            ev_int = _ev(buf.v_int, ret_int)
+
+            has_pos_ext = bool(np.max(buf.r_ext) > 1e-4)
+            has_any_ext = bool(np.max(np.abs(buf.r_ext)) > 1e-6)
+            ret_ext_t = torch.as_tensor(ret_ext, device=device)
+            ret_int_t = torch.as_tensor(ret_int, device=device)
+            if has_any_ext:
+                agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
+            agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
+            rnd_loss = rnd.update_predictor(
+                torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
+                update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
+            )
+
+            ext_std = float(adv_ext.std())
+            if has_pos_ext and ext_std > 1e-5:
+                adv_ext_n = (adv_ext - adv_ext.mean()) / (ext_std + 1e-8)
+            elif has_any_ext and ext_std > 1e-5:
+                adv_ext_n = np.clip((adv_ext - adv_ext.mean()) / max(ext_std, 0.25), -2.5, 2.5)
+            else:
+                adv_ext_n = np.zeros_like(adv_ext)
+
+            int_std = float(adv_int.std())
+            adv_int_n = (adv_int - adv_int.mean()) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
+            adv_raw = adv_ext_n + int_coef * adv_int_n
+            comb_std = float(adv_raw.std())
+            adv_comb = ((adv_raw - adv_raw.mean()) / (comb_std + 1e-8)).astype(np.float32) if comb_std > 1e-6 else np.zeros_like(adv_raw, dtype=np.float32)
+
+            # 5. Chunked Recurrent BPTT PPO update on Learner GPU
+            agent.train()
+            n_chunks_t = T // chunk_len
+            N_chunks = n_chunks_t * B_TRAJ
+
+            def to_chunks(arr):
+                rest = arr.shape[2:]
+                return arr.reshape(n_chunks_t, chunk_len, B_TRAJ, *rest).transpose(0, 2, 1, *range(3, len(rest) + 3)).reshape(N_chunks, chunk_len, *rest)
+
+            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device)
+            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device)
+            c_em = torch.as_tensor(to_chunks(buf.entity_mask), device=device)
+            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device)
+            c_am = torch.as_tensor(to_chunks(buf.action_mask), device=device)
+            c_h0 = torch.as_tensor(buf.h_in[::chunk_len].reshape(N_chunks, 2, agent.hidden_dim), device=device)
+            c_rst = torch.as_tensor(to_chunks(buf.resets), device=device)
+            c_act = torch.as_tensor(to_chunks(buf.actions), device=device)
+            c_old_lp = torch.as_tensor(to_chunks(buf.logp), device=device)
+            c_adv = torch.as_tensor(to_chunks(adv_comb), device=device)
+            c_ret_e = torch.as_tensor(to_chunks(ret_ext), device=device)
+            c_ret_i = torch.as_tensor(to_chunks(ret_int), device=device)
+
+            batch_chunks = min(int(p_cfg.get("batch_chunks", 64)), N_chunks)
+            ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
+            clip_eps = float(p_cfg.get("clip_eps", 0.2))
+            target_kl = float(p_cfg.get("target_kl", 0.025))
+
+            pg_l, vf_l, ent_m, kl_m = [], [], [], []
+            t_u0 = time.time()
+            early_stop = False
+            for _ep in range(ppo_epochs):
+                perm = torch.randperm(N_chunks, device=device)
+                for start in range(0, N_chunks, batch_chunks):
+                    mb = perm[start : start + batch_chunks]
+                    B = mb.shape[0]
+                    BL = B * chunk_len
+
+                    mb_ego = c_ego[mb].transpose(1, 2).reshape(B * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    mb_ent = c_ent[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT, D_ENT)
+                    mb_em = c_em[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ENT)
+                    mb_g = c_g[mb].transpose(1, 2).reshape(B * 2, chunk_len, D_GLOB)
+                    mb_am = c_am[mb].transpose(1, 2).reshape(B * 2, chunk_len, MAX_ACTIONS)
+                    mb_h0 = c_h0[mb].reshape(1, B * 2, agent.hidden_dim)
+                    mb_rst = c_rst[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
+                    mb_act = c_act[mb].transpose(1, 2).reshape(B * 2, chunk_len)
+                    mb_old_lp = c_old_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len)
+                    mb_adv = c_adv[mb].unsqueeze(1).expand(B, 2, chunk_len).reshape(B * 2, chunk_len)
+
+                    cr_ego0 = c_ego[mb, :, 0].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    cr_ego1 = c_ego[mb, :, 1].reshape(BL, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                    cr_ent0 = c_ent[mb, :, 0].reshape(BL, MAX_ENT, D_ENT)
+                    cr_em0 = c_em[mb, :, 0].reshape(BL, MAX_ENT)
+                    cr_g0 = c_g[mb, :, 0].reshape(BL, D_GLOB)
+                    cr_g1 = c_g[mb, :, 1].reshape(BL, D_GLOB)
+
+                    with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
+                        logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
+                        safe_am = mb_am.clone()
+                        safe_am[:, :, MAX_ENT * 3] = True
+                        logits = logits.masked_fill(~safe_am, -1e9)
+                        dist = torch.distributions.Categorical(logits=logits)
+                        new_lp = dist.log_prob(mb_act)
+                        ent_val = dist.entropy().mean()
+
+                        log_ratio = new_lp - mb_old_lp
+                        ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
+                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                        surr1 = ratio * mb_adv
+                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
+                        pg_loss = -torch.min(surr1, surr2).mean()
+
+                        ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
+                        ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
+                        vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL))
+                        ve_p_n = agent.critic.v_ext_head.normalize(ve_pred)
+                        vi_p_n = agent.critic.v_int_head.normalize(vi_pred)
+                        vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
+                        loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+
+                    opt.zero_grad(set_to_none=True)
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    nn.utils.clip_grad_norm_(agent.parameters(), float(p_cfg.get("max_grad_norm", 0.5)))
+                    scaler.step(opt)
+                    scaler.update()
+
+                    pg_l.append(float(pg_loss.item()))
+                    vf_l.append(float(vf_loss.item()))
+                    ent_m.append(float(ent_val.item()))
+                    kl_m.append(float(approx_kl.item()))
+                    if target_kl > 0 and float(approx_kl.item()) > 1.5 * target_kl:
+                        early_stop = True
+                        break
+                if early_stop:
+                    break
+
+            upd_sec = time.time() - t_u0
+
+            # 6. Atomic weight sync to GPU Inference Server + live PLR probabilities broadcast!
+            pool.sync_weights(agent)
+            if plr is not None:
+                sc_p, pr_p = plr.sampling_distribution()
+                pool.update_scene_probs(sc_p, pr_p)
+
+            global_steps += T * B_TRAJ
+            t_now = time.time()
+            cycle_sec = max(t_now - t_prev_upd, 1e-3)
+            t_prev_upd = t_now
+
+            if archive_pool is not None and upd % int(cfg.get("archive_every_updates", 10)) == 0:
+                shard_path = os.path.join(archive_dir, f"v4_s{global_steps:010d}_u{upd:06d}.npz")
+                payload = {
+                    "ego_grid": buf.ego_grid.astype(np.float16).copy(),
+                    "entities": buf.entities.astype(np.float16).copy(),
+                    "entity_mask": buf.entity_mask.copy(),
+                    "globals_vec": buf.globals_vec.astype(np.float16).copy(),
+                    "action_mask": buf.action_mask.copy(),
+                    "curiosity_state": buf.curiosity_state.astype(np.float16).copy(),
+                    "actions": buf.actions.astype(np.uint16).copy(),
+                    "r_ext": buf.r_ext.copy(),
+                    "r_int": buf.r_int.astype(np.float16).copy(),
+                    "terminated": buf.terminated.copy(),
+                    "truncated": buf.truncated.copy(),
+                }
+                archive_pool.submit(_save_archive_atomic, shard_path, payload)
+
+            cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
+            held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
+            chop_pct = 100.0 * float(np.mean((cs_flat[:, 10] > 0.01) | (cs_flat[:, 11] > 0.01)))
+            pot_pct = 100.0 * float(np.mean(cs_flat[:, 28] > 0.01))
+            plate_pct = 100.0 * float(np.mean(cs_flat[:, 14] > 0.01))
+            chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
+            tot_ops = max(int(op_counts.sum()), 1)
+            op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
+
+            macro_tps = (T * B_TRAJ) / cycle_sec
+            game_speed_x = roll_game_dt / cycle_sec
+            rss_gb = pool.get_total_rss_mb() / 1024.0
+            avg_lag = float(np.mean(lags)) if lags else 0.0
+            infer_b_mean, _ = pool.pop_infer_stats()
+            q_ready = pool.ready_trajs.qsize()
+
+            rec = {
+                "update": upd,
+                "global_steps": global_steps,
+                "episodes": len(recent_scores),
+                "elapsed_sec": round(t_now - t_start, 1),
+                "cycle_sec": round(cycle_sec, 2),
+                "wait_sec": round(wait_sec, 2),
+                "upd_sec": round(upd_sec, 2),
+                "macro_tps": round(macro_tps, 1),
+                "game_speed_x": round(game_speed_x, 1),
+                "rss_gb": round(rss_gb, 2),
+                "avg_lag": round(avg_lag, 2),
+                "stale_dropped": stale_dropped,
+                "infer_batch": round(infer_b_mean, 1),
+                "q_ready": q_ready,
+                "score_50": round(float(np.mean(recent_scores[-50:])) if recent_scores else 0.0, 1),
+                "score_max": round(float(max(recent_scores)) if recent_scores else 0.0, 1),
+                "deliv_50": round(float(np.mean(recent_delivs[-50:])) if recent_delivs else 0.0, 2),
+                "held_pct": round(held_pct, 1),
+                "chop_pct": round(chop_pct, 1),
+                "pot_pct": round(pot_pct, 1),
+                "plate_pct": round(plate_pct, 1),
+                "chg_pct": round(chg_pct, 1),
+                "r_int": round(float(buf.r_int.mean()), 4),
+                "pg_loss": round(float(np.mean(pg_l)), 5),
+                "vf_loss": round(float(np.mean(vf_l)), 5),
+                "ev_ext": round(ev_ext, 3),
+                "ev_int": round(ev_int, 3),
+                "ent": round(float(np.mean(ent_m)), 4),
+                "kl": round(float(np.mean(kl_m)), 5),
+                "rnd_loss": round(float(rnd_loss), 5),
+                **(plr.summary() if plr is not None else {}),
+            }
+            with open(metrics_path, "a", encoding="utf-8") as mf:
+                mf.write(json.dumps(rec) + "\n")
+            if upd == 1 or upd % 2 == 0:
+                plr_str = (
+                    f" | PLR=T{int(plr.unlocked_tiers)}[{plr.tier_mean_ema(0):.0f}]"
+                    if plr is not None else ""
+                )
+                print(
+                    f"[upd {upd:4d}/{num_updates}] msteps={global_steps:8,d} ep={rec['episodes']:4d} | "
+                    f"{macro_tps:5.1f} mstep/s ({game_speed_x:5.1f}x RT, cyc={cycle_sec:.1f}s wait={wait_sec:.1f}s upd={upd_sec:.2f}s) "
+                    f"rss={rss_gb:.1f}G lag={avg_lag:.1f} ib={infer_b_mean:.1f} q={q_ready} | "
+                    f"sc50={rec['score_50']:5.1f} (max={rec['score_max']:.0f}) del={rec['deliv_50']:4.2f} | "
+                    f"funnel[h={held_pct:4.1f}% c={chop_pct:4.1f}% p={pot_pct:4.1f}% pl={plate_pct:4.1f}% chg={chg_pct:4.0f}%] "
+                    f"op[W/I/WK/T/M={op_pcts[0]}/{op_pcts[1]}/{op_pcts[2]}/{op_pcts[3]}/{op_pcts[4]}%] | "
+                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f} kl={rec['kl']:.4f}{plr_str}",
+                    flush=True,
+                )
+
+            if upd % int(cfg.get("save_every_updates", 20)) == 0:
+                ckpt = {
+                    "model": agent.state_dict(),
+                    "rnd": rnd.state_dict(),
+                    "plr": plr.state_dict() if plr is not None else None,
+                    "update": upd,
+                    "global_steps": global_steps,
+                    "cfg": cfg,
+                }
+                torch.save(ckpt, os.path.join(run_dir, "latest.pt"))
+                if len(recent_scores) >= 10 and rec["score_50"] > best_score50:
+                    best_score50 = rec["score_50"]
+                    torch.save(ckpt, os.path.join(run_dir, "best.pt"))
+    finally:
+        if archive_pool is not None:
+            archive_pool.shutdown(wait=True)
+        torch.save(
+            {
+                "model": agent.state_dict(),
+                "rnd": rnd.state_dict(),
+                "plr": plr.state_dict() if plr is not None else None,
+                "update": upd if "upd" in locals() else start_upd - 1,
+                "global_steps": global_steps,
+                "cfg": cfg,
+            },
+            os.path.join(run_dir, "final.pt"),
+        )
+        pool.close()
+    return run_dir
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--resume", default=None, help="Optional checkpoint path to resume from")
+    args = ap.parse_args()
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    if args.resume:
+        cfg["resume_ckpt"] = args.resume
+    train_native(cfg)

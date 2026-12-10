@@ -1,0 +1,35 @@
+{
+  "real": {
+    "scene": "s_sushi_1_4",
+    "steps": 826,
+    "wall_sec": 82.5,
+    "score": 0,
+    "base_score": 0,
+    "tips": 0,
+    "deductions": 0,
+    "deliveries": 0,
+    "dirty_plate_seen": false,
+    "max_chop_seen": 1.0,
+    "max_cook_seen": 1.9,
+    "order_seq_len": 5,
+    "events": []
+  },
+  "sim": {
+    "sim_scores": [
+      447,
+      447,
+      447,
+      447,
+      296
+    ],
+    "sim_mean_score": 416.8,
+    "sim_delivs": [
+      6,
+      6,
+      6,
+      6,
+      4
+    ],
+    "sim_mean_delivs": 5.6
+  }
+}

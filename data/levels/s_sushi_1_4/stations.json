@@ -1,0 +1,3547 @@
+{
+  "scene": "s_sushi_1_4",
+  "grid_origin": [
+    14.4,
+    0,
+    -6
+  ],
+  "cell_size": [
+    1.20000076,
+    0,
+    1.19999981
+  ],
+  "stations": [
+    {
+      "id": 587462,
+      "name": "DryingPart",
+      "pos": [
+        5.999998,
+        0,
+        -6.005
+      ],
+      "grid": [
+        -7,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": true,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 586542,
+      "name": "WashingPart",
+      "pos": [
+        6.000002,
+        0,
+        -7.207
+      ],
+      "grid": [
+        -7,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": true,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 587902,
+      "name": "countertop_01_standard_wood (32)",
+      "pos": [
+        20.4000015,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        5,
+        0,
+        4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583838,
+      "name": "countertop_01_standard_wood (47)",
+      "pos": [
+        7.2,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -6,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583640,
+      "name": "countertop_01_standard_wood (45)",
+      "pos": [
+        6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -7,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583344,
+      "name": "countertop_01_standard_wood (44)",
+      "pos": [
+        6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -7,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584932,
+      "name": "countertop_01_standard_wood (27)",
+      "pos": [
+        14.4,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        0,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585562,
+      "name": "countertop_01_standard_wood (43)",
+      "pos": [
+        6,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -7,
+        0,
+        -3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587112,
+      "name": "countertop_01_standard_wood (41)",
+      "pos": [
+        7.2,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -6,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584290,
+      "name": "countertop_01_standard_wood (40)",
+      "pos": [
+        8.4,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -5,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586140,
+      "name": "countertop_01_standard_wood (39)",
+      "pos": [
+        9.6,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -4,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587130,
+      "name": "countertop_01_standard_wood (38)",
+      "pos": [
+        10.8,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -3,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586038,
+      "name": "countertop_01_standard_wood (37)",
+      "pos": [
+        12,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -2,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584644,
+      "name": "countertop_01_standard_wood (36)",
+      "pos": [
+        16.8,
+        0,
+        -10.8
+      ],
+      "grid": [
+        2,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585970,
+      "name": "countertop_01_standard_wood (35)",
+      "pos": [
+        19.2,
+        0,
+        -10.8
+      ],
+      "grid": [
+        4,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585848,
+      "name": "countertop_01_standard_wood (34)",
+      "pos": [
+        18,
+        0,
+        -10.8
+      ],
+      "grid": [
+        3,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586714,
+      "name": "countertop_01_standard_wood (33)",
+      "pos": [
+        21.6,
+        0,
+        -10.8
+      ],
+      "grid": [
+        6,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586584,
+      "name": "countertop_01_standard_wood (31)",
+      "pos": [
+        22.8,
+        0,
+        -9.6
+      ],
+      "grid": [
+        7,
+        0,
+        -3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587974,
+      "name": "countertop_01_standard_wood (30)",
+      "pos": [
+        22.8,
+        0,
+        -7.2
+      ],
+      "grid": [
+        7,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586900,
+      "name": "countertop_01_standard_wood (29)",
+      "pos": [
+        22.8,
+        0,
+        -6
+      ],
+      "grid": [
+        7,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586462,
+      "name": "countertop_01_standard_wood (28)",
+      "pos": [
+        22.8,
+        0,
+        -3.6
+      ],
+      "grid": [
+        7,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586012,
+      "name": "countertop_01_standard_wood (26)",
+      "pos": [
+        21.6,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        6,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 588044,
+      "name": "countertop_01_standard_wood (25)",
+      "pos": [
+        15.6,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        1,
+        0,
+        4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583576,
+      "name": "countertop_01_standard_wood (23)",
+      "pos": [
+        19.2,
+        0,
+        -7.2
+      ],
+      "grid": [
+        4,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583180,
+      "name": "countertop_01_standard_wood (22)",
+      "pos": [
+        19.2,
+        0,
+        -6
+      ],
+      "grid": [
+        4,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 588066,
+      "name": "countertop_01_standard_wood (21)",
+      "pos": [
+        19.2,
+        0,
+        -4.8
+      ],
+      "grid": [
+        4,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584242,
+      "name": "countertop_01_standard_wood (20)",
+      "pos": [
+        19.2,
+        0,
+        -8.4
+      ],
+      "grid": [
+        4,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583480,
+      "name": "countertop_01_standard_wood (19)",
+      "pos": [
+        18,
+        0,
+        -8.4
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584074,
+      "name": "countertop_01_standard_wood (18)",
+      "pos": [
+        16.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584540,
+      "name": "countertop_01_standard_wood (17)",
+      "pos": [
+        15.6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586320,
+      "name": "countertop_01_standard_wood (16)",
+      "pos": [
+        15.6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        1,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586834,
+      "name": "countertop_01_standard_wood (15)",
+      "pos": [
+        15.6,
+        0,
+        -6
+      ],
+      "grid": [
+        1,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587738,
+      "name": "countertop_01_standard_wood (14)",
+      "pos": [
+        15.6,
+        0,
+        -7.2
+      ],
+      "grid": [
+        1,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584124,
+      "name": "countertop_01_standard_wood (13)",
+      "pos": [
+        16.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        2,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584036,
+      "name": "countertop_01_standard_wood (12)",
+      "pos": [
+        18,
+        0,
+        -4.8
+      ],
+      "grid": [
+        3,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584920,
+      "name": "countertop_01_standard_wood (11)",
+      "pos": [
+        12,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -2,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587868,
+      "name": "countertop_01_standard_wood (10)",
+      "pos": [
+        10.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -3,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585894,
+      "name": "countertop_01_standard_wood (9)",
+      "pos": [
+        9.6,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -4,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584344,
+      "name": "countertop_01_standard_wood (8)",
+      "pos": [
+        9.6,
+        0,
+        -6
+      ],
+      "grid": [
+        -4,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585026,
+      "name": "countertop_01_standard_wood (7)",
+      "pos": [
+        9.6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -4,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583356,
+      "name": "countertop_01_standard_wood (6)",
+      "pos": [
+        9.6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -4,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587340,
+      "name": "countertop_01_standard_wood (5)",
+      "pos": [
+        10.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -3,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587046,
+      "name": "countertop_01_standard_wood (4)",
+      "pos": [
+        12,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -2,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584180,
+      "name": "countertop_01_standard_wood (3)",
+      "pos": [
+        13.2,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -1,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587542,
+      "name": "countertop_01_standard_wood (2)",
+      "pos": [
+        13.2,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -1,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584378,
+      "name": "countertop_01_standard_wood (1)",
+      "pos": [
+        13.2,
+        0,
+        -6
+      ],
+      "grid": [
+        -1,
+        0,
+        0
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587188,
+      "name": "countertop_01_standard_wood",
+      "pos": [
+        13.2,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -1,
+        0,
+        -1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587664,
+      "name": "countertop_01_chopping_board_wood_no_edge (2)",
+      "pos": [
+        15.6,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        1,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": true,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 588080,
+      "name": "countertop_01_chopping_board_wood_no_edge",
+      "pos": [
+        20.4000015,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        5,
+        0,
+        3
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": true,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 586620,
+      "name": "DispenserCrate 3 (6)",
+      "pos": [
+        13.2,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -1,
+        0,
+        3
+      ],
+      "spawns": "Cucumber",
+      "spawns_order_node": "Cucumber",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583874,
+      "name": "DispenserCrate 3 (5)",
+      "pos": [
+        13.2,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -1,
+        0,
+        4
+      ],
+      "spawns": "SushiFish",
+      "spawns_order_node": "SushiFish",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 583964,
+      "name": "DispenserCrate 3 (3)",
+      "pos": [
+        8.4,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ],
+      "spawns": "SushiRice",
+      "spawns_order_node": "SushiRice",
+      "spawns_choppable": false,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 587652,
+      "name": "Bin 1",
+      "pos": [
+        6,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -7,
+        0,
+        2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": true,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 583132,
+      "name": "workstation_plate_return",
+      "pos": [
+        13.2,
+        0,
+        -12
+      ],
+      "grid": [
+        -1,
+        0,
+        -5
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": true,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 583382,
+      "name": "DispenserCrate 3 (1)",
+      "pos": [
+        8.4,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -5,
+        0,
+        4
+      ],
+      "spawns": "Seaweed",
+      "spawns_order_node": "Seaweed",
+      "spawns_choppable": false,
+      "spawns_throwable": true,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584804,
+      "name": "workstation_plate_station",
+      "pos": [
+        15,
+        0,
+        -12
+      ],
+      "grid": [
+        0,
+        0,
+        -5
+      ],
+      "spawns": null,
+      "is_serving": true,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": false,
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": false,
+      "is_switch": false
+    },
+    {
+      "id": 585610,
+      "name": "workstation_cooker_01 (3)",
+      "pos": [
+        22.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        7,
+        0,
+        -2
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": true,
+      "cooker_type": "Hob",
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 585136,
+      "name": "workstation_cooker_01 (2)",
+      "pos": [
+        22.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        7,
+        0,
+        1
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": true,
+      "cooker_type": "Hob",
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    },
+    {
+      "id": 584752,
+      "name": "workstation_cooker_01",
+      "pos": [
+        20.4000015,
+        0,
+        -10.8
+      ],
+      "grid": [
+        5,
+        0,
+        -4
+      ],
+      "spawns": null,
+      "is_serving": false,
+      "is_drying": false,
+      "is_plate_return": false,
+      "is_washing": false,
+      "is_chopping_board": false,
+      "is_mixer": false,
+      "is_cooker": true,
+      "cooker_type": "Hob",
+      "is_bin": false,
+      "is_conveyor": false,
+      "is_flammable": true,
+      "is_switch": false
+    }
+  ],
+  "crates": [
+    {
+      "id": 583382,
+      "name": "DispenserCrate 3 (1)",
+      "spawns": "Seaweed",
+      "spawns_order_node": "Seaweed",
+      "spawns_choppable": false,
+      "spawns_throwable": true,
+      "pos": [
+        8.4,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -5,
+        0,
+        4
+      ]
+    },
+    {
+      "id": 583874,
+      "name": "DispenserCrate 3 (5)",
+      "spawns": "SushiFish",
+      "spawns_order_node": "SushiFish",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "pos": [
+        13.2,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -1,
+        0,
+        4
+      ]
+    },
+    {
+      "id": 583964,
+      "name": "DispenserCrate 3 (3)",
+      "spawns": "SushiRice",
+      "spawns_order_node": "SushiRice",
+      "spawns_choppable": false,
+      "spawns_throwable": true,
+      "pos": [
+        8.4,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ]
+    },
+    {
+      "id": 586620,
+      "name": "DispenserCrate 3 (6)",
+      "spawns": "Cucumber",
+      "spawns_order_node": "Cucumber",
+      "spawns_choppable": true,
+      "spawns_chop_stages": 8,
+      "spawns_chopped_throwable": true,
+      "spawns_throwable": true,
+      "pos": [
+        13.2,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -1,
+        0,
+        3
+      ]
+    }
+  ],
+  "auto_spawners": [],
+  "grid_occupied": [
+    {
+      "pos": [
+        13.2,
+        0,
+        -12
+      ],
+      "grid": [
+        -1,
+        0,
+        -5
+      ],
+      "gm_index": 0,
+      "name": "workstation_plate_return",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -6
+      ],
+      "grid": [
+        4,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (22)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -7,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (44)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -4,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (6)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        8.4,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -5,
+        0,
+        4
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -8.4
+      ],
+      "grid": [
+        3,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (19)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -7.2
+      ],
+      "grid": [
+        4,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (23)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -7,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (45)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.2,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -6,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (47)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8,
+        0,
+        -9.6
+      ],
+      "grid": [
+        2,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (15)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        -1,
+        0,
+        4
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (5)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        8.4,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -5,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -4.8
+      ],
+      "grid": [
+        3,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (12)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        2,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (18)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        2,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (13)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -1,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -8.4
+      ],
+      "grid": [
+        4,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (20)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        8.4,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -5,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (40)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -6
+      ],
+      "grid": [
+        -4,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (8)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -6
+      ],
+      "grid": [
+        -1,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -3,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (2)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -7,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood_corner",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -8.4
+      ],
+      "grid": [
+        1,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (17)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        16.8,
+        0,
+        -10.8
+      ],
+      "grid": [
+        2,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (36)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        20.4000015,
+        0,
+        -10.8
+      ],
+      "grid": [
+        5,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "workstation_cooker_01",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -3.6
+      ],
+      "grid": [
+        4,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (11)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -2,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (11)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        14.4,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        0,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (27)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -4,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (7)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -9.6
+      ],
+      "grid": [
+        3,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (14)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -3.6
+      ],
+      "grid": [
+        1,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (6)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        7,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "workstation_cooker_01 (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -9.6
+      ],
+      "grid": [
+        4,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (12)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -3,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (21)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -9.6
+      ],
+      "grid": [
+        1,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (17)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        16.8,
+        0,
+        -3.6
+      ],
+      "grid": [
+        2,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (8)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -2,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (4)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -7,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (43)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -4,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (20)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        7,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "workstation_cooker_01 (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -10.8
+      ],
+      "grid": [
+        3,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (34)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -4,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (9)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -10.8
+      ],
+      "grid": [
+        4,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (35)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        21.6,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        6,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (26)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -7,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood_corner (1)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -2,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (37)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        18,
+        0,
+        -3.6
+      ],
+      "grid": [
+        3,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (9)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -4,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (39)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        7,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood_corner (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -4.8
+      ],
+      "grid": [
+        1,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (16)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -2,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (19)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -3.6
+      ],
+      "grid": [
+        7,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (28)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6.000002,
+        0,
+        -7.207
+      ],
+      "grid": [
+        -7,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "WashingPart",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -9.6
+      ],
+      "grid": [
+        7,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (31)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        -1,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "DispenserCrate 3 (6)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -9.6
+      ],
+      "grid": [
+        -1,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (18)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        21.6,
+        0,
+        -10.8
+      ],
+      "grid": [
+        6,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (33)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -6
+      ],
+      "grid": [
+        1,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (15)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        14.4,
+        0,
+        -3.6
+      ],
+      "grid": [
+        0,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (7)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -6
+      ],
+      "grid": [
+        7,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (29)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        12,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -2,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (4)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        7.2,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -6,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (41)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -10.8
+      ],
+      "grid": [
+        -3,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (38)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -7.2
+      ],
+      "grid": [
+        -1,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -8.4
+      ],
+      "grid": [
+        -3,
+        0,
+        -2
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (5)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        14.4,
+        0,
+        -9.6
+      ],
+      "grid": [
+        0,
+        0,
+        -3
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (16)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        -2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        5.999998,
+        0,
+        -6.005
+      ],
+      "grid": [
+        -7,
+        0,
+        0
+      ],
+      "gm_index": 0,
+      "name": "DryingPart",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -1,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        6,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -7,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Bin 1",
+      "is_bin": true,
+      "is_flammable": false,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -10.8
+      ],
+      "grid": [
+        7,
+        0,
+        -4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood_corner (3)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        1,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_chopping_board_wood_no_edge (2)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        13.2,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -1,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (5)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -7.2
+      ],
+      "grid": [
+        1,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (14)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        9.6,
+        0,
+        -3.6
+      ],
+      "grid": [
+        -4,
+        0,
+        2
+      ],
+      "gm_index": 0,
+      "name": "Travelator_Test (3)",
+      "is_bin": false,
+      "is_flammable": false,
+      "is_travelator": true,
+      "travelator_vel": [
+        2.5,
+        0,
+        0
+      ]
+    },
+    {
+      "pos": [
+        10.8,
+        0,
+        -4.8
+      ],
+      "grid": [
+        -3,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (10)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        20.4000015,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        5,
+        0,
+        4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (32)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        22.8,
+        0,
+        -7.2
+      ],
+      "grid": [
+        7,
+        0,
+        -1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (30)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        15.6,
+        0,
+        -1.19999981
+      ],
+      "grid": [
+        1,
+        0,
+        4
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (25)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        19.2,
+        0,
+        -4.8
+      ],
+      "grid": [
+        4,
+        0,
+        1
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_standard_wood (21)",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    },
+    {
+      "pos": [
+        20.4000015,
+        0,
+        -2.39999986
+      ],
+      "grid": [
+        5,
+        0,
+        3
+      ],
+      "gm_index": 0,
+      "name": "countertop_01_chopping_board_wood_no_edge",
+      "is_bin": false,
+      "is_flammable": true,
+      "is_travelator": false
+    }
+  ],
+  "portals": [],
+  "grid_managers": [
+    {
+      "index": 0,
+      "name": "GridManager",
+      "origin": [
+        14.4,
+        0,
+        -6
+      ],
+      "cell_size": [
+        1.20000076,
+        0,
+        1.19999981
+      ]
+    }
+  ],
+  "dynamic_gimmicks": [],
+  "walkable_cells": [
+    [
+      -3,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      -2,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      -4,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      -3,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      -2,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      -4,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      -3,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -2,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -4,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -1,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      1,
+      0,
+      0,
+      1
+    ],
+    [
+      1,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      1,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      1,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      2,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      -1,
+      0,
+      0,
+      1
+    ],
+    [
+      3,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      2,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      -1,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      -1,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      -2,
+      0,
+      0,
+      1
+    ],
+    [
+      4,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      3,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      2,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      -2,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      -2,
+      0,
+      0,
+      1
+    ],
+    [
+      -5,
+      -3,
+      -1.1920929e-07,
+      0,
+      1
+    ],
+    [
+      5,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      4,
+      3,
+      0,
+      0,
+      1
+    ],
+    [
+      3,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      -6,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      -4,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      6,
+      2,
+      0,
+      0,
+      1
+    ],
+    [
+      5,
+      1,
+      0,
+      0,
+      1
+    ],
+    [
+      4,
+      4,
+      0,
+      0,
+      1
+    ],
+    [
+      1,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      -1,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      -4,
+      0,
+      0,
+      1
+    ],
+    [
+      -3,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      6,
+      1,
+      0,
+      0,
+      1
+    ],
+    [
+      5,
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      2,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      1,
+      -4,
+      0,
+      0,
+      1
+    ],
+    [
+      -2,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      -1,
+      -4,
+      0,
+      0,
+      1
+    ],
+    [
+      6,
+      0,
+      0,
+      0,
+      1
+    ],
+    [
+      5,
+      -1,
+      0,
+      0,
+      1
+    ],
+    [
+      3,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      6,
+      -1,
+      0,
+      0,
+      1
+    ],
+    [
+      5,
+      -2,
+      0,
+      0,
+      1
+    ],
+    [
+      4,
+      -3,
+      0,
+      0,
+      1
+    ],
+    [
+      6,
+      -2,
+      0,
+      0,
+      1
+    ],
+    [
+      5,
+      -3,
+      -1.1920929e-07,
+      0,
+      1
+    ],
+    [
+      6,
+      -3,
+      0,
+      0,
+      1
+    ]
+  ],
+  "blocked_edges": []
+}
