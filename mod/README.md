@@ -1,77 +1,36 @@
-# OC2StateBridge — BepInEx 游戏内状态桥
+# OC2StateBridge — BepInEx 游戏内原生状态桥与技能执行器（v4）
 
-替代原视觉感知方案。直接在 Overcooked! 2 进程内运行，读取游戏对象的真实状态
-（玩家/锅/订单/计时/分数/网格），通过本地 TCP 以 JSON 提供给 Python agent，
-并接收动作指令注入玩家输入。
+直接运行在 Overcooked! 2（Unity 2017.4 / Mono）进程内的 BepInEx 插件，提供零静态网格的动态实体采集、9×9 自我中心物理地形网格与 25Hz 纯几何技能执行，支持 Linux 无头多实例并发训练。
 
-## 架构
+## 模块结构（`mod/OC2StateBridge/src/`）
 
-```
-Overcooked2.exe (Unity 2017.4, Mono, x86)
- └─ BepInEx 5.4.23.2 (win_x86)
-     └─ plugins/OC2StateBridge.dll
-         ├─ StateServer      TCP 127.0.0.1:8765（后台线程，只发快照字符串）
-         ├─ StateExtractor   主线程每帧采集 → JSON（玩家/锅/订单/计时/分数/网格）
-         ├─ InputInjector    替换 ControlSchemeData 的输入槽位，驱动厨师
-         └─ Discovery        F9 导出对象普查 → <游戏目录>/oc2bridge_discovery.log
+| 文件 | 职责 |
+| :--- | :--- |
+| `Plugin.cs` | BepInEx 入口、TCP 指令分发与独立后台死锁/空闲看门狗（主线程卡死 >45s 强制 `Environment.Exit(0)`） |
+| `StateServer.cs` | 回环 TCP 文本协议服务（`GET_STATUS` / `GET_V4` / `STEP_SKILL_2P` / `SETUP_2P` / `LOADLEVEL` / `QUIT`） |
+| `EnvControl.cs` | 2P 本地合作初始化（`SETUP_2P`）、零冻结开场跳过（IntroSkip）、锁步推进与 headless 控制 |
+| `StateExtractor.cs` | 实时场景/厨具/物体（含 `on_cooker` 与 `m_subProgress`）/移动平台采集、零 PhysX 轻量状态探针、9×9 Ego 地形网格 |
+| `SkillExecutor.cs` | 25Hz 纯几何寻路、Pure-Pursuit 导航、悬崖防坠保护（含 `OP_RAW_MOVE`）与严格高亮目标交互 |
+| `InputInjector.cs` | 替换 `PlayerControls.ControlScheme` 输入槽位，切关即刻重挂 |
+| `JsonParser.cs` / `JsonWriter.cs` | 零外部依赖轻量 JSON 编解码 |
 
-Python: src/bridge/state_client.py
-         ├─ GET    → 一行 JSON 状态
-         └─ ACTION → 移动/拾取/切菜/冲刺
-```
+## 核心协议指令
 
-## 协议（换行分隔文本）
-
-| 方向 | 内容 | 说明 |
-|---|---|---|
-| C→S | `GET` | S→C 一行 JSON 状态 |
-| C→S | `ACTION {"player":0,"move":[x,y],"pickup":true,"use":false,"dash":false}` | S→C `OK`；缺失的键保持不变；按钮为按住语义 |
-| C→S | `PING` | S→C `PONG` |
-
-## 状态 JSON 字段
-
-- `scene` / `in_round` — 当前场景 / 是否在关卡中
-- `round` — `time_elapsed` / `time_limit` / `time_remaining` / `score` / `tips`
-- `grid` — `active` / `half_size`（游戏原生 GridManager，比视觉标定精确）
-- `players[]` — `pos` / `fwd` / `grid`（世界坐标 + 网格坐标）/ `player_id` / `held{name,is_plate,contents[]}`
-- `cookers[]` — `grid` / `station_type` / `progress` / `cook_time` / `state` / `is_cooked` / `is_burning` / `contents[]`
-- `orders[]` — `id` / `recipe` / `remaining` / `lifetime`
+- `PING` → `PONG`
+- `SETUP_2P` → `OK`（启用真实 2P 本地合作，消除 1P 的 5× 切菜惩罚）
+- `LOADLEVEL <scene>` / `RESET` → `OK`
+- `GET_STATUS` → 零 PhysX 轻量状态 JSON（切关轮询专用，规避卸载期段错误）
+- `GET_LEVELINFO_FRESH` → 关卡配方树与基础信息 JSON
+- `GET_V4` → 全量动态实体 + 平台 + 9×9 Ego 地形快照
+- `STEP_SKILL_2P <op0> <tid0> <dx0> <dz0> <op1> <tid1> <dx1> <dz1> <max_dt>` → 单次 RTT 双厨并发技能推进并返回 `v4` 快照
+- `QUIT` → 优雅退出当前实例
 
 ## 构建与部署
 
-```bash
-# 游戏路径可通过 OC2Dir 覆盖（默认 E:\SteamLibrary\...\Overcooked! 2）
-dotnet build mod/OC2StateBridge
-# 若游戏目录已装 BepInEx，构建后自动复制到 BepInEx\plugins\
+```powershell
+# 本地 Release 编译（必须 0 警告 0 错误）
+dotnet build mod\OC2StateBridge\OC2StateBridge.csproj -c Release
+
+# 部署至 A100 Linux 无头游戏目录
+scp mod\OC2StateBridge\bin\Release\net35\OC2StateBridge.dll a100:~/oc2_linux/BepInEx/plugins/OC2StateBridge.dll
 ```
-
-游戏侧 BepInEx 安装（已完成一次，无需重复）：解压 `BepInEx_win_x86_5.4.23.2.zip`
-到游戏根目录（Steam 版 OC2 是 x86；Epic 版需 x64 包）。
-
-## 使用方法
-
-1. 启动游戏（插件自动加载，见 `BepInEx/LogOutput.log` 中 `OC2 State Bridge`）
-2. 进入一个关卡（任意厨房）
-3. `python src/bridge/state_client.py` —— 4 Hz 打印状态摘要
-4. 游戏内按 **F9** 导出 discovery 普查，验证字段假设
-5. `python src/bridge/state_client.py --drive` —— 随机游走演示（驱动玩家 0）
-
-## 数据来源对照（反编译验证）
-
-| 数据 | 游戏类/API |
-|---|---|
-| 玩家位置/朝向 | `tag=="Player"` → `transform` |
-| 玩家手持物 | `IPlayerCarrier.InspectCarriedItem()` |
-| 网格坐标 | `GridManager.GetActive(0).GetGridLocationFromPos()` |
-| 锅状态 | `ServerCookingHandler.GetCookingHandlers()` → 进度/时长/状态 |
-| 内容物 | `IIngredientContents.GetContents()` → `AssembledDefinitionNode` 树 |
-| 订单 | `ServerTeamMonitor.OrdersController` → `m_activeOrders`（反射） |
-| 分数 | `ServerTeamMonitor.Score` |
-| 计时 | `ServerKitchenFlowControllerBase.RoundTimer` |
-| 输入注入 | `PlayerControls.ControlScheme` 公有字段替换 `ILogicalValue`/`ILogicalButton` |
-
-## 已知边界
-
-- 移动轴 (move_x, move_y) 是游戏输入轴，方向映射可能随相机角度变化，需逐关标定
-- `player` 槽位按角色名排序分配，与游戏内 chef 编号的对应关系以 discovery 日志为准
-- 联机模式未测试（单机本地服务器架构已验证）

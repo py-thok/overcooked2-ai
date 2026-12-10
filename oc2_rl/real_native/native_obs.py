@@ -25,7 +25,48 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from oc2_rl.core.level_graph import canonical_cook_step, canonical_ingredient_name
+
+def canonical_cook_step(raw: Optional[str]) -> str:
+    """Normalize cooker / utensil / OrderNode cooking_step names into canonical step names."""
+    if not raw:
+        return ""
+    s = str(raw).strip().lower().replace("_", "").replace(" ", "")
+    if "fryer" in s or "frier" in s or "deepfat" in s or "fryingstation" in s:
+        return "DeepFatFryer"
+    if "fryingpan" in s or "pan" in s:
+        return "FryingPan"
+    if "oven" in s or "bake" in s:
+        return "Oven"
+    if "mixer" in s:
+        return "Mixer"
+    if "steamer" in s or "steam" in s:
+        return "Steamer"
+    if "pot" in s or "boil" in s or "hob" in s:
+        return "Pot"
+    return "Pot"
+
+
+def canonical_ingredient_name(raw: Optional[str]) -> str:
+    """Canonicalize ingredient / item names across crates, items, and OrderDefinitionNodes."""
+    if not raw:
+        return ""
+    s = raw.strip()
+    for prefix in ("Chopped", "Cooked", "Boiled", "Fried", "Steamed", "Burnt", "Raw", "Sliced", "Diced", "Uncooked", "Stew"):
+        if s.startswith(prefix) and len(s) > len(prefix):
+            s = s[len(prefix):]
+    if "(" in s:
+        s = s.split("(")[0].strip()
+    if s.endswith("_Raw"):
+        s = s[:-4]
+    aliases = {
+        "Nori": "Seaweed",
+        "Rice": "SushiRice",
+        "Fish": "SushiFish",
+        "Prawn": "SushiPrawn",
+        "Shrimp": "SushiPrawn",
+        "PastaTomato": "Tomato",
+    }
+    return aliases.get(s, s)
 
 # Entity & Observation dimensions (v4.1)
 MAX_ENT = 96

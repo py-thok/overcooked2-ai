@@ -14,7 +14,6 @@ namespace OC2StateBridge
     public class Plugin : BaseUnityPlugin
     {
         private StateServer _server;
-        private float _nextJanitor;
         private float _nextPassiveCollect;
         private float _lastWorkRealTime;
         private float _maxIdleSec = 300f;
@@ -138,17 +137,6 @@ namespace OC2StateBridge
             else if (!_server.HasClient && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
             {
                 Thread.Sleep(15);
-            }
-
-            if (Time.time >= _nextJanitor)
-            {
-                _nextJanitor = Time.time + 2f;
-                Janitor.KeepPotsFresh(Logger);
-            }
-
-            if (Input.GetKeyDown(KeyCode.F9))
-            {
-                Discovery.Dump(Logger);
             }
         }
 
@@ -381,9 +369,7 @@ namespace OC2StateBridge
                 {
                     int iv = 0;
                     int.TryParse(kv[1], out iv);
-                    if (kv[0] == "janitor") Janitor.Enabled = (kv[1] == "1");
-                    else if (kv[0] == "clean_interact") SemanticActions.CleanMode = (kv[1] == "1");
-                    else if (kv[0] == "target_fps") Application.targetFrameRate = iv;
+                    if (kv[0] == "target_fps") Application.targetFrameRate = iv;
                     else if (kv[0] == "capture_fps") Time.captureFramerate = iv;
                     else if (kv[0] == "skill_timescale")
                     {
@@ -397,37 +383,6 @@ namespace OC2StateBridge
             else if (cmd.StartsWith("@MODE "))
             {
                 InputInjector.SetMode(cmd.Substring(6).Trim() == "drive", Logger);
-            }
-            else if (cmd.StartsWith("@INTERACT "))
-            {
-                int p = int.Parse(cmd.Substring(10).Trim());
-                Logger.LogInfo("[OC2Bridge] interact: " + SemanticActions.Interact(p, Logger));
-            }
-            else if (cmd.StartsWith("@THROW "))
-            {
-                int p = int.Parse(cmd.Substring(7).Trim());
-                Logger.LogInfo("[OC2Bridge] throw: " + SemanticActions.ThrowItem(p, Logger));
-            }
-            else if (cmd.StartsWith("@FETCHCRATE "))
-            {
-                string[] parts = cmd.Substring(12).Split(' ');
-                Logger.LogInfo("[OC2Bridge] fetchcrate: " + SemanticActions.FetchCrate(
-                    int.Parse(parts[0]),
-                    float.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
-                    float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture), Logger));
-            }
-            else if (cmd.StartsWith("@PLACEBOARD "))
-            {
-                string[] parts = cmd.Substring(12).Split(' ');
-                Logger.LogInfo("[OC2Bridge] placeboard: " + SemanticActions.PlaceOnBoard(
-                    int.Parse(parts[0]),
-                    float.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture),
-                    float.Parse(parts[2], System.Globalization.CultureInfo.InvariantCulture), Logger));
-            }
-            else if (cmd.StartsWith("@FETCHPLATE "))
-            {
-                int p = int.Parse(cmd.Substring(12).Trim());
-                Logger.LogInfo("[OC2Bridge] fetchplate: " + SemanticActions.FetchPlate(p, Logger));
             }
             else if (cmd.StartsWith("@SETPOS "))
             {

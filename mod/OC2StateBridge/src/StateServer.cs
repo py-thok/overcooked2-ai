@@ -223,10 +223,7 @@ namespace OC2StateBridge
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line.StartsWith("TIMESCALE ") || line.StartsWith("LOADLEVEL ")
-                                 || line.StartsWith("SETPOS ") || line.StartsWith("MODE ")
-                                 || line.StartsWith("INTERACT ") || line.StartsWith("THROW ")
-                                 || line.StartsWith("FETCHCRATE ") || line.StartsWith("PLACEBOARD ")
-                                 || line.StartsWith("FETCHPLATE "))
+                                 || line.StartsWith("SETPOS ") || line.StartsWith("MODE "))
                         {
                             lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
                             WriteLineFast(stream, enc, "OK", ref txBuf);

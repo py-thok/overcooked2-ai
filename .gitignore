@@ -2,20 +2,19 @@
 __pycache__/
 *.pyc
 *.pyo
+.pytest_cache/
+.venv/
+.venv_a100/
+*.egg-info/
 
-# 训练产物
+# 训练与运行产物
 checkpoints/*
 !checkpoints/.gitkeep
 logs/*
 !logs/.gitkeep
-src/sim/checkpoints/
-src/sim/logs/
+runs/
 *.tfevents.*
-
-# 环境
-.venv/
-.venv_a100/
-*.egg-info/
+core.*
 
 # 反编译与构建产物
 work/
@@ -23,12 +22,5 @@ mod/OC2StateBridge/bin/
 mod/OC2StateBridge/obj/
 *.so
 
-# 示范原始数据（大文件，不入库）
-demos/
-
-# oc2_rl experiment runs & cache
-runs/
-.pytest_cache/
-
-# 外部参考书本地静态镜像（217MB，不入库）
+# 外部参考书本地静态镜像（不入库）
 docs/hands-on-modern-rl/

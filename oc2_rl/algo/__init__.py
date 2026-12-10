@@ -1,1 +1,1 @@
-"""Industrial-grade CTDE MAPPO, RolloutBuffer, and BC/DAgger warmstart."""
+"""Intrinsic exploration modules (RND + Episodic NGU novelty)."""
