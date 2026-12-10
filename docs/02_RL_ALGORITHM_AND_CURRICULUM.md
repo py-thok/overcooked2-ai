@@ -26,8 +26,8 @@ v4.1 强制采用**连续时间 Semi-MDP 精确 GAE**（参考 *Hands-on Modern 
    无论一步技能耗时 `0.24s`（`WAIT`）、`0.40s`（`RAW_MOVE`）还是 `1.80s`（长距走位），单位游戏时间的折扣率恒为常数 $\gamma^{1/\Delta t_{\text{ref}}}$，从数学上消除"拆碎动作以躲避未来惩罚或刷内在分"的套利空间。
 2. **终局与截断严格分离**：
    - `terminated = True`（游戏倒计时归零）：$V_{\text{next}} = 0$，不做 bootstrap；
-   - `truncated = True`（达到 `max_steps = 600` 或环境故障重启）：使用 reset **之前**同一关卡终态的 `final_obs` 估计 $V_{\text{final}}$ 做 bootstrap，绝不跨回合用下一局新关卡 step 0 的价值污染本局；
-   - 配合 `max_steps = 600`（足以覆盖完整的 `210s` 回合，即使全程短动作也不会靠截断躲掉超时）。
+   - `truncated = True`（仅在极端安全上限 `max_steps = 2500` 或环境故障重启时触发）：使用 reset **之前**同一关卡终态的 `final_obs` 估计 $V_{\text{final}}$ 做 bootstrap，绝不跨回合用下一局新关卡 step 0 的价值污染本局；
+   - 配合 **`max_steps = 2500`**（即使全程狂刷最快 `0.16s/步` 原地交互也覆盖 `400s > 240s`，确保 100% 回合按 Unity 真实 `180s` 倒计时自然结束，彻底消灭任何拆步截断躲超时的套利路径）。
 3. **双路独立 GAE + 双 PopArt + SmoothL1**：
    - 外在流（$\gamma_{\text{ext}} = 0.995, \lambda = 0.95$）与内在流（$\gamma_{\text{int}} = 0.99, \lambda = 0.95$）分别计算 $(A_t^{\text{ext}}, R_t^{\text{ext}})$ 与 $(A_t^{\text{int}}, R_t^{\text{int}})$；
    - 两套独立的 `PopArtValueHead` 各自在线维护 $(\mu, \sigma)$ 并做保输出重参数化；Critic 损失采用归一化空间下的 `F.smooth_l1_loss(beta=1.0)`。

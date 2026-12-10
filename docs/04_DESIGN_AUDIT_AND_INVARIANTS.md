@@ -43,7 +43,7 @@
 | **B11** | v3 | 单 Worker 僵死拖垮 32 路 | 看门狗锁在 Unity 主线程 + 固定端口重拉 | 独立后台心跳看门狗线程（45s 强退）+ 动态端口池（`8810..9600`） |
 | **B12** | v4.0 | 15× 倍速下拾取冷却变 7.5s | `ClientTime.m_fLocalRunningTime` 读真实墙钟而非游戏时间 | `SkillExecutor` 每帧同步推进 `m_fLocalRunningTime` 对齐游戏 `dt` |
 | **B13** | v4.0 | 异步池启动瞬间 `SIGBUS` 崩溃 | 容器 `/dev/shm` 硬限 `64 MB`，SHM 缓冲需 `185 MB` | 轨迹环形缓冲一律使用 `/tmp` 文件映射 `float16 mmap` |
-| **B14** | v4.0 | `RAW_MOVE` 占比升至 `55%` 刷截断 | 定步折扣 $\gamma$ + `max_steps = 360`，拆碎动作拖短游戏时间以躲超时 | 连续时间 Semi-MDP 折扣 $\gamma_t = \gamma^{\Delta t_t / 0.65}$ + `max_steps = 600` |
+| **B14** | v4.0/v4.1 | `RAW_MOVE` / `0.16s OP_INTERACT` 刷步截断躲超时 | 人为 `max_steps = 360 / 600` 截断导致 $N \cdot \overline{\Delta t} < 180\text{s}$，绕开后半程 `-10` 订单超时扣分 | 连续时间 Semi-MDP 折扣 $\gamma_t = \gamma^{\Delta t_t / 0.65}$ + **`max_steps = 2500`**（全回合 100% 按 Unity 真实 180s 倒计时自然结束，彻底消灭一切截断套利） |
 | **B15** | v4.0 | `MovingPlatform2` 厨师跳崖至 `-1143m` | `SkillExecutor` A\* 无路径时回退 `wp = goalPos` 且无地板探针 | **v4.1**：删回退 + 零半径 `IsPointOpenChasm` + `1.50m/1.15m` 动量刹车 + `6.6m×2.2m` 真朝向冲刺保护 |
 | **B16** | v4.0 | 操盘对岸浮桥 100% 盲 + 0 好奇心 | `StateExtractor` 未导出 `PilotMovement` 及 `Terminal.m_pilotableObject` | **v4.1**：导出 `platforms[]` + `exit_pos` + 平台 Token + `curiosity[46..47]` 位移 |
 | **B17** | v4.0 | `1-4` 开局 14 步取走 3 口锅且死锅误触发好奇心 | 锅无 `on_cooker` 位 + 灶/锅双重复动作 + 死锅照计 `n_in_pots` | **v4.1**：导出 `host_kind` / `on_cooker` + 一格一动作去重 + 仅真火上锅计烹饪好奇心 |

@@ -27,7 +27,7 @@ env:
   use_subproc: true
   num_proc_shards: 8
   max_batch_wait_ms: 1.5
-  max_steps: 600
+  max_steps: 2500
   d4_augment: true
   max_rss_mb: 1150.0
   pin_cores: false
