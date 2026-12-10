@@ -16,8 +16,12 @@ from oc2_rl.real_native.native_obs import (
     D_GLOB,
     EGO_GRID_C,
     EGO_GRID_SZ,
+    ENT_KIND_TO_IDX,
     MAX_ACTIONS,
+    MAX_EMPTY_CONVEYORS,
+    MAX_EMPTY_COUNTERS,
     MAX_ENT,
+    MAX_THROW_COUNTERS,
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
     OP_INTERACT,
@@ -32,7 +36,7 @@ from oc2_rl.real_native.native_obs import (
     invert_d4_vec,
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
-from oc2_rl.real_native.train_native_real import compute_gae_vec_exact
+from oc2_rl.real_native.train_native_real import combine_advantages_balanced, compute_gae_vec_exact
 
 
 def test_d4_vec_and_grid_equivariance():
@@ -155,27 +159,30 @@ def test_curiosity_zero_noisy_tv_and_chop_subprogress():
         {"id": 202, "name": "SushiRice", "kind": "carryable", "order_node": "SushiRice", "pos": [3.0, 0.0, 1.0]},
     ]
     c_nori = b.build_pair(nori_state)[0].curiosity_state
-    assert c_nori[10] == 0.0 and c_nori[11] == 0.0, "Seaweed/Rice falsely counted as chopped!"
+    assert c_nori[31] == 0.0 and float(c_nori[6:14].sum()) == 0.0, "Seaweed/Rice falsely counted as chopped!"
 
     # Raw fish on board with 1 sub-chop (work_progress=0.14) -> immediate curiosity increase!
     chop_state = json.loads(json.dumps(base_state))
     chop_state["items"] = [
         {"id": 203, "name": "SushiFish", "kind": "carryable", "order_node": "SushiFish",
-         "is_workable": True, "work_progress": 0.14, "pos": [4.0, 0.0, 1.0]},
+         "is_workable": True, "work_progress": 0.14, "pos": [4.0, 0.0, 1.0], "host_id": 104, "host_kind": "chopping_board"},
     ]
     o_chop = b.build_pair(chop_state)[0]
-    assert o_chop.curiosity_state[10] > 0.0, "Sub-chop progress missing from curiosity_state!"
-    # Pure physical WORK action on that fish item MUST be legal!
+    assert o_chop.curiosity_state[31] > 0.0, "Sub-chop progress missing from curiosity_state!"
+    # Pure physical WORK action on that fish item MUST be legal, while underlying board is deduplicated!
     item_tok_idx = int(np.where(o_chop.entity_ids == 203)[0][0])
+    board_tok_idx = int(np.where(o_chop.entity_ids == 104)[0][0])
     assert o_chop.action_mask[item_tok_idx * NUM_ENTITY_SKILLS + 1], "WORK on workable fish on board should be legal!"
+    assert not o_chop.action_mask[board_tok_idx * NUM_ENTITY_SKILLS + 0], "Occupied board should be deduped!"
+    assert not o_chop.action_mask[board_tok_idx * NUM_ENTITY_SKILLS + 1], "Occupied board WORK should be deduped!"
 
-    # Finished ChoppedSushiFish (no WorkableItem left) -> increments ready_chopped!
+    # Finished ChoppedSushiFish (no WorkableItem left) -> increments per-IngSlot chopped & work_prog!
     done_state = json.loads(json.dumps(base_state))
     done_state["items"] = [
         {"id": 204, "name": "ChoppedSushiFish", "kind": "carryable", "order_node": "SushiFish", "pos": [4.0, 0.0, 1.0]},
     ]
     c_done = b.build_pair(done_state)[0].curiosity_state
-    assert c_done[11] > 0.0 and c_done[10] > o_chop.curiosity_state[10]
+    assert float(c_done[6:14].sum()) > 0.0 and c_done[31] > o_chop.curiosity_state[31]
 
 
 def test_model_zero_dropout_independent_critic_and_bptt_equivalence():
@@ -288,11 +295,11 @@ def test_shm_layout_alignment_and_zero_overlap():
         v2 = _attach_shm_views(shm.buf, layout)
         v1["ego_grid"][3, 1, 2, 4, 4] = 7.5
         v1["entities"][5, 0, 10, 3] = -2.25
-        v1["action_mask"][7, 1, 344] = True
+        v1["action_mask"][7, 1, MAX_ACTIONS - 1] = True
         v1["term_curiosity"][2, 11] = 0.875
         assert v2["ego_grid"][3, 1, 2, 4, 4] == 7.5
         assert v2["entities"][5, 0, 10, 3] == -2.25
-        assert bool(v2["action_mask"][7, 1, 344]) is True
+        assert bool(v2["action_mask"][7, 1, MAX_ACTIONS - 1]) is True
         assert v2["term_curiosity"][2, 11] == 0.875
     finally:
         shm.close()
@@ -317,9 +324,9 @@ def test_async_ring_buffer_layout_plr_dist_and_ep_nov_single():
     shm = shared_memory.SharedMemory(create=True, size=nbytes)
     try:
         v = attach_async_shm_views(shm.buf, layout)
-        v["actions"][4, 15, 1] = 337
+        v["actions"][4, 15, 1] = MAX_ACTIONS - 2
         v["trunc_t"][4, 0] = 7
-        assert v["actions"][4, 15, 1] == 337
+        assert v["actions"][4, 15, 1] == MAX_ACTIONS - 2
         assert v["trunc_t"][4, 0] == 7
     finally:
         shm.close()
@@ -365,3 +372,175 @@ def test_semi_mdp_continuous_time_gae_no_time_dilation():
     _, ret_b = compute_gae_vec_exact(r_b, v_b, np.zeros(1, dtype=np.float32), term_b, trunc_b, fv_b, gamma=gamma, lam=1.0, dt_used=dt_b, dt_ref=dt_ref)
 
     assert abs(float(ret_a[0, 0]) - float(ret_b[0, 0])) < 1e-5, f"Time-dilation mismatch: {ret_a[0,0]} vs {ret_b[0,0]}"
+
+
+def test_v41_zero_eviction_on_114_station_levels_and_empty_surface_caps():
+    """Verify across ALL 44 exported levels (incl. 114-station s_sushi_4_5 & 45-counter s_sushi_1_4):
+      1. ZERO core functional stations are ever evicted from MAX_ENT=96!
+      2. Empty plain counters capped at MAX_EMPTY_COUNTERS (+ throwable bonus) and empty conveyors at MAX_EMPTY_CONVEYORS.
+    """
+    lvl_dirs = sorted(glob.glob(os.path.join("data", "levels", "*")))
+    checked = 0
+    for d in lvl_dirs:
+        sc = os.path.basename(d)
+        st = json.load(open(os.path.join(d, "stations.json"), "r", encoding="utf-8"))
+        li = json.load(open(os.path.join(d, "levelinfo.json"), "r", encoding="utf-8"))
+        sn = json.load(open(os.path.join(d, "init_state.json"), "r", encoding="utf-8"))
+        if len(sn.get("players") or []) < 2:
+            continue
+        checked += 1
+        builder = NativeObsBuilderV4(li, fallback_stations_json=st)
+        obs = builder.build_pair(sn, sym_id=0)[0]
+
+        n_valid = int(obs.entity_mask.sum())
+        assert n_valid <= MAX_ENT, f"{sc}: {n_valid} > {MAX_ENT}"
+
+        # Count core functional stations expected vs present in entity_ids!
+        expected_core_ids = {
+            int(s["id"]) for s in builder._fallback_stations
+            if s.get("kind") not in ("counter", "conveyor")
+        }
+        present_ids = {int(x) for x in obs.entity_ids if int(x) != 0}
+        missing = expected_core_ids - present_ids
+        assert not missing, f"{sc}: Core functional stations evicted! missing={len(missing)}"
+
+        n_cnt = int(np.sum(obs.entities[:n_valid, ENT_KIND_TO_IDX["counter"]] > 0.5))
+        n_conv = int(np.sum(obs.entities[:n_valid, ENT_KIND_TO_IDX["conveyor"]] > 0.5))
+        assert n_cnt <= MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS, f"{sc}: too many empty counters ({n_cnt})"
+        assert n_conv <= MAX_EMPTY_CONVEYORS, f"{sc}: too many empty conveyors ({n_conv})"
+    assert checked >= 43, f"Expected >=43 playable levels checked, got {checked}"
+
+
+def test_v41_on_cooker_dedup_and_no_dead_pot_curiosity():
+    """Pot on Hob vs Pot dumped on plain counter:
+      - Pot on Hob: ent[60]==1.0, underlying Hob deduped, Rice in Pot -> curiosity[32] > 0 & per-slot cooking > 0.
+      - Dead Pot on counter: ent[60]==0.0, Rice in dead Pot -> curiosity[32] == 0.0 & per-slot cooking == 0.0!
+    """
+    li = {"scene": "s_sushi_1_4", "time_limit": 210.0, "recipes": []}
+    stations = [
+        {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [20.4, 0.0, -10.8], "has_item": True},
+        {"id": 11, "kind": "counter", "pos": [10.0, 0.0, -10.8], "has_item": False},
+    ]
+    base = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 200.0},
+        "players": [
+            {"pos": [15.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [16.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": stations,
+        "orders": [],
+        "fires": [],
+        "sinks": [],
+        "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+
+    # Case 1: Pot with Rice sitting ON Hob (on_cooker=True)
+    st_hob = json.loads(json.dumps(base))
+    st_hob["items"] = [{
+        "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -10.8],
+        "cook_time": 12.0, "cook_progress": 2.0, "cook_step": "Pot", "is_cooked": False,
+        "host_id": 10, "host_kind": "cooker_station", "on_cooker": True,
+        "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+    }]
+    o_hob = b.build_pair(st_hob)[0]
+    pot_idx = int(np.where(o_hob.entity_ids == 500)[0][0])
+    hob_idx = int(np.where(o_hob.entity_ids == 10)[0][0])
+    assert o_hob.entities[pot_idx, 60] == 1.0, "Pot on Hob must have on_cooker=1.0"
+    assert o_hob.action_mask[pot_idx * NUM_ENTITY_SKILLS + 0], "Pot must be interactable"
+    assert not o_hob.action_mask[hob_idx * NUM_ENTITY_SKILLS + 0], "Occupied Hob must be deduped!"
+    assert o_hob.curiosity_state[32] > 0.0 and float(o_hob.curiosity_state[14:22].sum()) > 0.0
+
+    # Case 2: Same Pot with Rice dumped on plain counter (on_cooker=False) -> ZERO cooking curiosity!
+    st_dead = json.loads(json.dumps(base))
+    st_dead["stations"][0]["has_item"] = False
+    st_dead["stations"][1]["has_item"] = True
+    st_dead["items"] = [{
+        "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [10.0, 0.6, -10.8],
+        "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+        "host_id": 11, "host_kind": "counter", "on_cooker": False,
+        "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+    }]
+    o_dead = b.build_pair(st_dead)[0]
+    pot_idx2 = int(np.where(o_dead.entity_ids == 500)[0][0])
+    assert o_dead.entities[pot_idx2, 60] == 0.0, "Pot on counter must have on_cooker=0.0"
+    assert o_dead.curiosity_state[32] == 0.0 and float(o_dead.curiosity_state[14:22].sum()) == 0.0, \
+        "Dead pot off hob MUST yield ZERO cooking curiosity!"
+
+
+def test_v41_platform_observability_and_d4_invariance():
+    li = {"scene": "MovingPlatform2", "time_limit": 210.0, "recipes": []}
+    st0 = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 200.0},
+        "players": [
+            {"pos": [4.0, 0.0, 8.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [16.0, 0.0, 1.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": [
+            {"id": 901, "kind": "switch_portal", "pos": [3.6, 0.0, 9.6], "is_terminal": True,
+             "exit_pos": [13.2, 0.0, 1.2], "has_item": False},
+        ],
+        "platforms": [
+            {"id": 801, "name": "MovingSection", "is_rot": False, "pos": [13.2, 0.0, 1.2], "rot_y": 0.0,
+             "init_pos": [13.2, 0.0, 1.2], "init_rot_y": 0.0},
+        ],
+        "items": [], "orders": [], "fires": [], "sinks": [],
+    }
+    st1 = json.loads(json.dumps(st0))
+    st1["platforms"][0]["pos"] = [13.2, 0.0, 4.4]
+    st1["stations"][0]["exit_pos"] = [13.2, 0.0, 4.4]
+
+    b = NativeObsBuilderV4(li)
+    o0 = b.build_pair(st0, sym_id=0)[0]
+    o1 = b.build_pair(st1, sym_id=0)[0]
+    assert o0.curiosity_state[46] == 0.0
+    assert o1.curiosity_state[46] > 0.5, "Platform displacement must trigger curiosity[46]!"
+
+    # Must be strictly D4-invariant across all 8 symmetries!
+    for sym in range(8):
+        osym = b.build_pair(st1, sym_id=sym)[0]
+        assert np.allclose(osym.curiosity_state, o1.curiosity_state, atol=1e-6), f"curiosity not D4-invariant at sym={sym}"
+        # Platform token exists and is non-clickable observation token
+        p_rows = np.where(osym.entities[:, ENT_KIND_TO_IDX["platform"]] > 0.5)[0]
+        assert len(p_rows) == 1
+        assert osym.entity_ids[p_rows[0]] == 0
+        # Terminal has can_int=True and can_wrk=False (no duplicate WORK!)
+        t_idx = int(np.where(osym.entity_ids == 901)[0][0])
+        assert osym.action_mask[t_idx * 3 + 0] and (not osym.action_mask[t_idx * 3 + 1])
+
+
+def test_v41_plr_frontier_concentration_and_balanced_advantages():
+    tiers = [["s_sushi_1_1", "s_sushi_1_4", "s_dynamic_Stage_01", "MovingPlatform2"]]
+    plr = RealCampaignPLR(tiers=tiers, start_unlocked_tiers=1, seed=7)
+    for _ in range(30):
+        plr.record_episode("s_sushi_1_1", 520.0)
+        plr.record_episode("s_dynamic_Stage_01", -25.0)
+        plr.record_episode("s_sushi_1_4", -150.0)
+        plr.record_episode("MovingPlatform2", -150.0)
+
+    scs, probs = plr.sampling_distribution()
+    pmap = dict(zip(scs, probs))
+    assert pmap["s_sushi_1_1"] < 0.12, f"Mastered 1-1 still getting too much compute: {pmap}"
+    assert pmap["s_sushi_1_4"] + pmap["MovingPlatform2"] > 0.60, f"Frontier scenes under-sampled: {pmap}"
+
+    # Per-scene EMA-gated curiosity_coef
+    assert abs(plr.curiosity_coef("s_sushi_1_1", 0.35, 0.04) - 0.04) < 1e-6
+    assert abs(plr.curiosity_coef("s_sushi_1_4", 0.35, 0.04) - 0.35) < 1e-6
+    assert abs(plr.curiosity_coef("MovingPlatform2", 0.35, 0.04) - 0.35) < 1e-6
+
+    # Balanced advantages: 1-1 scoring huge spikes must NOT crush 1-4 / MP2 gradient RMS!
+    rng = np.random.default_rng(0)
+    T, B = 64, 4
+    adv_ext = np.zeros((T, B), dtype=np.float32)
+    r_ext = np.zeros((T, B), dtype=np.float32)
+    adv_ext[:, 0] = rng.normal(0, 10.0, size=T)
+    r_ext[10, 0] = 3.0
+    adv_int = rng.normal(0, 0.5, size=(T, B)).astype(np.float32)
+    adv_comb, betas = combine_advantages_balanced(
+        adv_ext, adv_int, r_ext,
+        ["s_sushi_1_1", "s_sushi_1_4", "s_dynamic_Stage_01", "MovingPlatform2"],
+        plr, 0.35, 0.04, 0.2,
+    )
+    rms_0 = float(np.sqrt(np.mean(adv_comb[:, 0] ** 2)))
+    rms_1 = float(np.sqrt(np.mean(adv_comb[:, 1] ** 2)))
+    assert rms_1 > 0.4 * rms_0, f"Frontier trajectory drowned out! rms_0={rms_0:.3f}, rms_1={rms_1:.3f}"

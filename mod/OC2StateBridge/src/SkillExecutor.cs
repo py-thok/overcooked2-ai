@@ -42,6 +42,7 @@ namespace OC2StateBridge
             public float StallTimer;
             public Vector3 StallRefPos;
             public Vector3 StartPos;
+            public Vector3 PrevPos;
 
             public int InitHeldId;
             public float InitWorkProg;
@@ -49,6 +50,7 @@ namespace OC2StateBridge
             public bool InitFireLit;
             public bool EverWorked;
             public bool EarlyStopTrigger;
+            public bool PathReachedGoal;
             public string Status;      // "moving", "working", "done", "stalled", "invalid"
 
             // Local dynamic A* cached path
@@ -194,7 +196,9 @@ namespace OC2StateBridge
 
             GameObject pgo = (players != null && idx < players.Length) ? players[idx] : null;
             t.StartPos = pgo != null ? pgo.transform.position : Vector3.zero;
+            t.PrevPos = t.StartPos;
             t.StallRefPos = t.StartPos;
+            t.PathReachedGoal = false;
             t.InitHeldId = GetHeldId(pgo);
             t.InitWorkProg = ReadTargetWorkProgress(t.TargetObj);
             t.InitSinkDirty = ReadTargetSinkDirty(t.TargetObj);
@@ -244,6 +248,16 @@ namespace OC2StateBridge
 
             // Finalize macro step!
             _active = false;
+            for (int i = 0; i < 2; i++)
+            {
+                ChefTask ti = _tasks[i];
+                if (ti.Op == OP_WORK && ti.EverWorked && ti.Status == "working" &&
+                    (ti.TargetObj == null || !ti.TargetObj.activeInHierarchy))
+                {
+                    ti.Status = "done";
+                    ti.Phase = 3;
+                }
+            }
             InputInjector.ReleaseEdgeButtons();
             // Keep USE held ONLY if a chef is mid-WORK (still chopping/washing/spraying) so next step continues seamlessly
             for (int i = 0; i < 2; i++)
@@ -410,12 +424,47 @@ namespace OC2StateBridge
             }
 
             Vector3 pPos = pgo.transform.position;
-            Vector3 tgtPos = t.TargetObj.transform.position;
+            // Detect player teleportation (e.g. walked into TeleportalPlayerSender -> instant done!)
+            if (t.Elapsed > 0.01f && (pPos - t.PrevPos).XZ().magnitude > 2.5f)
+            {
+                t.PrevPos = pPos;
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                t.Status = "done";
+                t.Phase = 3;
+                t.EarlyStopTrigger = true;
+                return;
+            }
+            t.PrevPos = pPos;
+
+            // Player teleportal target: walk INTO m_teleportPoint rather than stopping at 1.48m to press PICKUP!
+            Teleportal tpComp = t.TargetObj.GetComponent<Teleportal>();
+            bool isPlayerPortal = (tpComp != null && t.TargetObj.GetComponent<TeleportalPlayerSender>() != null);
+            Vector3 tgtPos = (tpComp != null && tpComp.m_teleportPoint != null)
+                ? tpComp.m_teleportPoint.position
+                : t.TargetObj.transform.position;
             t.TargetFallbackPos = tgtPos;
             Vector3 toTgt = tgtPos - pPos;
             toTgt.y = 0f;
             float distXZ = toTgt.magnitude;
             float dyTgt = Mathf.Abs(tgtPos.y - pPos.y);
+
+            if (t.Op == OP_INTERACT && isPlayerPortal)
+            {
+                if (distXZ <= 1.25f && dyTgt < 1.0f)
+                {
+                    Vector3 pDir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
+                    if (!IsSafeStepDirection(pPos, pDir, false))
+                    {
+                        StopStalled(idx, t);
+                        return;
+                    }
+                    InputInjector.ApplyWorldMove(idx, pDir.x, pDir.z, false, false, false);
+                    CheckStall(t, pPos, dt);
+                    return;
+                }
+                NavigateToward(idx, t, pgo, pc, tgtPos, mate, dt, true, true);
+                return;
+            }
 
             // Check completion for WORK
             if (t.Op == OP_WORK && t.EverWorked)
@@ -474,7 +523,7 @@ namespace OC2StateBridge
                 }
                 // Navigate toward an aligned throw bank cell
                 Vector3 throwStand = FindThrowStandPoint(pPos, tgtPos);
-                NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false);
+                NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false, false);
                 return;
             }
 
@@ -506,47 +555,20 @@ namespace OC2StateBridge
                 return;
             }
 
-            // ---- Close-Range Closed-Loop Servo (OP_INTERACT & OP_WORK) ----
-            // Read Unity's own native proximity scan!
-            if (pc != null) pc.UpdateNearbyObjects();
-            bool highlighted = IsTargetHighlighted(pc, t.TargetObj, t.Op);
+                // Close-Range Closed-Loop Servo (OP_INTERACT & OP_WORK)
+                // Read Unity's own native proximity scan!
+                if (pc != null) pc.UpdateNearbyObjects();
+                GameObject heldNow = GetHeldObj(pgo);
+                bool highlighted = IsTargetHighlighted(pc, t.TargetObj, t.Op, heldNow);
 
-            if ((highlighted || distXZ <= 1.48f) && dyTgt < 1.0f)
-            {
-                Vector3 dir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
-                float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
-
-                // Already interacting with this station/item during WORK? Just keep holding USE!
-                if (t.Op == OP_WORK && pc != null && pc.GetCurrentlyInteracting() != null &&
-                    IsSameOrRelated(pc.GetCurrentlyInteracting().gameObject, t.TargetObj))
+                if ((highlighted || distXZ <= 1.48f) && dyTgt < 1.0f)
                 {
-                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
-                    t.EverWorked = true;
-                    t.Status = "working";
-                    t.StallTimer = 0f;
-                    return;
-                }
+                    Vector3 dir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
+                    float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
 
-                bool fallbackClose = (!highlighted && distXZ <= 1.10f && cosAng > 0.96f && t.Elapsed > 0.32f);
-                if (highlighted || fallbackClose)
-                {
-                    if (t.Op == OP_INTERACT)
-                    {
-                        GameObject curHeld = GetHeldObj(pgo);
-                        bool useBtn = ShouldUseButtonForInteract(t.TargetObj, curHeld);
-                        // Respect Overcooked! 2's native m_pickupDelay (0.5s) when empty-handed & picking up!
-                        if (!useBtn && curHeld == null && IsPickupOnCooldown(pgo))
-                        {
-                            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
-                            t.StallTimer = 0f;
-                            return;
-                        }
-                        InputInjector.ApplyWorldMove(idx, 0f, 0f, !useBtn, useBtn, false);
-                        t.Phase = 1;
-                        t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3; // >=0.12-0.16s guarantees Server processes event cleanly!
-                        return;
-                    }
-                    else // OP_WORK
+                    // Already interacting with this station/item during WORK? Just keep holding USE!
+                    if (t.Op == OP_WORK && pc != null && pc.GetCurrentlyInteracting() != null &&
+                        IsSameOrRelated(pc.GetCurrentlyInteracting().gameObject, t.TargetObj))
                     {
                         InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
                         t.EverWorked = true;
@@ -554,17 +576,145 @@ namespace OC2StateBridge
                         t.StallTimer = 0f;
                         return;
                     }
+
+                    // Never allow blind fallbackClose when holding an item (must match native m_iHandlePlacement!),
+                    // on multi-tile ClientPlateStation (serving), OR when Unity is already highlighting a DIFFERENT pickup object!
+                    bool isServing = (t.TargetObj.GetComponent<ClientPlateStation>() != null);
+                    bool otherPickupLit = (pc != null && pc.CurrentInteractionObjects != null &&
+                        (pc.CurrentInteractionObjects.m_TheOriginalHandlePickup != null ||
+                         pc.CurrentInteractionObjects.m_iHandlePickup != null));
+                    bool fallbackClose = (!highlighted && !isServing && !otherPickupLit && heldNow == null &&
+                        distXZ <= 1.05f && cosAng > 0.96f && t.Elapsed > 0.32f);
+                    if (highlighted || fallbackClose)
+                    {
+                        if (t.Op == OP_INTERACT)
+                        {
+                            bool useBtn = ShouldUseButtonForInteract(t.TargetObj, heldNow);
+                            // Brake 1 frame if still sliding fast (>1.8 m/s) so residual slide never places onto an adjacent counter!
+                            Rigidbody rb = pgo.GetComponent<Rigidbody>();
+                            if (rb != null)
+                            {
+                                Vector3 rv = rb.velocity; rv.y = 0f;
+                                if (rv.magnitude > 1.8f && t.Elapsed < _maxDt - 0.16f)
+                                {
+                                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                                    t.StallTimer = 0f;
+                                    return;
+                                }
+                            }
+                            // Respect Overcooked! 2's native m_pickupDelay (0.5s) when empty-handed & picking up!
+                            if (!useBtn && heldNow == null && IsPickupOnCooldown(pgo))
+                            {
+                                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                                t.StallTimer = 0f;
+                                return;
+                            }
+                            InputInjector.ApplyWorldMove(idx, 0f, 0f, !useBtn, useBtn, false);
+                            t.Phase = 1;
+                            t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3;
+                            return;
+                        }
+                        else // OP_WORK
+                        {
+                            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                            t.EverWorked = true;
+                            t.Status = "working";
+                            t.StallTimer = 0f;
+                            return;
+                        }
+                    }
+
+                    // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target (with cliff guard!)
+                    if (!IsSafeStepDirection(pPos, dir, false))
+                    {
+                        StopStalled(idx, t);
+                        return;
+                    }
+                    float speedScale = (distXZ < 1.00f) ? 0.30f : 0.70f;
+                    InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
+                    CheckStall(t, pPos, dt);
+                    return;
                 }
 
-                // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target!
-                float speedScale = (distXZ < 1.00f) ? 0.30f : 0.80f;
-                InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
-                CheckStall(t, pPos, dt);
-                return;
-            }
-
             // ---- Far-Range Live Local A* Navigation ----
-            NavigateToward(idx, t, pgo, pc, tgtPos, mate, dt, true);
+            NavigateToward(idx, t, pgo, pc, tgtPos, mate, dt, true, false);
+        }
+
+        private static void StopStalled(int idx, ChefTask t)
+        {
+            t.Status = "stalled";
+            t.Phase = 3;
+            t.EarlyStopTrigger = true;
+            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+        }
+
+        private static bool IsOpenChasmPoint(Vector3 pt, float refY, int lm, int om)
+        {
+            return StateExtractor.IsPointOpenChasm(pt, refY, lm, om);
+        }
+
+        /// <summary>
+        /// Multi-point zero-radius pure-geometry cliff guard accounting for 6 m/s momentum & chef body radius!
+        /// Checks centerline (0.50m, 0.85m, plus 1.25m for fast nav) + lateral shoulders (+-0.32m at 0.60m & 0.95m).
+        /// </summary>
+        private static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav)
+        {
+            if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return true;
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            Vector3 perp = new Vector3(-dir.z, 0f, dir.x);
+            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.50f, pPos.y, pPos.z + dir.z * 0.50f), pPos.y, lm, om))
+                return false;
+            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.60f + perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.60f + perp.z * 0.32f), pPos.y, lm, om))
+                return false;
+            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.60f - perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.60f - perp.z * 0.32f), pPos.y, lm, om))
+                return false;
+            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.85f, pPos.y, pPos.z + dir.z * 0.85f), pPos.y, lm, om))
+                return false;
+            if (fastNav)
+            {
+                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.95f + perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.95f + perp.z * 0.32f), pPos.y, lm, om))
+                    return false;
+                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.95f - perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.95f - perp.z * 0.32f), pPos.y, lm, om))
+                    return false;
+                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.25f, pPos.y, pPos.z + dir.z * 1.25f), pPos.y, lm, om))
+                    return false;
+                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.50f, pPos.y, pPos.z + dir.z * 1.50f), pPos.y, lm, om))
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Full 6.6m x 2.2m dash safety envelope along ACTUAL physical dash direction (`fwd`, NOT `dir`!).
+        /// Overcooked! 2 dash = 18 m/s x 0.30s = 5.4m + ~0.8m post-dash slide along `transform.forward`.
+        /// Zero open chasms permitted anywhere in the 6.6m x 2.2m envelope; first 3.3m centerline must be walkable.
+        /// </summary>
+        private static bool IsSafeDashPath(Vector3 pPos, Vector3 fwdDir)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            Vector3 perp = new Vector3(-fwdDir.z, 0f, fwdDir.x);
+            for (int step = 1; step <= 12; step++)
+            {
+                float d = step * 0.55f; // 0.55m .. 6.60m
+                Vector3 pt = new Vector3(pPos.x + fwdDir.x * d, pPos.y, pPos.z + fwdDir.z * d);
+                if (IsOpenChasmPoint(pt, pPos.y, lm, om)) return false;
+                if (step <= 6)
+                {
+                    float fy; Vector2 tv;
+                    byte fl = StateExtractor.ProbeCellFast(pt, pPos.y, lm, om, out fy, out tv);
+                    if ((fl & 1) == 0) return false;
+                }
+                if (IsOpenChasmPoint(new Vector3(pt.x + perp.x * 0.65f, pPos.y, pt.z + perp.z * 0.65f), pPos.y, lm, om)) return false;
+                if (IsOpenChasmPoint(new Vector3(pt.x - perp.x * 0.65f, pPos.y, pt.z - perp.z * 0.65f), pPos.y, lm, om)) return false;
+                if ((step & 1) == 0)
+                {
+                    if (IsOpenChasmPoint(new Vector3(pt.x + perp.x * 1.10f, pPos.y, pt.z + perp.z * 1.10f), pPos.y, lm, om)) return false;
+                    if (IsOpenChasmPoint(new Vector3(pt.x - perp.x * 1.10f, pPos.y, pt.z - perp.z * 1.10f), pPos.y, lm, om)) return false;
+                }
+            }
+            return true;
         }
 
         private static void CheckStall(ChefTask t, Vector3 pPos, float dt)
@@ -579,33 +729,58 @@ namespace OC2StateBridge
             }
             else if (t.StallTimer >= 0.42f)
             {
-                t.Status = "stalled";
-                t.Phase = 3;
-                t.EarlyStopTrigger = true;
-                InputInjector.ApplyWorldMove(t == _tasks[0] ? 0 : 1, 0f, 0f, false, false, false);
+                StopStalled(t == _tasks[0] ? 0 : 1, t);
             }
         }
 
         private static void NavigateToward(int idx, ChefTask t, GameObject pgo, PlayerControls pc,
-            Vector3 goalPos, GameObject mate, float dt, bool allowDash)
+            Vector3 goalPos, GameObject mate, float dt, bool allowDash, bool walkOntoGoal)
         {
             Vector3 pPos = pgo.transform.position;
             if (t.Elapsed >= t.NextPlanTime || t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
             {
-                PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : new Vector3(999f, 0f, 999f));
+                PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : new Vector3(999f, 0f, 999f), walkOntoGoal);
                 t.NextPlanTime = t.Elapsed + 0.40f;
             }
 
+            // NEVER fall back blindly to `wp = goalPos` across a chasm!
+            if (t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
+            {
+                float dNow = (goalPos - pPos).XZ().magnitude;
+                if (!t.PathReachedGoal && dNow > 1.50f)
+                {
+                    StopStalled(idx, t);
+                    return;
+                }
+            }
+
             Vector3 wp = goalPos;
-            if (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
+            // Pure-pursuit waypoint advancement: capture radius 0.65m (> 0.48m/frame @ 25Hz*2x!) + passed-segment skip!
+            while (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
             {
                 wp = t.Waypoints[t.WaypointIdx];
                 Vector3 dwp = wp - pPos; dwp.y = 0f;
-                if (dwp.magnitude < 0.42f && t.WaypointIdx + 1 < t.WaypointCount)
+                bool passed = false;
+                if (t.WaypointIdx + 1 < t.WaypointCount)
+                {
+                    Vector3 seg = t.Waypoints[t.WaypointIdx + 1] - wp; seg.y = 0f;
+                    if (Vector3.Dot(seg, pPos - wp) > 0f && dwp.magnitude < 1.15f) passed = true;
+                }
+                if (dwp.magnitude < 0.65f || passed)
                 {
                     t.WaypointIdx++;
-                    wp = t.Waypoints[t.WaypointIdx];
+                    continue;
                 }
+                break;
+            }
+            if (t.WaypointCount > 0 && t.WaypointIdx >= t.WaypointCount)
+            {
+                if (!t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.50f)
+                {
+                    StopStalled(idx, t);
+                    return;
+                }
+                wp = goalPos;
             }
 
             Vector3 dir = wp - pPos;
@@ -613,6 +788,38 @@ namespace OC2StateBridge
             float dmag = dir.magnitude;
             if (dmag > 1e-4f) dir /= dmag;
             else dir = Vector3.zero;
+
+            // Pure-geometry multi-point cliff guard along commanded dir AND current momentum vector!
+            if (!IsSafeStepDirection(pPos, dir, true))
+            {
+                StopStalled(idx, t);
+                return;
+            }
+            Rigidbody navRb = pgo.GetComponent<Rigidbody>();
+            if (navRb != null)
+            {
+                Vector3 velXZ = navRb.velocity; velXZ.y = 0f;
+                float spdXZ = velXZ.magnitude;
+                if (spdXZ > 2.0f)
+                {
+                    Vector3 vDir = velXZ / spdXZ;
+                    Vector3 vPerp = new Vector3(-vDir.z, 0f, vDir.x);
+                    int vlm, vom;
+                    StateExtractor.GetPhysicsMasks(out vlm, out vom);
+                    bool velDanger =
+                        IsOpenChasmPoint(new Vector3(pPos.x + vDir.x * 0.65f, pPos.y, pPos.z + vDir.z * 0.65f), pPos.y, vlm, vom) ||
+                        IsOpenChasmPoint(new Vector3(pPos.x + vDir.x * 1.15f, pPos.y, pPos.z + vDir.z * 1.15f), pPos.y, vlm, vom) ||
+                        IsOpenChasmPoint(new Vector3(pPos.x + vDir.x * 0.85f + vPerp.x * 0.28f, pPos.y, pPos.z + vDir.z * 0.85f + vPerp.z * 0.28f), pPos.y, vlm, vom) ||
+                        IsOpenChasmPoint(new Vector3(pPos.x + vDir.x * 0.85f - vPerp.x * 0.28f, pPos.y, pPos.z + vDir.z * 0.85f - vPerp.z * 0.28f), pPos.y, vlm, vom);
+                    if (velDanger)
+                    {
+                        // 1-frame active brake before continuing along safe `dir` (prevents 0.47m residual slide off cliff!)
+                        InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                        CheckStall(t, pPos, dt);
+                        return;
+                    }
+                }
+            }
 
             // Travelator velocity feedforward
             int lm, om;
@@ -629,15 +836,21 @@ namespace OC2StateBridge
                 if (cm > 1e-4f) { dir.x = cx / cm; dir.z = cz / cm; }
             }
 
-            // Optional clean straight-run dash when far from goal and aligned
+            // Optional clean straight-run dash ONLY when tightly aligned (<10 deg) AND entire 6.6m x 2.2m envelope along ACTUAL `fwd` is safe!
             bool doDash = false;
             if (allowDash && pc != null && !pc.IsDashing())
             {
                 Vector3 toGoal = goalPos - pPos; toGoal.y = 0f;
-                if (toGoal.magnitude > 3.2f && t.WaypointCount - t.WaypointIdx >= 3)
+                if (toGoal.magnitude > 3.5f && t.WaypointCount - t.WaypointIdx >= 3)
                 {
-                    float cosAlign = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
-                    if (cosAlign > 0.94f) doDash = true;
+                    Vector3 fwd3 = pgo.transform.forward; fwd3.y = 0f;
+                    float fm = fwd3.magnitude;
+                    if (fm > 1e-4f)
+                    {
+                        fwd3 /= fm;
+                        float cosAlign = fwd3.x * dir.x + fwd3.z * dir.z;
+                        if (cosAlign > 0.985f && IsSafeDashPath(pPos, fwd3)) doDash = true;
+                    }
                 }
             }
 
@@ -645,7 +858,7 @@ namespace OC2StateBridge
             CheckStall(t, pPos, dt);
         }
 
-        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos)
+        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos, bool walkOntoGoal)
         {
             int lm, om;
             StateExtractor.GetPhysicsMasks(out lm, out om);
@@ -704,7 +917,7 @@ namespace OC2StateBridge
                     bestDist = dGoal;
                     bestNode = cur;
                 }
-                if (dGoal <= 1.25f || cur == gIdx)
+                if ((walkOntoGoal ? (dGoal <= 0.55f) : (dGoal <= 1.25f)) || cur == gIdx)
                 {
                     bestNode = cur;
                     break;
@@ -727,7 +940,18 @@ namespace OC2StateBridge
                         float fy;
                         Vector2 tv;
                         byte fl = StateExtractor.ProbeCellFast(nWorld, startPos.y, lm, om, out fy, out tv);
-                        bool walk = (fl & 1) != 0;
+                        bool walk = ((fl & 1) != 0) && !IsOpenChasmPoint(nWorld, startPos.y, lm, om);
+                        // Keep A* waypoints >= 0.25m clear of open cliff edges!
+                        if (walk)
+                        {
+                            if (IsOpenChasmPoint(new Vector3(nWorld.x + 0.25f, startPos.y, nWorld.z), startPos.y, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x - 0.25f, startPos.y, nWorld.z), startPos.y, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x, startPos.y, nWorld.z + 0.25f), startPos.y, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x, startPos.y, nWorld.z - 0.25f), startPos.y, lm, om))
+                            {
+                                walk = false;
+                            }
+                        }
                         // Soft-avoid partner's immediate cell
                         if (walk && (nWorld - matePos).XZ().sqrMagnitude < 0.36f) walk = false;
                         _gWalk[nIdx] = walk ? (byte)1 : (byte)2;
@@ -771,6 +995,10 @@ namespace OC2StateBridge
             }
             t.WaypointCount = len;
             t.WaypointIdx = 0;
+            // Mark whether local A* actually reached goal proximity (or clipped cleanly at local 15x15 window edge for distant goals!)
+            float totalGoalDist = (goalPos - startPos).XZ().magnitude;
+            bool clippedAtWindow = (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
+            t.PathReachedGoal = (bestDist <= 1.55f) || clippedAtWindow;
         }
 
         private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)
@@ -822,26 +1050,33 @@ namespace OC2StateBridge
             return false;
         }
 
-        private static bool IsTargetHighlighted(PlayerControls pc, GameObject target, int op)
+        private static bool IsTargetHighlighted(PlayerControls pc, GameObject target, int op, GameObject held)
         {
             if (pc == null || target == null) return false;
             PlayerControls.InteractionObjects objs = pc.CurrentInteractionObjects;
             if (objs == null) return false;
             if (op == OP_WORK)
             {
-                if (objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target))
-                    return true;
-                return false;
+                return objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target);
+            }
+            // Exact match to ClientPlayerControlsImpl_Default.cs L246-260!
+            if (held != null)
+            {
+                // When carrying an item, Unity places ONLY onto m_iHandlePlacement (never m_iHandlePickup!)
+                MonoBehaviour placeMb = objs.m_iHandlePlacement as MonoBehaviour;
+                return placeMb != null && IsSameOrRelated(placeMb.gameObject, target);
+            }
+            if (ShouldUseButtonForInteract(target, null))
+            {
+                return objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target);
             }
             if (objs.m_TheOriginalHandlePickup != null && IsSameOrRelated(objs.m_TheOriginalHandlePickup, target))
                 return true;
             MonoBehaviour pickMb = objs.m_iHandlePickup as MonoBehaviour;
             if (pickMb != null && IsSameOrRelated(pickMb.gameObject, target))
                 return true;
-            MonoBehaviour placeMb = objs.m_iHandlePlacement as MonoBehaviour;
-            if (placeMb != null && IsSameOrRelated(placeMb.gameObject, target))
-                return true;
-            if (objs.m_interactable != null && IsSameOrRelated(objs.m_interactable.gameObject, target))
+            if (objs.m_interactable != null && objs.m_interactable.UsePlacementButton &&
+                IsSameOrRelated(objs.m_interactable.gameObject, target))
                 return true;
             return false;
         }
@@ -849,18 +1084,18 @@ namespace OC2StateBridge
         private static bool ShouldUseButtonForInteract(GameObject target, GameObject held)
         {
             if (target == null || held != null) return false;
-            // NEVER use USE button on carryable items (plates, ingredients, utensils) or attach stations!
+            // Check SwitchStation / SessionInteractable (Terminal, Cannon, Pushable) BEFORE ClientAttachStation!
+            // (SwitchStation in s_sushi_4_5 / s_sushi_5_1 has BOTH ClientAttachStation and SwitchStation!)
+            if (target.GetComponent<SwitchStation>() != null ||
+                target.GetComponent<ClientSessionInteractable>() != null)
+            {
+                ClientInteractable ciSw = target.GetComponent<ClientInteractable>();
+                if (ciSw == null || !ciSw.UsePlacementButton) return true;
+            }
+            // NEVER use USE button on carryable items (plates, ingredients, utensils) or regular attach stations!
             if (target.GetComponent<ClientAttachStation>() != null) return false;
             if (target.GetComponent<Plate>() != null || target.GetComponent<PhysicalAttachment>() != null) return false;
             if (target.GetComponent(typeof(IClientHandlePickup)) != null) return false;
-            ClientInteractable ci = target.GetComponent<ClientInteractable>();
-            if (ci != null && !ci.UsePlacementButton)
-            {
-                // Standalone switch / pilot console / cannon uses USE button
-                if (target.GetComponent<ClientSessionInteractable>() != null ||
-                    target.GetComponent<SwitchStation>() != null)
-                    return true;
-            }
             return false;
         }
 

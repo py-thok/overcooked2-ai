@@ -88,6 +88,66 @@ def compute_gae_vec_exact(
     return adv, ret
 
 
+def combine_advantages_balanced(
+    adv_ext: np.ndarray,       # (T, B)
+    adv_int: np.ndarray,       # (T, B)
+    r_ext: np.ndarray,         # (T, B)
+    traj_scenes: List[str],
+    plr: Optional[RealCampaignPLR],
+    int_coef_start: float,
+    int_coef_end: float,
+    fallback_int_coef: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-scene EMA-gated exploration & trajectory-balanced advantage synthesis (v4.1)."""
+    T, B = adv_ext.shape
+    betas = np.empty((B,), dtype=np.float32)
+    for b in range(B):
+        sc = traj_scenes[b] if b < len(traj_scenes) else ""
+        if plr is not None and sc:
+            betas[b] = plr.curiosity_coef(sc, int_coef_start, int_coef_end)
+        else:
+            betas[b] = float(fallback_int_coef)
+
+    pos_traj = np.any(r_ext > 1e-4, axis=0)
+    any_ext_traj = np.any(np.abs(r_ext) > 1e-6, axis=0)
+    adv_ext_n = np.zeros_like(adv_ext, dtype=np.float32)
+
+    if np.any(pos_traj):
+        pos_vals = adv_ext[:, pos_traj]
+        p_mean = float(pos_vals.mean())
+        p_std = float(pos_vals.std())
+        if p_std > 1e-5:
+            adv_ext_n[:, pos_traj] = np.clip((pos_vals - p_mean) / (p_std + 1e-8), -6.0, 6.0)
+
+    neg_only = (~pos_traj) & any_ext_traj
+    if np.any(neg_only):
+        for b in np.where(neg_only)[0]:
+            col = adv_ext[:, b]
+            c_std = float(col.std())
+            if c_std > 1e-5:
+                adv_ext_n[:, b] = np.clip((col - float(col.mean())) / max(c_std, 0.35), -2.0, 2.0)
+
+    int_std = float(adv_int.std())
+    adv_int_n = (adv_int - float(adv_int.mean())) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
+
+    adv_raw = adv_ext_n + betas[None, :] * adv_int_n
+    adv_bal = np.empty_like(adv_raw, dtype=np.float32)
+    for b in range(B):
+        col = adv_raw[:, b]
+        rms = float(np.sqrt(np.mean(col * col)))
+        if rms > 1e-6:
+            adv_bal[:, b] = col / float(np.clip(rms, 0.4, 2.5))
+        else:
+            adv_bal[:, b] = 0.0
+
+    comb_std = float(adv_bal.std())
+    if comb_std > 1e-6:
+        adv_comb = ((adv_bal - float(adv_bal.mean())) / (comb_std + 1e-8)).astype(np.float32)
+    else:
+        adv_comb = np.zeros_like(adv_bal, dtype=np.float32)
+    return adv_comb, betas
+
+
 class NativeV4RolloutBuffer:
     def __init__(self, T: int, E: int, hidden_dim: int):
         self.T, self.E, self.H = T, E, hidden_dim
@@ -586,9 +646,9 @@ def train_native(cfg: Dict[str, Any]) -> str:
             # Cooking funnel diagnostics straight from clean curiosity_state!
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
             held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
-            chop_pct = 100.0 * float(np.mean((cs_flat[:, 10] > 0.01) | (cs_flat[:, 11] > 0.01)))
-            pot_pct = 100.0 * float(np.mean(cs_flat[:, 28] > 0.01))
-            plate_pct = 100.0 * float(np.mean(cs_flat[:, 14] > 0.01))
+            chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
+            pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
+            plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
             chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
             tot_ops = max(int(op_counts.sum()), 1)
             op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
@@ -858,6 +918,21 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     recent_delivs: List[int] = []
     best_score50 = -1e9
     t_start = time.time()
+    scene_win: Dict[str, Dict[str, float]] = {}
+
+    def _reset_scene_win() -> None:
+        scene_win.clear()
+
+    def _acc_scene(sc: str, key: str, val: float) -> None:
+        if not sc:
+            return
+        d = scene_win.get(sc)
+        if d is None:
+            d = {"trajs": 0.0, "steps": 0.0, "cook_steps": 0.0, "pl2_steps": 0.0, "plat_steps": 0.0,
+                 "stalled": 0.0, "moving": 0.0, "falls": 0.0, "dt_sum": 0.0,
+                 "ep_cnt": 0.0, "deliv_sum": 0.0, "beta_sum": 0.0}
+            scene_win[sc] = d
+        d[key] += float(val)
 
     try:
         # Wait until at least half the envs have booted so initial RND stats are representative
@@ -911,6 +986,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 for ep_sc_name, ep_sc, ep_del in item["ep_records"]:
                     recent_scores.append(float(ep_sc))
                     recent_delivs.append(int(ep_del))
+                    if ep_sc_name:
+                        _acc_scene(str(ep_sc_name), "ep_cnt", 1.0)
+                        _acc_scene(str(ep_sc_name), "deliv_sum", float(ep_del))
                     if plr is not None and ep_sc_name:
                         plr.record_episode(str(ep_sc_name), float(ep_sc))
                 if lag > max_policy_lag:
@@ -1068,19 +1146,37 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
             )
 
-            ext_std = float(adv_ext.std())
-            if has_pos_ext and ext_std > 1e-5:
-                adv_ext_n = (adv_ext - adv_ext.mean()) / (ext_std + 1e-8)
-            elif has_any_ext and ext_std > 1e-5:
-                adv_ext_n = np.clip((adv_ext - adv_ext.mean()) / max(ext_std, 0.25), -2.5, 2.5)
-            else:
-                adv_ext_n = np.zeros_like(adv_ext)
-
-            int_std = float(adv_int.std())
-            adv_int_n = (adv_int - adv_int.mean()) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
-            adv_raw = adv_ext_n + int_coef * adv_int_n
-            comb_std = float(adv_raw.std())
-            adv_comb = ((adv_raw - adv_raw.mean()) / (comb_std + 1e-8)).astype(np.float32) if comb_std > 1e-6 else np.zeros_like(adv_raw, dtype=np.float32)
+            traj_scenes = [str(it.get("scene", "")) for it in collected]
+            int_c_start = float(c_cfg.get("int_coef_start", 0.35))
+            int_c_end = float(c_cfg.get("int_coef_end", 0.04))
+            adv_comb, betas_b = combine_advantages_balanced(
+                adv_ext=adv_ext,
+                adv_int=adv_int,
+                r_ext=buf.r_ext,
+                traj_scenes=traj_scenes,
+                plr=plr,
+                int_coef_start=int_c_start,
+                int_coef_end=int_c_end,
+                fallback_int_coef=int_coef,
+            )
+            for b, item in enumerate(collected):
+                sc_b = traj_scenes[b]
+                if not sc_b:
+                    continue
+                if plr is not None:
+                    lp_b = float(np.mean(np.abs(adv_ext[:, b]))) + 0.5 * float(np.mean(np.abs(adv_int[:, b])))
+                    plr.record_learning_potential(sc_b, lp_b)
+                cs_b = buf.curiosity_state[:, b]
+                _acc_scene(sc_b, "trajs", 1.0)
+                _acc_scene(sc_b, "steps", float(T))
+                _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 32] > 0.01)))
+                _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 38] > 0.01) | (cs_b[:, 39] > 0.01))))
+                _acc_scene(sc_b, "plat_steps", float(np.sum((cs_b[:, 46] > 0.01) | (cs_b[:, 47] > 0.01))))
+                _acc_scene(sc_b, "stalled", float(item.get("stalled", 0)))
+                _acc_scene(sc_b, "moving", float(item.get("moving", 0)))
+                _acc_scene(sc_b, "falls", float(item.get("falls", 0)))
+                _acc_scene(sc_b, "dt_sum", float(buf.dt_used[:, b].sum()))
+                _acc_scene(sc_b, "beta_sum", float(betas_b[b]))
 
             # 5. Chunked Recurrent BPTT PPO update on Learner GPU
             agent.train()
@@ -1210,9 +1306,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
             held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
-            chop_pct = 100.0 * float(np.mean((cs_flat[:, 10] > 0.01) | (cs_flat[:, 11] > 0.01)))
-            pot_pct = 100.0 * float(np.mean(cs_flat[:, 28] > 0.01))
-            plate_pct = 100.0 * float(np.mean(cs_flat[:, 14] > 0.01))
+            chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
+            pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
+            plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
             chg_pct = 100.0 * (changed_sum / max(changed_cnt, 1))
             tot_ops = max(int(op_counts.sum()), 1)
             op_pcts = (100.0 * op_counts / tot_ops).round(0).astype(int)
@@ -1276,6 +1372,24 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 )
 
             if upd % int(cfg.get("save_every_updates", 20)) == 0:
+                tot_tr = sum(d["trajs"] for d in scene_win.values()) or 1.0
+                print(f"  [Scene Audit @ upd {upd:4d} (last window)]", flush=True)
+                for sc_k in sorted(scene_win.keys()):
+                    d = scene_win[sc_k]
+                    st_n = max(d["steps"], 1.0)
+                    tr_n = max(d["trajs"], 1.0)
+                    ep_n = max(d["ep_cnt"], 1.0)
+                    ema_v = plr.ema_score.get(sc_k, 0.0) if plr is not None else 0.0
+                    print(
+                        f"    {sc_k:20s} | samp={100.0*d['trajs']/tot_tr:4.1f}% ema={ema_v:6.1f} "
+                        f"del={d['deliv_sum']/ep_n:4.1f}({int(d['ep_cnt']):3d}ep) | "
+                        f"hobPot={100.0*d['cook_steps']/st_n:4.1f}% pl2={100.0*d['pl2_steps']/st_n:4.1f}% "
+                        f"plat={100.0*d['plat_steps']/st_n:4.1f}% | "
+                        f"stl={100.0*d['stalled']/(2.0*st_n):4.1f}% mov={100.0*d['moving']/(2.0*st_n):4.1f}% "
+                        f"fall={int(d['falls']):3d} dt={d['dt_sum']/st_n:.2f}s b_int={d['beta_sum']/tr_n:.2f}",
+                        flush=True,
+                    )
+                _reset_scene_win()
                 ckpt = {
                     "model": agent.state_dict(),
                     "rnd": rnd.state_dict(),

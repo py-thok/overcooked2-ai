@@ -1,9 +1,12 @@
-"""Automatic Prioritized Level Replay (PLR) Curriculum Across All 44 Real Overcooked! 2 Campaign Scenes.
+"""Automatic Learning-Potential Prioritized Level Replay (PLR) Across All 43 Real Campaign Scenes (v4.1).
 
 Purely task-agnostic (ZERO human cooking heuristics):
-  - Starts sampling from Tier 0 (simplest real kitchens: Salad/Sushi World 1)
-  - Automatically unlocks Tiers 1 -> 2 -> 3 (all 44 real campaign kitchens) as EMA real game score improves
-  - Prioritizes scenes by staleness + learning-potential (high score variance / low EMA inside unlocked pool)
+  - Starts sampling from Tier 0 (simplest real kitchens) and auto-unlocks Tiers 1 -> 2 -> 3
+  - Decoupled Priority + Bounded Staleness (`rho_stale = 0.12`, fixing v4.0's `0.35*sqrt(stale)` uniform collapse!):
+      * Unsolved / low-EMA frontier scenes receive ~75-85% of training compute
+      * Mastered high-EMA scenes exponentially decay to ~8-12% anti-forgetting review
+  - Tracks per-scene Learning Potential (observed Critic TD-error magnitude EMA) + EMA real game score
+  - Exposes `curiosity_coef(scene, start, end)` for per-scene frontier exploration gating!
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 
 REAL_CAMPAIGN_TIERS: List[List[str]] = [
-    # Tier 0: World 1 (Salad, Sushi, Simple Soup/Burger)
+    # Tier 0: World 1 (Sashimi, Salad/Simple Pot transitions 1-2/1-3, Full Sushi 1-4, Earthquake, Balloon)
     ["s_sushi_1_1", "s_sushi_1_2", "s_sushi_1_3", "s_sushi_1_4", "s_dynamic_Stage_01", "s_balloon_1_5"],
     # Tier 1: World 2 (Fryer, Burrito, Pasta, Rafts, Mines)
     ["s_rapids_2_1", "s_balloon_2_3", "s_balloon_2_2", "s_mine_2_4", "s_mine_2_5", "s_mine_2_6", "s_mine_5_3", "s_rapids_3_5"],
@@ -30,23 +33,28 @@ REAL_CAMPAIGN_TIERS: List[List[str]] = [
 
 
 class RealCampaignPLR:
-    """Automatic difficulty unlocking + staleness/frontier-weighted sampling across 44 real scenes."""
+    """Automatic difficulty unlocking + Learning-Potential / Frontier-weighted PLR with bounded staleness."""
 
     def __init__(
         self,
         tiers: Optional[List[List[str]]] = None,
         unlock_threshold: float = 40.0,
         ema_alpha: float = 0.15,
+        staleness_coef: float = 0.12,
+        mastered_ema: float = 120.0,
         seed: int = 42,
         start_unlocked_tiers: int = 1,
     ):
         self.tiers = tiers or REAL_CAMPAIGN_TIERS
         self.unlock_threshold = float(unlock_threshold)
         self.ema_alpha = float(ema_alpha)
+        self.staleness_coef = float(staleness_coef)
+        self.mastered_ema = float(mastered_ema)
         self.rng = random.Random(seed)
         self.unlocked_tiers = max(1, min(int(start_unlocked_tiers), len(self.tiers)))
         self.all_scenes: List[str] = [s for t in self.tiers for s in t]
         self.ema_score: Dict[str, float] = {s: 0.0 for s in self.all_scenes}
+        self.lp_ema: Dict[str, float] = {s: 1.0 for s in self.all_scenes}
         self.visits: Dict[str, int] = {s: 0 for s in self.all_scenes}
         self.last_visit: Dict[str, int] = {s: 0 for s in self.all_scenes}
         self.total_episodes = 0
@@ -61,6 +69,21 @@ class RealCampaignPLR:
         scs = self.tiers[tier_idx]
         return sum(self.ema_score[s] for s in scs) / max(len(scs), 1)
 
+    def curiosity_coef(self, scene: str, coef_start: float, coef_end: float) -> float:
+        """Per-scene EMA-gated curiosity weight (keeps unsolved frontier scenes at full exploration!)."""
+        if scene not in self.ema_score or self.visits.get(scene, 0) == 0:
+            return float(coef_start)
+        ema = self.ema_score[scene]
+        if ema <= 0.0:
+            return float(coef_start)
+        frac = min(max(ema / 150.0, 0.0), 1.0)
+        return float(coef_start + (coef_end - coef_start) * frac)
+
+    def record_learning_potential(self, scene: str, lp: float) -> None:
+        if scene in self.lp_ema and math.isfinite(lp):
+            val = max(0.05, min(float(lp), 10.0))
+            self.lp_ema[scene] = 0.80 * self.lp_ema[scene] + 0.20 * val
+
     def record_episode(self, scene: str, score: float) -> None:
         if scene not in self.ema_score:
             return
@@ -72,53 +95,62 @@ class RealCampaignPLR:
         else:
             self.ema_score[scene] = (1.0 - self.ema_alpha) * self.ema_score[scene] + self.ema_alpha * float(score)
 
-        # Auto-unlock next tier once current frontier tier achieves >= unlock_threshold mean EMA!
+        # Unlock next tier only when current frontier tier mean EMA >= threshold AND no scene is completely dead
         while self.unlocked_tiers < len(self.tiers):
             frontier = self.unlocked_tiers - 1
-            if self.tier_mean_ema(frontier) >= self.unlock_threshold:
+            scs = self.tiers[frontier]
+            all_visited = all(self.visits[s] >= 10 for s in scs)
+            if all_visited and self.tier_mean_ema(frontier) >= self.unlock_threshold:
                 self.unlocked_tiers += 1
             else:
                 break
 
-    def sample(self) -> str:
-        # 70% frontier tier focus, 30% review of earlier unlocked tiers (anti-forgetting)
-        if self.unlocked_tiers > 1 and self.rng.random() < 0.70:
-            pool = self.tiers[self.unlocked_tiers - 1]
-        else:
-            pool = self.unlocked_scenes()
-
-        weights = []
+    def _pool_probs(self, pool: List[str]) -> Dict[str, float]:
+        if not pool:
+            return {}
+        u_raw: Dict[str, float] = {}
+        st_raw: Dict[str, float] = {}
         for s in pool:
-            stale = math.sqrt(max(1, self.total_episodes - self.last_visit[s] + 1))
-            # Favor scenes that are not yet mastered (lower EMA -> higher frontier priority)
-            frontier_bonus = 1.0 / (1.0 + max(self.ema_score[s], 0.0) / 80.0)
-            weights.append(0.35 * stale + 0.65 * frontier_bonus)
-        return self.rng.choices(pool, weights=weights, k=1)[0]
+            ema = self.ema_score[s]
+            vis = self.visits[s]
+            if vis == 0:
+                u = 2.5
+            elif ema < self.mastered_ema:
+                # Unsolved / developing frontier scene: strong priority boosted by negative EMA & learning potential!
+                deficit = min(max(-ema / 150.0, 0.0), 1.0)
+                lp_term = min(self.lp_ema.get(s, 1.0), 3.0) * 0.35
+                u = 1.0 + deficit + lp_term
+            else:
+                # Mastered high-score scene: exponentially decay toward anti-forgetting floor!
+                u = max(0.08, math.exp(-(ema - 60.0) / 150.0))
+            u_raw[s] = u
+            st_raw[s] = float(max(1, self.total_episodes - self.last_visit[s] + 1))
+
+        sum_u = sum(u_raw.values()) or 1.0
+        sum_st = sum(st_raw.values()) or 1.0
+        rho = self.staleness_coef
+        out = {s: (1.0 - rho) * (u_raw[s] / sum_u) + rho * (st_raw[s] / sum_st) for s in pool}
+        tot = sum(out.values()) or 1.0
+        return {s: p / tot for s, p in out.items()}
 
     def sampling_distribution(self) -> Tuple[List[str], List[float]]:
         """Return exact normalized (scenes, probs) distribution for async actor shards."""
         unlocked = self.unlocked_scenes()
         if not unlocked:
             return [], []
-
-        def _pool_weights(pool: List[str]) -> Dict[str, float]:
-            raw = {}
-            for s in pool:
-                stale = math.sqrt(max(1, self.total_episodes - self.last_visit[s] + 1))
-                frontier_bonus = 1.0 / (1.0 + max(self.ema_score[s], 0.0) / 80.0)
-                raw[s] = 0.35 * stale + 0.65 * frontier_bonus
-            tot = sum(raw.values()) or 1.0
-            return {s: w / tot for s, w in raw.items()}
-
         if self.unlocked_tiers > 1:
-            fw = _pool_weights(self.tiers[self.unlocked_tiers - 1])
-            aw = _pool_weights(unlocked)
-            probs = [0.70 * fw.get(s, 0.0) + 0.30 * aw.get(s, 0.0) for s in unlocked]
+            fw = self._pool_probs(self.tiers[self.unlocked_tiers - 1])
+            aw = self._pool_probs(unlocked)
+            probs = [0.75 * fw.get(s, 0.0) + 0.25 * aw.get(s, 0.0) for s in unlocked]
         else:
-            aw = _pool_weights(unlocked)
+            aw = self._pool_probs(unlocked)
             probs = [aw[s] for s in unlocked]
         tot_p = sum(probs) or 1.0
         return unlocked, [p / tot_p for p in probs]
+
+    def sample(self) -> str:
+        scenes, probs = self.sampling_distribution()
+        return self.rng.choices(scenes, weights=probs, k=1)[0]
 
     def summary(self) -> Dict[str, float]:
         return {
@@ -130,6 +162,7 @@ class RealCampaignPLR:
         return {
             "unlocked_tiers": self.unlocked_tiers,
             "ema_score": dict(self.ema_score),
+            "lp_ema": dict(self.lp_ema),
             "visits": dict(self.visits),
             "last_visit": dict(self.last_visit),
             "total_episodes": self.total_episodes,
@@ -143,6 +176,9 @@ class RealCampaignPLR:
         for k, v in (st.get("ema_score") or {}).items():
             if k in self.ema_score:
                 self.ema_score[k] = float(v)
+        for k, v in (st.get("lp_ema") or {}).items():
+            if k in self.lp_ema:
+                self.lp_ema[k] = float(v)
         for k, v in (st.get("visits") or {}).items():
             if k in self.visits:
                 self.visits[k] = int(v)

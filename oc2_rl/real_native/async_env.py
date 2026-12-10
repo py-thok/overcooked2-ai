@@ -281,6 +281,10 @@ def _async_shard_main(
             ep_records: List[Tuple[str, float, int]] = []
             min_pol_ver = 1 << 30
             max_pol_ver = -1
+            chunk_scene_counts: Dict[str, int] = {}
+            chunk_stalled = 0
+            chunk_moving = 0
+            chunk_falls = 0
             t_chunk0 = time.monotonic()
 
             for t in range(T):
@@ -315,6 +319,15 @@ def _async_shard_main(
                     ep_sc = float(info["score"])
                     ep_del = int(info["deliveries"])
                     ep_scene = str(info["scene"])
+                    for st_s in info.get("skill_statuses") or ():
+                        if st_s == "stalled":
+                            chunk_stalled += 1
+                        elif st_s == "moving":
+                            chunk_moving += 1
+                    if info.get("fell"):
+                        chunk_falls += 1
+                    if ep_scene:
+                        chunk_scene_counts[ep_scene] = chunk_scene_counts.get(ep_scene, 0) + 1
                     is_err = False
                 except Exception as e:
                     prev_obs = env._last_obs or obs_pair
@@ -372,6 +385,8 @@ def _async_shard_main(
             chunk_wall = time.monotonic() - t_chunk0
 
             # Deliver finished T-step trajectory to Learner and acquire next free slot!
+            dom_scene = max(chunk_scene_counts.items(), key=lambda kv: kv[1])[0] if chunk_scene_counts else (env._current_scene or "")
+            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls))
             slot_events[loc_i].clear()
             with send_lock:
                 if stop_evt.is_set():
@@ -387,6 +402,7 @@ def _async_shard_main(
                         ep_records,
                         float(sum(env_rss_mb)),
                         float(chunk_wall),
+                        chunk_diag,
                     )
                 )
             slot_events[loc_i].wait()
@@ -766,7 +782,8 @@ class AsyncNativeV4Pool:
                                 self._run_infer_batch(pending_infer)
                                 pending_infer.clear()
                         elif tag == "TRAJ_READY":
-                            _, loc_i, g_i, slot_id, min_pv, max_pv, ep_recs, shard_rss, chunk_wall = msg
+                            _, loc_i, g_i, slot_id, min_pv, max_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
+                            dom_scene, c_stl, c_mov, c_fall = chunk_diag
                             self._shard_rss_mb[s_idx] = float(shard_rss)
                             self.ready_trajs.put(
                                 {
@@ -776,6 +793,10 @@ class AsyncNativeV4Pool:
                                     "max_pol_ver": int(max_pv),
                                     "ep_records": ep_recs,
                                     "chunk_wall": float(chunk_wall),
+                                    "scene": str(dom_scene),
+                                    "stalled": int(c_stl),
+                                    "moving": int(c_mov),
+                                    "falls": int(c_fall),
                                 }
                             )
                             # Assign next free slot atomically if available, else queue backpressure request!

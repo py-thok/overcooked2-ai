@@ -57,6 +57,11 @@ namespace OC2StateBridge
             public ClientAttachStation AttachStation;
             public Teleportal Portal;
             public ServerConveyorStation Conveyor;
+            public Terminal TerminalComp;
+            public CookingStation CookerComp;
+            public bool IsMixingStation;
+            public bool IsSwitch;
+            public bool IsCannon;
             public string Kind;
             public string Spawns;
             public bool Choppable;
@@ -69,7 +74,18 @@ namespace OC2StateBridge
             public bool AcceptsPlayer;
             public bool AcceptsItem;
         }
+        private struct CachedPlatformInfo
+        {
+            public GameObject Go;
+            public int Id;
+            public string Name;
+            public bool IsRotation;
+            public Vector3 InitPos;
+            public float InitRotY;
+        }
         private static readonly System.Collections.Generic.List<CachedStationInfo> _v4Stations = new System.Collections.Generic.List<CachedStationInfo>(128);
+        private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
+        private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
         private static float _nextV4StationScan = 0f;
         private static string _v4StationScene = "";
@@ -101,6 +117,8 @@ namespace OC2StateBridge
             _nextFlammableScan = 0f;
             _nextItemScan = 0f;
             _v4Stations.Clear();
+            _v4Platforms.Clear();
+            _itemHostIdx.Clear();
             _objById.Clear();
             _colRoleCache.Clear();
             _colTravCache.Clear();
@@ -281,13 +299,16 @@ namespace OC2StateBridge
 
             WriteRound(w, flow);
             WritePlayers(w, sceneChanged);
+            EnsureV4StationsCache(curScene, sceneChanged);
+            RefreshItemHostMap();
             WriteCookers(w, sceneChanged);
             WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
             WriteItems(w, true);
             WriteOrders(w, flow);
             WriteFires(w, sceneChanged);
-            WriteLiveStationsV4(w, sceneChanged);
+            WriteLiveStationsV4(w, false);
+            WritePlatformsV4(w);
             if (roundActive)
             {
                 WriteEgoGridsV4(w);
@@ -471,6 +492,7 @@ namespace OC2StateBridge
             if (solidHigh) flags |= 2;
             else if (counterLow) flags |= 4;
 
+            if (foundFloor && !isHazard) flags |= 32; // hasSafeFloor (independent of wall/counter blocking!)
             if (foundFloor && !isHazard && !solidHigh && !counterLow)
             {
                 flags |= 1; // walkable
@@ -489,6 +511,65 @@ namespace OC2StateBridge
                 }
             }
             return flags;
+        }
+
+        /// <summary>
+        /// Zero-GC, zero-radius exact cliff/chasm check (immune to 0.16m SphereCast edge overhang
+        /// AND immune to 0.28m counter-corner false-positive guarding!).
+        /// Returns true iff `pt` is an open chasm or RespawnCollider hazard with no solid floor
+        /// and no tight (<=0.08m) physical wall/counter barrier right at `pt`.
+        /// </summary>
+        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
+        {
+            Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.25f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool hasExactFloor = false;
+            float fy = refY;
+            float bestDiff = 999f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                float dy = Mathf.Abs(h.point.y - refY);
+                if (dy > 0.90f) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (dy < bestDiff)
+                {
+                    bestDiff = dy;
+                    fy = h.point.y;
+                    hasExactFloor = true;
+                }
+            }
+
+            float baseY = hasExactFloor ? fy : refY;
+            if (_cachedHazardMask != 0)
+            {
+                int nTrig = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, baseY + 0.30f, pt.z), 0.25f, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
+                for (int i = 0; i < nTrig; i++)
+                {
+                    Collider hc = _overlapCols[i];
+                    if (hc == null) continue;
+                    Travelator dummy;
+                    if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
+                }
+            }
+
+            if (hasExactFloor) return false;
+
+            // No floor underneath: safe ONLY if a solid barrier (wall/counter) tightly occupies `pt` itself (<=0.08m)!
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.08f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                return false;
+            }
+            return true;
         }
 
         private static readonly int[] _egoDyBuf = new int[81];
@@ -562,11 +643,40 @@ namespace OC2StateBridge
             w.EndArray();
         }
 
+        private static void EnsureV4StationsCache(string curScene, bool forceScan)
+        {
+            if (forceScan || curScene != _v4StationScene || Time.realtimeSinceStartup >= _nextV4StationScan)
+            {
+                RebuildV4StationsCache(curScene);
+            }
+        }
+
+        private static void RefreshItemHostMap()
+        {
+            _itemHostIdx.Clear();
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                ClientAttachStation cas = _v4Stations[i].AttachStation;
+                if (cas == null) continue;
+                try
+                {
+                    GameObject it = cas.InspectItem();
+                    if (it != null)
+                    {
+                        _itemHostIdx[it.GetInstanceID()] = i;
+                    }
+                }
+                catch { }
+            }
+        }
+
         private static void RebuildV4StationsCache(string curScene)
         {
+            bool newScene = (curScene != _v4StationScene);
             _v4StationScene = curScene;
             _nextV4StationScan = Time.realtimeSinceStartup + 2.0f;
             _v4Stations.Clear();
+            if (newScene) _v4Platforms.Clear();
 
             System.Collections.Generic.HashSet<int> dryingIds = new System.Collections.Generic.HashSet<int>();
             try
@@ -619,17 +729,33 @@ namespace OC2StateBridge
                     else if (dryingIds.Contains(gid)) { info.Kind = "plate_slot"; info.IsDrying = true; }
                     else if (go.GetComponent<ClientPlateReturnStation>() != null || go.CompareTag("PlateReturn")) info.Kind = "plate_slot";
                     else if (go.GetComponent<Workstation>() != null) info.Kind = "chopping_board";
-                    else if (go.GetComponent<MixingStation>() != null) { info.Kind = "cooker_station"; info.CookerType = "Mixer"; }
+                    else if (go.GetComponent<MixingStation>() != null) { info.Kind = "cooker_station"; info.CookerType = "Mixer"; info.IsMixingStation = true; }
                     else if (go.GetComponent<CookingStation>() != null)
                     {
                         info.Kind = "cooker_station";
-                        info.CookerType = go.GetComponent<CookingStation>().m_stationType.ToString();
+                        info.CookerComp = go.GetComponent<CookingStation>();
+                        info.CookerType = info.CookerComp.m_stationType.ToString();
                     }
                     else if (go.GetComponent<RubbishBin>() != null) info.Kind = "bin";
                     else if (go.GetComponent<ConveyorStation>() != null)
                     {
                         info.Kind = "conveyor";
                         info.Conveyor = go.GetComponent<ServerConveyorStation>();
+                    }
+                    else if (go.GetComponent<SwitchStation>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.IsSwitch = true;
+                    }
+                    else if (go.GetComponent<Terminal>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.TerminalComp = go.GetComponent<Terminal>();
+                    }
+                    else if (go.GetComponent<CannonSessionInteractable>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.IsCannon = true;
                     }
                     else
                     {
@@ -645,6 +771,7 @@ namespace OC2StateBridge
                                 tn.IndexOf("Lever", StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 info.Kind = "switch_portal";
+                                info.IsSwitch = true;
                                 break;
                             }
                         }
@@ -753,10 +880,57 @@ namespace OC2StateBridge
                     info.Spawns = "";
                     info.CookerType = "";
                     info.AcceptsPlayer = true;
+                    info.TerminalComp = go.GetComponent<Terminal>();
+                    info.IsSwitch = go.GetComponent<SwitchStation>() != null;
+                    info.IsCannon = go.GetComponent<CannonSessionInteractable>() != null;
                     _v4Stations.Add(info);
                 }
             }
             catch { }
+
+            // Scan PilotMovement / PilotRotation moving floor platforms once per scene (preserving InitPos/InitRotY!)
+            if (_v4Platforms.Count == 0)
+            {
+                try
+                {
+                    PilotMovement[] pms = UnityEngine.Object.FindObjectsOfType<PilotMovement>();
+                    for (int i = 0; i < pms.Length; i++)
+                    {
+                        PilotMovement pm = pms[i];
+                        if (pm == null || pm.gameObject == null) continue;
+                        CachedPlatformInfo pi = new CachedPlatformInfo();
+                        pi.Go = pm.gameObject;
+                        pi.Id = pm.gameObject.GetInstanceID();
+                        pi.Name = CleanName(pm.gameObject.name);
+                        pi.IsRotation = (pm is PilotRotation);
+                        pi.InitPos = pm.transform.position;
+                        pi.InitRotY = pm.transform.eulerAngles.y;
+                        _v4Platforms.Add(pi);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void WritePlatformsV4(JsonWriter w)
+        {
+            w.Key("platforms");
+            w.BeginArray();
+            for (int i = 0; i < _v4Platforms.Count; i++)
+            {
+                CachedPlatformInfo pi = _v4Platforms[i];
+                if (pi.Go == null || !pi.Go.activeInHierarchy) continue;
+                w.BeginObject();
+                w.Key("id"); w.Value(pi.Id);
+                w.Key("name"); w.Value(pi.Name);
+                w.Key("is_rot"); w.Value(pi.IsRotation);
+                w.Key("pos"); WriteVec3(w, pi.Go.transform.position);
+                w.Key("rot_y"); w.Value(Mathf.Round(pi.Go.transform.eulerAngles.y * 100f) / 100f);
+                w.Key("init_pos"); WriteVec3(w, pi.InitPos);
+                w.Key("init_rot_y"); w.Value(Mathf.Round(pi.InitRotY * 100f) / 100f);
+                w.EndObject();
+            }
+            w.EndArray();
         }
 
         private static void WriteLiveStationsV4(JsonWriter w, bool forceScan)
@@ -813,6 +987,7 @@ namespace OC2StateBridge
                 if (st.IsFlammable) { w.Key("is_flammable"); w.Value(true); }
                 if (st.Portal != null)
                 {
+                    w.Key("is_portal"); w.Value(true);
                     w.Key("accepts_player"); w.Value(st.AcceptsPlayer);
                     w.Key("accepts_item"); w.Value(st.AcceptsItem);
                     if (st.Portal.m_exitPortal != null)
@@ -823,6 +998,23 @@ namespace OC2StateBridge
                             : st.Portal.m_exitPortal.transform.position;
                         w.Key("exit_pos"); WriteVec3(w, epos);
                     }
+                }
+                else if (st.TerminalComp != null)
+                {
+                    w.Key("is_terminal"); w.Value(true);
+                    if (st.TerminalComp.m_pilotableObject != null)
+                    {
+                        w.Key("exit_pos"); WriteVec3(w, st.TerminalComp.m_pilotableObject.transform.position);
+                        w.Key("pilot_target_id"); w.Value(st.TerminalComp.m_pilotableObject.gameObject.GetInstanceID());
+                    }
+                }
+                else if (st.IsSwitch)
+                {
+                    w.Key("is_switch"); w.Value(true);
+                }
+                else if (st.IsCannon)
+                {
+                    w.Key("is_cannon"); w.Value(true);
                 }
                 else if (st.Conveyor != null)
                 {
@@ -1143,6 +1335,34 @@ namespace OC2StateBridge
                     w.Key("is_mixed"); w.Value(smh.IsMixed());
                     w.Key("is_overmixed"); w.Value(smh.IsOverMixed());
                 }
+                // v4.1 exact physical host station & on_cooker truth (zero distance guessing!)
+                int iidForHost = go.GetInstanceID();
+                bool heldNow = _heldIds.Contains(iidForHost);
+                string hostKind = heldNow ? "held" : "floor";
+                int hostId = 0;
+                bool onCooker = false;
+                if (!heldNow)
+                {
+                    int hIdx;
+                    if (_itemHostIdx.TryGetValue(iidForHost, out hIdx) && hIdx >= 0 && hIdx < _v4Stations.Count)
+                    {
+                        CachedStationInfo hst = _v4Stations[hIdx];
+                        hostId = hst.Id;
+                        hostKind = hst.IsMixingStation ? "mixing_station" : hst.Kind;
+                        if (sch != null && hst.CookerComp != null)
+                        {
+                            try { onCooker = (hst.CookerComp.m_stationType == sch.GetRequiredStationType()); }
+                            catch { onCooker = true; }
+                        }
+                        if (smh != null && hst.IsMixingStation)
+                        {
+                            onCooker = true;
+                        }
+                    }
+                }
+                w.Key("host_id"); w.Value(hostId);
+                w.Key("host_kind"); w.Value(hostKind);
+                w.Key("on_cooker"); w.Value(onCooker);
                 ServerFlammable iflm = go.GetComponent<ServerFlammable>();
                 if (iflm != null)
                 {

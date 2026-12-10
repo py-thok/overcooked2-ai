@@ -21,7 +21,7 @@ env:
   num_envs: 32
   base_port: 8810
   port_max: 9600
-  max_skill_dt: 1.0
+  max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
   use_subproc: true
@@ -56,7 +56,7 @@ ppo:
   gae_lambda: 0.95
   clip_eps: 0.2
   ent_coef_start: 0.012
-  ent_coef_end: 0.002
+  ent_coef_end: 0.003
   max_grad_norm: 0.5
   target_kl: 0.025
   use_amp: true

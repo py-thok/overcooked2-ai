@@ -465,15 +465,16 @@ class OC2NativeRealEnv:
 
     def reset(self, scene: Optional[str] = None, sym_id: Optional[int] = None) -> List[NativeObsV4]:
         target_scene = scene or self.rng.choice(self.scenes)
-        for attempt in range(5):
+        for attempt in range(7):
             try:
                 self._ensure_alive()
                 st, li_json = self._load_or_reset_scene(target_scene)
                 break
             except Exception as e:
                 print(f"[NativeEnv v4 port={self.port}] reset attempt {attempt + 1} ({self._current_scene} -> {target_scene}) failed: {e}", flush=True)
-                if attempt == 4:
+                if attempt == 6:
                     raise
+                time.sleep(0.35 * (attempt + 1))
                 self._spawn_process()
 
         self._obs_builder = NativeObsBuilderV4(li_json)
@@ -487,6 +488,10 @@ class OC2NativeRealEnv:
         self._step_count = 0
         self._ep_game_dt = 0.0
         self._episode_count += 1
+        pls0 = st.get("players") or []
+        p_min_y = min((float(p["pos"][1]) for p in pls0 if p.get("pos") and len(p["pos"]) >= 3), default=0.0)
+        st_min_y = min((float(s["pos"][1]) for s in (st.get("stations") or []) if s.get("pos") and len(s["pos"]) >= 3), default=p_min_y)
+        self._init_min_y = min(p_min_y, st_min_y)
 
         if self._episode_count == 1 and self.first_ep_max_steps < self.max_steps:
             self._cur_ep_max_steps = self.first_ep_max_steps
@@ -548,6 +553,9 @@ class OC2NativeRealEnv:
             st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id
         )
         self._last_obs = obs_pair
+        pls_now = st.get("players") or []
+        min_y_now = min((float(p["pos"][1]) for p in pls_now if p.get("pos") and len(p["pos"]) >= 3), default=0.0)
+        fell_now = min_y_now < (getattr(self, "_init_min_y", 0.0) - 1.5)
         info = {
             "scene": self._current_scene or "",
             "score": score,
@@ -563,6 +571,8 @@ class OC2NativeRealEnv:
             "changed": (chg0, chg1),
             "is_stagger_ep": self._is_stagger_ep,
             "skill_statuses": [c.get("status", "") for c in chefs_meta],
+            "fell": fell_now,
+            "min_y": min_y_now,
         }
         return obs_pair, reward, terminated, truncated, info
 

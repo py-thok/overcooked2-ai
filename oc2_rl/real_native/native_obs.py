@@ -1,22 +1,21 @@
-"""v4 Zero-Static-Grid Dynamic Entity + Ego Terrain + Pointer Skill Codec for Real Overcooked! 2 (2P Co-op).
+"""v4.1 Zero-Static-Grid Dynamic Entity + Ego Terrain + Pointer Skill Codec (2P Co-op).
 
-Key v4 upgrades over v3:
-  1. ZERO static station freeze: consumes live per-step `state["stations"]` (real-time transform.position +
-     activeInHierarchy + has_item) so moving platforms, earthquakes, and balloon crashes are 100% live.
-  2. ZERO-COLLISION per-level anonymous `IngSlot 0..7`: fixes the 11/44 campaign level ingredient hash
-     collisions (e.g. Dough==Tomato in pizza levels, Flour==SushiPrawn in Kevin levels).
-  3. Structured Order Recipe Trees: each order encodes per-IngSlot (required_count, needs_chop, cook_step)
-     instead of collapsing ingredients and cookers into an ambiguous flat bag.
-  4. 9x9 Ego-Centric Live Physical Terrain Grid (`ego_grid: (10, 9, 9)`): probed live in Unity PhysX
-     (walkable, high wall, low counter, hazard/chasm, height dy, travelator vel, teammate, stations, fire)
-     with ZERO static GridManager dependency and exact 8x D4 symmetry!
-  5. General Pointer Skill Action Space (`MAX_ACTIONS = MAX_ENT * 3 + 9`):
-       - Pointer skills bound to live Unity InstanceIDs: INTERACT, WORK, THROW_AT
-       - 9 Universal Escape Actions: WAIT + 8-dir RAW_MOVE (piloting moving platforms / unsticking)
-       - Pure physical legality mask (ZERO recipe/order heuristics!)
-  6. Clean D4-Invariant, Clock-Free, Noisy-TV-Free `curiosity_state` (32 dims):
-       - NO chef (x, z) coordinates, NO score, NO len(orders), accurate full chop progress (`m_subProgress`),
-         and strict separation of naturally unchoppable raw ingredients (Seaweed/Rice) vs chopped items.
+Key v4.1 upgrades (100% The Bitter Lesson, zero cooking heuristics):
+  1. 4-Tier Priority Token Packing into `MAX_ENT = 96` (ZERO truncation even on 114-station `s_sushi_4_5`!):
+       - Tier 0: self, teammate, active orders (<=6), live fires
+       - Tier 1: ALL core functional stations (<=26 across all 44 levels) + ALL live `PilotMovement` platforms
+       - Tier 2: ALL live dynamic items (with exact Unity `host_kind` & `on_cooker` truth!)
+       - Tier 3: Nearest `K=6` empty plain counters (+ up to 2 mid-range throwable counters) + nearest `K=4` empty conveyors
+  2. One-Action-Per-Occupied-Tile Deduplication:
+       - When a station holds an item matched in Tier 2, the top `item` token owns `INTERACT`/`WORK`
+         (eliminating overlapping cooker/pot and board/fish duplicate targets, with automatic fail-safe).
+  3. Full Physical Observability:
+       - `on_cooker` exact Unity truth on every utensil/cookable item (distinguishes pot on hob vs dead pot on counter!)
+       - Live `PilotMovement`/`PilotRotation` platform tokens + `Terminal.exit_pos` (fixes remote platform blindness!)
+       - Clean `switch_portal` masks separating Terminals, Switches, Player Portals, and Item Portals.
+  4. 48-Dim D4-Invariant, Clock-Free, Noisy-TV-Free `curiosity_state`:
+       - Restores v2 per-IngSlot granularity (chopped / on-cooker cooking / plated), strictly gates cooking curiosity
+         on `on_cooker=True` (no dead-pot novelty exploit!), and tracks quantized D4-invariant platform displacement!
 """
 from __future__ import annotations
 
@@ -28,8 +27,8 @@ import numpy as np
 
 from oc2_rl.core.level_graph import canonical_cook_step, canonical_ingredient_name
 
-# Entity & Observation dimensions
-MAX_ENT = 112
+# Entity & Observation dimensions (v4.1)
+MAX_ENT = 96
 D_ENT = 64
 D_GLOB = 32
 EGO_GRID_C = 10
@@ -37,8 +36,13 @@ EGO_GRID_SZ = 9
 MAX_ING_SLOTS = 8
 NUM_ENTITY_SKILLS = 3       # 0=INTERACT, 1=WORK, 2=THROW_AT
 NUM_ESCAPE_ACTIONS = 9      # 0=WAIT, 1..8=RAW_MOVE (N, NE, E, SE, S, SW, W, NW)
-MAX_ACTIONS = MAX_ENT * NUM_ENTITY_SKILLS + NUM_ESCAPE_ACTIONS  # 345
-NATIVE_CURIOSITY_DIM = 32
+MAX_ACTIONS = MAX_ENT * NUM_ENTITY_SKILLS + NUM_ESCAPE_ACTIONS  # 297
+NATIVE_CURIOSITY_DIM = 48
+
+# Pure spatial nearest-K bounds for empty surfaces (Tier 3)
+MAX_EMPTY_COUNTERS = 6
+MAX_THROW_COUNTERS = 2
+MAX_EMPTY_CONVEYORS = 4
 
 # C# SkillExecutor opcodes
 OP_WAIT = 0
@@ -69,6 +73,7 @@ COOK_STEP_TO_IDX: Dict[str, int] = {
     "Mixer": 5,
 }
 
+# 16 entity categories (dims 0..15)
 ENT_KINDS = [
     "self",            # 0
     "teammate",        # 1
@@ -81,10 +86,11 @@ ENT_KINDS = [
     "bin",             # 8
     "conveyor",        # 9
     "switch_portal",   # 10 (switch / portal / pilot console / cannon)
-    "counter",         # 11 (plain counter — visible & targetable for staging/passing!)
+    "counter",         # 11 (plain counter)
     "item",            # 12 (plate / utensil / ingredient / extinguisher)
     "fire",            # 13
     "order",           # 14
+    "platform",        # 15 (PilotMovement / PilotRotation live moving platform!)
 ]
 ENT_KIND_TO_IDX = {k: i for i, k in enumerate(ENT_KINDS)}
 
@@ -127,24 +133,16 @@ def invert_d4_vec(vx: float, vz: float, sym_id: int) -> Tuple[float, float]:
 
 
 def apply_d4_grid(grid: np.ndarray, sym_id: int) -> np.ndarray:
-    """Apply exact same D4 symmetry to a (C, 9, 9) ego grid where row 0 = +Z (North), col 8 = +X (East).
-
-    Also transforms the vector channels (5=trav_x, 6=trav_z) using apply_d4_vec!
-    """
+    """Apply exact same D4 symmetry to a (C, 9, 9) ego grid where row 0 = +Z (North), col 8 = +X (East)."""
     if sym_id == 0:
         return grid
     out = grid
-    # flip_x mirrors columns (col c -> 8 - c)
     if sym_id >= 4:
         out = out[:, :, ::-1]
-    # rot=1 maps (+X, +Z) -> (-Z, +X), i.e. 90 deg CCW in (X, Z) == np.rot90(k=1) on (row=-Z, col=+X)!
-    # Let's verify: pixel at (r=4, c=5) is (dx=+1, dz=0). Under rot=1, (dx', dz')=(0, +1) -> (r'=3, c'=4).
-    # np.rot90(arr, k=1, axes=(1, 2)) moves (r, c) -> (N-1-c, r): (4, 5) -> (3, 4)! Exact match!
     rot = sym_id & 3
     if rot > 0:
         out = np.rot90(out, k=rot, axes=(1, 2))
     out = np.ascontiguousarray(out)
-    # Transform travelator velocity vector channels (5, 6)
     vx = out[5].copy()
     vz = out[6].copy()
     if sym_id >= 4:
@@ -169,6 +167,8 @@ def _flatten_recipe_tree(
     ntype = node.get("type", "")
     step = node.get("cooking_step")
     next_steps = cur_steps
+    if ntype == "MixedCompositeOrderNode" and "Mixer" not in next_steps:
+        next_steps = next_steps + ("Mixer",)
     if step:
         cstep = canonical_cook_step(str(step))
         if cstep and cstep not in next_steps:
@@ -238,7 +238,7 @@ class NativeObsV4:
     entity_ids: np.ndarray       # (MAX_ENT,) int64 — Unity InstanceID per token for SkillExecutor!
     globals_vec: np.ndarray      # (D_GLOB,) float32
     action_mask: np.ndarray      # (MAX_ACTIONS,) bool — pure physical legality mask!
-    curiosity_state: np.ndarray  # (NATIVE_CURIOSITY_DIM,) float32 — D4-invariant, zero Noisy-TV!
+    curiosity_state: np.ndarray  # (NATIVE_CURIOSITY_DIM,) float32 — 48d D4-invariant, zero Noisy-TV!
 
 
 def decode_skill_action(
@@ -266,14 +266,13 @@ def decode_skill_action(
 
 
 class NativeObsBuilderV4:
-    """Zero-Static-Grid, Collision-Free Dynamic Observation & Pure-Physics Action Mask Builder (v4)."""
+    """Zero-Static-Grid, Collision-Free Dynamic Observation & Pure-Physics Action Mask Builder (v4.1)."""
 
     def __init__(self, levelinfo_json: Dict[str, Any], fallback_stations_json: Optional[Dict[str, Any]] = None):
         self.scene = str(levelinfo_json.get("scene") or (fallback_stations_json or {}).get("scene") or "unknown")
         self.time_limit = max(float(levelinfo_json.get("time_limit", 180.0) or 180.0), 1.0)
         self.recipes_before_timer = int(levelinfo_json.get("recipes_before_timer_starts", 0) or 0)
 
-        # Parse recipe trees from LEVELINFO
         self.recipe_specs: Dict[str, List[Tuple[str, Tuple[str, ...]]]] = {}
         raw_ings: set[str] = set()
         for rec in (levelinfo_json.get("recipes") or []):
@@ -285,9 +284,9 @@ class NativeObsBuilderV4:
                     if ing:
                         raw_ings.add(ing)
 
-        # Track which ingredients are choppable (populated from live crates or fallback stations)
         self.choppable_ings: set[str] = set()
         self._fallback_stations: List[Dict[str, Any]] = []
+        self._fallback_platforms: List[Dict[str, Any]] = []
         if fallback_stations_json:
             self._parse_fallback_stations(fallback_stations_json, raw_ings)
 
@@ -346,6 +345,7 @@ class NativeObsBuilderV4:
                 "conv_next": s.get("conveyor_next_pos"),
                 "is_drying": bool(s.get("is_drying", False)),
                 "is_flammable": bool(s.get("is_flammable", False)),
+                "is_switch": bool(s.get("is_switch", False)),
             })
         for pt in (stations_json.get("portals") or []):
             pos = pt.get("pos")
@@ -360,10 +360,23 @@ class NativeObsBuilderV4:
                 "kind": "switch_portal",
                 "pos": [float(pos[0]), float(pos[1]), float(pos[2])],
                 "has_item": False,
+                "is_portal": True,
                 "accepts_player": bool(pt.get("accepts_player", True)),
                 "accepts_item": bool(pt.get("accepts_item", False)),
                 "exit_pos": pt.get("exit_pos"),
             })
+        for gi, g in enumerate(stations_json.get("dynamic_gimmicks") or []):
+            if g.get("kind") in ("pilot_movement", "pilot_rotation") and g.get("pos"):
+                p = [float(g["pos"][0]), float(g["pos"][1]), float(g["pos"][2])]
+                self._fallback_platforms.append({
+                    "id": 300000 + gi,
+                    "name": str(g.get("name") or f"platform_{gi}"),
+                    "is_rot": g.get("kind") == "pilot_rotation",
+                    "pos": p,
+                    "rot_y": 0.0,
+                    "init_pos": list(p),
+                    "init_rot_y": 0.0,
+                })
 
     def _slot_of(self, name: Optional[str]) -> int:
         if not name:
@@ -378,7 +391,6 @@ class NativeObsBuilderV4:
         return slot
 
     def _sync_dynamic_ing_props(self, state: Dict[str, Any]) -> None:
-        """Discover choppable ingredients dynamically from live crates/items (zero hardcoding!)."""
         for st in (state.get("stations") or []):
             sp = st.get("spawns")
             if sp:
@@ -394,6 +406,26 @@ class NativeObsBuilderV4:
                 if it.get("is_workable") or (it.get("work_progress") is not None):
                     self.choppable_ings.add(cn)
 
+    def _resolve_stations_and_platforms(self, state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        stations_live = state.get("stations")
+        stations = stations_live if (stations_live is not None and len(stations_live) > 0) else self._fallback_stations
+        plats_live = state.get("platforms")
+        platforms = plats_live if plats_live is not None else self._fallback_platforms
+        return stations, platforms
+
+    @staticmethod
+    def _is_item_on_cooker(it: Dict[str, Any], cooker_xy: List[Tuple[float, float]]) -> bool:
+        """Exact Unity `on_cooker` truth (with offline fallback for legacy static JSONs)."""
+        if "on_cooker" in it:
+            return bool(it.get("on_cooker", False))
+        if it.get("is_held"):
+            return False
+        pos = it.get("pos")
+        if not pos or len(pos) < 3:
+            return False
+        ix, iz = float(pos[0]), float(pos[2])
+        return any(abs(ix - cx) < 0.65 and abs(iz - cz) < 0.65 for cx, cz in cooker_xy)
+
     def build_pair(
         self,
         state: Dict[str, Any],
@@ -404,17 +436,38 @@ class NativeObsBuilderV4:
         sym_id: int = 0,
     ) -> List[NativeObsV4]:
         self._sync_dynamic_ing_props(state)
-        curiosity_vec = self._build_curiosity_state(state)
+        stations, platforms = self._resolve_stations_and_platforms(state)
+        curiosity_vec = self._build_curiosity_state(state, stations, platforms)
         return [
-            self._build_one(state, 0, prev_ops[0], prev_changed[0], prev_reward, prev_score_delta, sym_id, curiosity_vec),
-            self._build_one(state, 1, prev_ops[1], prev_changed[1], prev_reward, prev_score_delta, sym_id, curiosity_vec),
+            self._build_one(
+                state, stations, platforms, 0,
+                prev_ops[0], prev_changed[0], prev_reward, prev_score_delta, sym_id, curiosity_vec,
+            ),
+            self._build_one(
+                state, stations, platforms, 1,
+                prev_ops[1], prev_changed[1], prev_reward, prev_score_delta, sym_id, curiosity_vec,
+            ),
         ]
 
-    def _build_curiosity_state(self, state: Dict[str, Any]) -> np.ndarray:
-        """Pure D4-Invariant, Clock-Free, Noisy-TV-Free Kitchen Transformation Fingerprint (32 dims).
+    def _build_curiosity_state(
+        self,
+        state: Dict[str, Any],
+        stations: List[Dict[str, Any]],
+        platforms: List[Dict[str, Any]],
+    ) -> np.ndarray:
+        """48-Dim Pure D4-Invariant, Clock-Free, Noisy-TV-Free Kitchen Transformation Fingerprint (v4.1).
 
-        Strictly excludes chef (x, z) coordinates, round score (timeout penalties), and len(orders)!
-        Changes ONLY when real physical kitchen interactions/transformations occur.
+        Layout (48 dims):
+          [0..5]   : P0 & P1 held identity + container fill + interacting/piloting (NO chef x,z coords!)
+          [6..13]  : per-IngSlot chopped ingredient count
+          [14..21] : per-IngSlot actively cooking/mixing ON COOKER (or finished cooked/mixed) count
+          [22..29] : per-IngSlot clean-plated ingredient count
+          [30..31] : raw workable items on board, continuous work_progress sum (incl. m_subProgress)
+          [32..35] : ON-COOKER utensil contents, ON-COOKER cook_prog, ON-COOKER mix_prog, cooked/mixed utensils
+          [36..39] : plated total ings, plates_1, plates_2 (>=2 ings), plates_3p (>=3 ings)
+          [40..43] : dirty plates (incl. sink), wash progress, active fires + burning, deliveries (NO score/orders!)
+          [44..45] : multi-ingredient pots (len>=2 on cooker/cooked), total items count
+          [46..47] : quantized D4-invariant platform displacement / rotation (up to 2 platforms)
         """
         v = np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32)
         players = state.get("players") or []
@@ -433,21 +486,29 @@ class NativeObsBuilderV4:
             if pl.get("is_interacting") or pl.get("is_piloting"):
                 v[base + 2] = min(v[base + 2] + 0.5, 1.5)
 
+        board_xy = [
+            (float(s["pos"][0]), float(s["pos"][2]))
+            for s in stations if s.get("kind") == "chopping_board" and s.get("pos") and len(s["pos"]) >= 3
+        ]
+        cooker_xy = [
+            (float(s["pos"][0]), float(s["pos"][2]))
+            for s in stations if s.get("kind") == "cooker_station" and s.get("pos") and len(s["pos"]) >= 3
+        ]
+
         items = state.get("items") or []
-        n_plates = 0
         n_dirty = 0
-        n_utensils = 0
-        n_raw_workable = 0
+        n_raw_on_board = 0
         work_prog_sum = 0.0
-        n_ready_chopped = 0
+        n_in_pots_active = 0
+        n_pots_cooked = 0
+        n_pots_multi = 0
         cook_prog_sum = 0.0
         mix_prog_sum = 0.0
         n_plated_ings = 0
-        n_plates_2p = 0
+        n_plates_1 = 0
+        n_plates_2 = 0
         n_plates_3p = 0
         n_burning = 0
-        n_in_pots = 0
-        n_pots_cooked = 0
 
         for it in items:
             k = str(it.get("kind", ""))
@@ -459,26 +520,44 @@ class NativeObsBuilderV4:
             if is_dirty:
                 n_dirty += int(it.get("plate_count", 1) or 1)
             elif is_plate:
-                n_plates += 1
                 cnts = it.get("contents") or []
-                nc = len(cnts)
+                c_items, _, _, _, _ = _flatten_assembled_contents(cnts)
+                nc = len(c_items) if c_items else len(cnts)
                 n_plated_ings += nc
-                if nc >= 2:
-                    n_plates_2p += 1
-                if nc >= 3:
+                if nc == 1:
+                    n_plates_1 += 1
+                elif nc == 2:
+                    n_plates_2 += 1
+                elif nc >= 3:
                     n_plates_3p += 1
+                for ing, _, _, _ in c_items:
+                    sl = self._slot_of(ing)
+                    if sl >= 0:
+                        v[22 + sl] = min(v[22 + sl] + 0.5, 1.5)
             elif is_utensil:
-                n_utensils += 1
                 cnts = it.get("contents") or []
-                n_in_pots += len(cnts)
-                if it.get("is_cooked") or it.get("is_mixed"):
+                on_cooker = self._is_item_on_cooker(it, cooker_xy)
+                is_done_cook = bool(it.get("is_cooked") or it.get("is_mixed"))
+                active_cook = on_cooker or is_done_cook
+                if active_cook and cnts:
+                    n_in_pots_active += len(cnts)
+                    if len(cnts) >= 2:
+                        n_pots_multi += 1
+                    c_items, _, _, _, _ = _flatten_assembled_contents(cnts)
+                    inc = 0.5 if is_done_cook else 0.25
+                    for ing, _, _, _ in c_items:
+                        sl = self._slot_of(ing)
+                        if sl >= 0:
+                            v[14 + sl] = min(v[14 + sl] + inc, 1.5)
+                if is_done_cook:
                     n_pots_cooked += 1
-                cp = float(it.get("cook_progress", 0.0) or 0.0)
-                ct = max(float(it.get("cook_time", 12.0) or 12.0), 1.0)
-                cook_prog_sum += min(cp / ct, 2.0)
-                mp = float(it.get("mix_progress", 0.0) or 0.0)
-                mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
-                mix_prog_sum += min(mp / mt, 2.0)
+                if active_cook:
+                    cp = float(it.get("cook_progress", 0.0) or 0.0)
+                    ct = max(float(it.get("cook_time", 12.0) or 12.0), 1.0)
+                    cook_prog_sum += min(cp / ct, 2.0)
+                    mp = float(it.get("mix_progress", 0.0) or 0.0)
+                    mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
+                    mix_prog_sum += min(mp / mt, 2.0)
                 if it.get("is_burning") or it.get("on_fire"):
                     n_burning += 1
             else:
@@ -488,16 +567,18 @@ class NativeObsBuilderV4:
                 on = it.get("order_node")
                 cn = canonical_ingredient_name(str(on)) if on else ""
                 if is_workable:
-                    n_raw_workable += 1
-                    work_prog_sum += float(it.get("work_progress") or 0.0)
+                    wp = float(it.get("work_progress") or 0.0)
+                    work_prog_sum += wp
+                    pos = it.get("pos")
+                    if not it.get("is_held") and pos and len(pos) >= 3:
+                        ix, iz = float(pos[0]), float(pos[2])
+                        if any(abs(ix - bx) < 0.75 and abs(iz - bz) < 0.75 for bx, bz in board_xy):
+                            n_raw_on_board += 1
                 elif cn and (cn in self.choppable_ings or "chopped" in nm_l):
-                    # Truly finished chopped item (NEVER triggers for naturally unchoppable Seaweed/Rice!)
-                    n_ready_chopped += 1
                     work_prog_sum += 1.0
-                if cn:
                     sl = self._slot_of(cn)
                     if sl >= 0:
-                        v[20 + sl] = min(v[20 + sl] + 0.5, 2.0)
+                        v[6 + sl] = min(v[6 + sl] + 0.5, 1.5)
 
         sinks = state.get("sinks") or []
         sink_dirty = sum(int(sk.get("plate_count", 0) or 0) for sk in sinks)
@@ -508,25 +589,35 @@ class NativeObsBuilderV4:
         fires = state.get("fires") or []
         rnd = state.get("round") or {}
 
-        v[6] = min(n_plates / 6.0, 2.0)
-        v[7] = min((n_dirty + sink_dirty) / 6.0, 2.0)
-        v[8] = min(n_utensils / 6.0, 2.0)
-        v[9] = min(n_raw_workable / 8.0, 2.0)
-        v[10] = min(work_prog_sum / 4.0, 2.5)
-        v[11] = min(n_ready_chopped / 6.0, 2.5)
-        v[12] = min(cook_prog_sum / 4.0, 2.5)
-        v[13] = min(mix_prog_sum / 4.0, 2.5)
-        v[14] = min(n_plated_ings / 8.0, 2.5)
-        v[15] = min(n_plates_2p / 4.0, 2.0)
-        v[16] = min(n_plates_3p / 4.0, 2.0)
-        v[17] = min(sink_clean_prog / 2.0, 2.0)
-        v[18] = min((len(fires) + n_burning) / 6.0, 2.0)
-        v[19] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
-        # dims 20..27 filled above with IngSlot counts
-        v[28] = min(n_in_pots / 6.0, 2.0)
-        v[29] = min(n_pots_cooked / 4.0, 2.0)
-        v[30] = min(float(rnd.get("combo", 0) or 0) / 5.0, 2.0)
-        v[31] = min(len(items) / 16.0, 2.0)
+        v[30] = min(n_raw_on_board / 4.0, 2.0)
+        v[31] = min(work_prog_sum / 4.0, 2.5)
+        v[32] = min(n_in_pots_active / 6.0, 2.0)
+        v[33] = min(cook_prog_sum / 4.0, 2.5)
+        v[34] = min(mix_prog_sum / 4.0, 2.5)
+        v[35] = min(n_pots_cooked / 4.0, 2.0)
+        v[36] = min(n_plated_ings / 8.0, 2.5)
+        v[37] = min(n_plates_1 / 4.0, 2.0)
+        v[38] = min(n_plates_2 / 4.0, 2.0)
+        v[39] = min(n_plates_3p / 4.0, 2.0)
+        v[40] = min((n_dirty + sink_dirty) / 6.0, 2.0)
+        v[41] = min(sink_clean_prog / 2.0, 2.0)
+        v[42] = min((len(fires) + n_burning) / 6.0, 2.0)
+        v[43] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
+        v[44] = min(n_pots_multi / 3.0, 2.0)
+        v[45] = min(len(items) / 16.0, 2.0)
+
+        # [46..47]: Quantized 100% D4-invariant platform displacement from initial pose!
+        if platforms:
+            sorted_p = sorted(platforms, key=lambda p: int(p.get("id") or 0))
+            for pi, pl in enumerate(sorted_p[:2]):
+                pos = pl.get("pos") or [0.0, 0.0, 0.0]
+                ipos = pl.get("init_pos") or pos
+                dist = math.hypot(float(pos[0]) - float(ipos[0]), float(pos[2]) - float(ipos[2]))
+                q_dist = math.floor(dist / 0.4 + 0.5) * 0.4 / 4.0
+                rot_d = abs(float(pl.get("rot_y", 0.0) or 0.0) - float(pl.get("init_rot_y", 0.0) or 0.0))
+                rot_d = min(rot_d % 360.0, 360.0 - (rot_d % 360.0))
+                q_rot = math.floor(rot_d / 15.0 + 0.5) * 0.25
+                v[46 + pi] = _clip(q_dist + q_rot, 0.0, 3.0)
         return v
 
     def _build_ego_grid(
@@ -538,7 +629,6 @@ class NativeObsBuilderV4:
         stations: List[Dict[str, Any]],
         sym_id: int,
     ) -> np.ndarray:
-        """Decode Unity live 9x9 PhysX ego terrain + overlay teammate/stations/fires + apply D4."""
         grid = np.zeros((EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
         ego_list = state.get("ego_grids") or []
         if self_idx < len(ego_list) and isinstance(ego_list[self_idx], dict):
@@ -561,7 +651,6 @@ class NativeObsBuilderV4:
                         grid[5, r, c] = _clip(float(tr[1]) / 4.0, -2.0, 2.0)
                         grid[6, r, c] = _clip(float(tr[2]) / 4.0, -2.0, 2.0)
         else:
-            # Fallback when no live ego_grid (e.g. offline unit test): mark center walkable
             grid[0, 4, 4] = 1.0
 
         def _world_to_rc(wx: float, wz: float) -> Tuple[int, int]:
@@ -569,7 +658,6 @@ class NativeObsBuilderV4:
             r = 4 - int(round((wz - sz) / 1.2))
             return r, c
 
-        # Overlay teammate, stations, items, fires in world frame BEFORE D4 transform
         players = state.get("players") or []
         mate_idx = 1 - self_idx if len(players) > 1 else -1
         if mate_idx >= 0:
@@ -598,6 +686,8 @@ class NativeObsBuilderV4:
     def _build_one(
         self,
         state: Dict[str, Any],
+        stations: List[Dict[str, Any]],
+        platforms: List[Dict[str, Any]],
         self_idx: int,
         prev_op: int,
         prev_changed: float,
@@ -624,8 +714,6 @@ class NativeObsBuilderV4:
         sx, sy, sz = float(p_self["pos"][0]), float(p_self["pos"][1]), float(p_self["pos"][2])
         SCALE = 10.0
 
-        stations_live = state.get("stations")
-        stations = stations_live if (stations_live is not None and len(stations_live) > 0) else self._fallback_stations
         ego_grid = self._build_ego_grid(state, self_idx, sx, sz, stations, sym_id)
 
         held_self = p_self.get("held")
@@ -638,7 +726,7 @@ class NativeObsBuilderV4:
         self_holding_utensil = False
         if self_holding and not self_holding_plate and not self_holding_ext:
             nm_h = str(held_self.get("name", "")).lower()
-            if "pot" in nm_h or "pan" in nm_h or "utensil" in nm_h or "mixer" in nm_h or "steamer" in nm_h:
+            if "pot" in nm_h or "pan" in nm_h or "utensil" in nm_h or "mixer" in nm_h or "steamer" in nm_h or "frier" in nm_h:
                 self_holding_utensil = True
 
         mate_idx = 1 - self_idx if len(players) > 1 else -1
@@ -667,7 +755,9 @@ class NativeObsBuilderV4:
             if can_throw:
                 amask[base + 2] = True
 
-        # 1. Self & Teammate tokens
+        # =====================================================================
+        # TIER 0: Self, Teammate, Active Orders (<=6), Live Fires
+        # =====================================================================
         for pi, kname in ((self_idx, "self"), (mate_idx, "teammate")):
             if pi < 0 or pi >= len(players):
                 continue
@@ -677,42 +767,42 @@ class NativeObsBuilderV4:
                 break
             ent[i, ENT_KIND_TO_IDX[kname]] = 1.0
             rx, rz = apply_d4_vec(float(pl["pos"][0]) - sx, float(pl["pos"][2]) - sz, sym_id)
-            ent[i, 15] = _clip(rx / SCALE, -2.5, 2.5)
-            ent[i, 16] = _clip(rz / SCALE, -2.5, 2.5)
-            ent[i, 17] = _clip((float(pl["pos"][1]) - sy) / 3.0, -1.5, 1.5)
-            ent[i, 18] = min(math.hypot(rx, rz) / SCALE, 3.0)
+            ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
+            ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
+            ent[i, 18] = _clip((float(pl["pos"][1]) - sy) / 3.0, -1.5, 1.5)
+            ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
             fwd = pl.get("fwd") or [0.0, 0.0, -1.0]
             fx, fz = apply_d4_vec(float(fwd[0]), float(fwd[2]), sym_id)
-            ent[i, 19] = fx
-            ent[i, 20] = fz
-            ent[i, 61] = 1.0 if pl.get("is_interacting") else 0.0
-            ent[i, 62] = 1.0 if pl.get("is_piloting") else 0.0
+            ent[i, 20] = fx
+            ent[i, 21] = fz
+            ent[i, 62] = 1.0 if pl.get("is_interacting") else 0.0
+            ent[i, 63] = 1.0 if pl.get("is_piloting") else 0.0
             held = pl.get("held")
             if held is not None:
-                ent[i, 51] = 1.0 if held.get("is_plate") else (-1.0 if "extinguisher" in str(held.get("name", "")).lower() else 0.5)
-                ent[i, 52] = 1.0 if ("dirty" in str(held.get("name", "")).lower()) else 0.0
-                ent[i, 53] = 1.0 if held.get("is_workable") else 0.0
-                ent[i, 59] = 1.0 if held.get("is_throwable") else 0.0
+                ent[i, 52] = 1.0 if held.get("is_plate") else (-1.0 if "extinguisher" in str(held.get("name", "")).lower() else 0.5)
+                ent[i, 53] = 1.0 if ("dirty" in str(held.get("name", "")).lower()) else 0.0
+                ent[i, 54] = 1.0 if held.get("is_workable") else 0.0
+                ent[i, 61] = 1.0 if held.get("is_throwable") else 0.0
                 on = held.get("order_node")
                 if on:
                     sl = self._slot_of(on)
                     if sl >= 0:
-                        ent[i, 27 + sl] = 1.0
+                        ent[i, 28 + sl] = 1.0
                 c_items, cooked, mixed, burned, cs = _flatten_assembled_contents(held.get("contents"))
                 for ing, ic, im, ib in c_items:
                     sl = self._slot_of(ing)
                     if sl >= 0:
-                        ent[i, 27 + sl] = min(ent[i, 27 + sl] + 1.0, 2.0)
+                        ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 2.0)
                         if ic:
-                            ent[i, 35 + sl] = 1.0
+                            ent[i, 36 + sl] = 1.0
                         if im:
-                            ent[i, 43 + sl] = 1.0
+                            ent[i, 44 + sl] = 1.0
                 if cs in COOK_STEP_TO_IDX:
-                    ent[i, 21 + COOK_STEP_TO_IDX[cs]] = 1.0
-                ent[i, 57] = 1.0 if (cooked or mixed) else 0.0
-                ent[i, 58] = 1.0 if burned else 0.0
+                    ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
+                ent[i, 58] = 1.0 if (cooked or mixed) else 0.0
+                if burned:
+                    ent[i, 53] = 1.0
 
-        # 2. Active Orders (structured per-IngSlot requirements!)
         orders = state.get("orders") or []
         for oi, od in enumerate(orders[:6]):
             i = add_tok(0)
@@ -721,27 +811,24 @@ class NativeObsBuilderV4:
             ent[i, ENT_KIND_TO_IDX["order"]] = 1.0
             rem = float(od.get("remaining", 60.0) or 60.0)
             life = max(float(od.get("lifetime", 100.0) or 100.0), 1.0)
-            ent[i, 58] = _clip(rem / life, 0.0, 1.5)
+            ent[i, 59] = _clip(rem / life, 0.0, 1.5)
             ent[i, 60] = (oi + 1) / 5.0
             rname = str(od.get("recipe") or "")
             reqs = self.recipe_specs.get(rname, [])
             for ing, steps in reqs:
                 sl = self._slot_of(ing)
                 if sl >= 0:
-                    ent[i, 27 + sl] = min(ent[i, 27 + sl] + 1.0, 3.0)
+                    ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
                     if ing in self.choppable_ings:
-                        ent[i, 35 + sl] = 1.0
-                    # Exact per-ingredient cook step encoding in [43..50]!
+                        ent[i, 36 + sl] = 1.0
                     if steps:
-                        # Primary cook step code in (1..6)/6; if 2-stage (e.g. Mixer+Oven), negative sign flags 2-stage!
                         last_st = steps[-1]
                         code = (COOK_STEP_TO_IDX.get(last_st, 0) + 1) / 6.0
-                        ent[i, 43 + sl] = -code if len(steps) >= 2 else code
+                        ent[i, 44 + sl] = -code if len(steps) >= 2 else code
                 for st_name in steps:
                     if st_name in COOK_STEP_TO_IDX:
-                        ent[i, 21 + COOK_STEP_TO_IDX[st_name]] = 1.0
+                        ent[i, 22 + COOK_STEP_TO_IDX[st_name]] = 1.0
 
-        # 3. Live Fires (targetable with WORK when holding fire extinguisher!)
         fire_positions: List[Tuple[float, float]] = []
         for fl in (state.get("fires") or []):
             pos = fl.get("pos")
@@ -754,18 +841,24 @@ class NativeObsBuilderV4:
                 break
             ent[i, ENT_KIND_TO_IDX["fire"]] = 1.0
             rx, rz = apply_d4_vec(float(pos[0]) - sx, float(pos[2]) - sz, sym_id)
-            ent[i, 15] = _clip(rx / SCALE, -2.5, 2.5)
-            ent[i, 16] = _clip(rz / SCALE, -2.5, 2.5)
-            ent[i, 17] = _clip((float(pos[1]) - sy) / 3.0, -1.5, 1.5)
-            ent[i, 18] = min(math.hypot(rx, rz) / SCALE, 3.0)
-            ent[i, 58] = float(fl.get("intensity", 1.0) or 1.0)
+            ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
+            ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
+            ent[i, 18] = _clip((float(pos[1]) - sy) / 3.0, -1.5, 1.5)
+            ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
+            ent[i, 59] = float(fl.get("intensity", 1.0) or 1.0)
             set_skill_mask(i, can_interact=False, can_work=self_holding_ext, can_throw=False)
 
-        # Pre-index chopping board positions & sink dirty counts for pure physical WORK masking
+        # Pre-index boards, cookers, sinks, and live item host stations (for 1-action-per-tile dedup!)
         board_positions: List[Tuple[float, float]] = []
+        cooker_positions: List[Tuple[float, float]] = []
         for st in stations:
-            if st.get("kind") == "chopping_board" and st.get("pos"):
-                board_positions.append((float(st["pos"][0]), float(st["pos"][2])))
+            pos = st.get("pos")
+            if not pos or len(pos) < 3:
+                continue
+            if st.get("kind") == "chopping_board":
+                board_positions.append((float(pos[0]), float(pos[2])))
+            elif st.get("kind") == "cooker_station":
+                cooker_positions.append((float(pos[0]), float(pos[2])))
 
         sink_by_xy: List[Tuple[float, float, int, float]] = []
         for sk in (state.get("sinks") or []):
@@ -775,12 +868,194 @@ class NativeObsBuilderV4:
                 prog = float(sk.get("cleaning_timer", 0.0) or 0.0) / max(float(sk.get("clean_plate_time", 2.5) or 2.5), 0.5)
                 sink_by_xy.append((float(pos[0]), float(pos[2]), pc, prog))
 
-        # Track workable items currently sitting on chopping boards
-        workable_on_board_xy: List[Tuple[float, float]] = []
+        # =====================================================================
+        # TIER 1A: Live Moving Platforms (`PilotMovement` / `PilotRotation`)
+        # =====================================================================
+        for pl in platforms:
+            pos = pl.get("pos")
+            if not pos or len(pos) < 3:
+                continue
+            i = add_tok(0)  # Pure observation token (not directly clickable; piloted via Terminal + RAW_MOVE!)
+            if i < 0:
+                break
+            ent[i, ENT_KIND_TO_IDX["platform"]] = 1.0
+            px, py, pz = float(pos[0]), float(pos[1]), float(pos[2])
+            rx, rz = apply_d4_vec(px - sx, pz - sz, sym_id)
+            ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
+            ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
+            ent[i, 18] = _clip((py - sy) / 3.0, -1.5, 1.5)
+            ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
+            ipos = pl.get("init_pos") or pos
+            dvx, dvz = apply_d4_vec(px - float(ipos[0]), pz - float(ipos[2]), sym_id)
+            ent[i, 20] = _clip(dvx / 5.0, -2.0, 2.0)
+            ent[i, 21] = _clip(dvz / 5.0, -2.0, 2.0)
+            ent[i, 62] = 1.0 if pl.get("is_rot") else 0.0
 
-        # 4. Live Dynamic Items (sorted by distance to self)
+        # =====================================================================
+        # TIER 2 (emitted BEFORE Tier 1B stations? NO — emit Tier 1B core stations FIRST so
+        # core stations can NEVER be evicted even if 40 items litter the floor! First pre-scan items
+        # to know exact `occupied_host_ids` & `unheld_item_xy` for 1-action-per-tile deduplication!)
+        # =====================================================================
         items = list(state.get("items") or [])
         items.sort(key=lambda it: math.hypot(float(it["pos"][0]) - sx, float(it["pos"][2]) - sz) if it.get("pos") else 999.0)
+
+        item_host_ids: set[int] = set()
+        unheld_item_xy: List[Tuple[float, float]] = []
+        workable_on_board_xy: List[Tuple[float, float]] = []
+        for it in items:
+            iid = int(it.get("id") or 0)
+            is_h = bool(it.get("is_held")) or (iid != 0 and (iid == held_id_self or iid == held_id_mate))
+            if is_h:
+                continue
+            hid = int(it.get("host_id") or 0)
+            if hid != 0:
+                item_host_ids.add(hid)
+            pos = it.get("pos")
+            if pos and len(pos) >= 3:
+                ix, iz = float(pos[0]), float(pos[2])
+                unheld_item_xy.append((ix, iz))
+                is_workable = bool(it.get("is_workable", False)) or (it.get("work_progress") is not None)
+                if is_workable and any(abs(ix - bx) < 0.75 and abs(iz - bz) < 0.75 for bx, bz in board_positions):
+                    workable_on_board_xy.append((ix, iz))
+
+        # Split stations into Core Functional (Tier 1B) vs Empty Plain Counters & Empty Conveyors (Tier 3)
+        core_st: List[Dict[str, Any]] = []
+        empty_counters: List[Tuple[float, Dict[str, Any]]] = []
+        empty_conveyors: List[Tuple[float, Dict[str, Any]]] = []
+
+        for st in stations:
+            pos = st.get("pos")
+            if not pos or len(pos) < 3:
+                continue
+            skind = str(st.get("kind") or "counter")
+            stx, stz = float(pos[0]), float(pos[2])
+            d_self = math.hypot(stx - sx, stz - sz)
+            if skind == "counter":
+                if not st.get("has_item", False):
+                    empty_counters.append((d_self, st))
+                # Occupied plain counter is already represented by its Tier-2 live item token!
+            elif skind == "conveyor":
+                if not st.get("has_item", False):
+                    empty_conveyors.append((d_self, st))
+                # Occupied conveyor tile is already represented by its Tier-2 live item token!
+            else:
+                core_st.append(st)
+
+        core_st.sort(key=lambda st: math.hypot(float(st["pos"][0]) - sx, float(st["pos"][2]) - sz))
+
+        def _emit_station(st: Dict[str, Any]) -> None:
+            pos = st["pos"]
+            sid = int(st.get("id") or 0)
+            i = add_tok(sid)
+            if i < 0:
+                return
+            skind = str(st.get("kind") or "counter")
+            kidx = ENT_KIND_TO_IDX.get(skind, ENT_KIND_TO_IDX["counter"])
+            ent[i, kidx] = 1.0
+            stx, sty, stz = float(pos[0]), float(pos[1]), float(pos[2])
+            rx, rz = apply_d4_vec(stx - sx, stz - sz, sym_id)
+            ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
+            ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
+            ent[i, 18] = _clip((sty - sy) / 3.0, -1.5, 1.5)
+            ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
+
+            nxt = st.get("exit_pos") or st.get("conv_next")
+            if nxt and len(nxt) >= 3:
+                cdx, cdz = apply_d4_vec(float(nxt[0]) - stx, float(nxt[2]) - stz, sym_id)
+                ent[i, 20] = _clip(cdx / SCALE, -2.0, 2.0)
+                ent[i, 21] = _clip(cdz / SCALE, -2.0, 2.0)
+
+            sp = st.get("spawns")
+            if sp:
+                sl = self._slot_of(sp)
+                if sl >= 0:
+                    ent[i, 28 + sl] = 1.0
+            ctype = canonical_cook_step(str(st.get("cooker_type") or ""))
+            if ctype in COOK_STEP_TO_IDX:
+                ent[i, 22 + COOK_STEP_TO_IDX[ctype]] = 1.0
+
+            has_item = bool(st.get("has_item", False))
+            ent[i, 53] = 1.0 if st.get("is_flammable") else 0.0
+            ent[i, 54] = 1.0 if st.get("choppable") else 0.0
+            ent[i, 58] = 1.0 if st.get("is_prep") else 0.0
+            ent[i, 60] = 1.0 if has_item else 0.0
+            ent[i, 61] = 1.0 if (st.get("is_drying") or st.get("is_terminal") or st.get("throwable") or st.get("is_cookable_prep")) else 0.0
+            ent[i, 62] = 1.0 if (st.get("is_portal") or st.get("is_switch")) else 0.0
+
+            sink_dirty_here = 0
+            if skind == "washing":
+                for skx, skz, pc, prog in sink_by_xy:
+                    if abs(skx - stx) < 0.85 and abs(skz - stz) < 0.85:
+                        sink_dirty_here = pc
+                        ent[i, 60] = min(pc / 4.0, 2.0)
+                        ent[i, 55] = _clip(prog, 0.0, 1.0)
+                        break
+
+            # Pure physical legality mask with ONE-ACTION-PER-OCCUPIED-TILE deduplication!
+            on_fire_here = any(abs(fx - stx) < 0.75 and abs(fz - stz) < 0.75 for fx, fz in fire_positions)
+            if on_fire_here:
+                can_int = False
+                can_wrk = self_holding_ext
+                can_thr = False
+            else:
+                item_owns_tile = has_item and (
+                    (sid in item_host_ids)
+                    or any(abs(ix - stx) < 0.65 and abs(iz - stz) < 0.65 for ix, iz in unheld_item_xy)
+                )
+                can_wrk = False
+                can_thr = False
+                if skind == "crate":
+                    can_int = False if item_owns_tile else ((not self_holding) or (not has_item))
+                elif skind == "serving":
+                    can_int = self_holding_plate and (not self_holding_dirty)
+                elif skind == "bin":
+                    can_int = self_holding
+                elif skind == "washing":
+                    can_int = self_holding_dirty
+                    can_wrk = (not self_holding) and (sink_dirty_here > 0)
+                elif skind == "plate_slot":
+                    can_int = False if item_owns_tile else ((not self_holding) and has_item)
+                elif skind == "chopping_board":
+                    if item_owns_tile:
+                        can_int = False
+                        can_wrk = False
+                    else:
+                        has_workable_here = any(abs(wx - stx) < 0.75 and abs(wz - stz) < 0.75 for wx, wz in workable_on_board_xy)
+                        can_int = self_holding or has_item
+                        can_wrk = (not self_holding) and has_workable_here
+                    can_thr = self_holding_throwable and (not has_item)
+                elif skind == "switch_portal":
+                    if st.get("is_portal"):
+                        if st.get("accepts_player", True):
+                            can_int = True
+                        else:
+                            can_int = self_holding
+                        can_thr = self_holding_throwable and bool(st.get("accepts_item", False))
+                    else:
+                        # Terminal / SwitchStation / Cannon: empty-handed INTERACT (USE button), never duplicate WORK!
+                        can_int = not self_holding
+                        can_thr = False
+                elif skind in ("counter", "conveyor", "cooker_station"):
+                    if item_owns_tile:
+                        can_int = False
+                    else:
+                        can_int = self_holding or has_item
+                    can_thr = self_holding_throwable and (not has_item)
+                else:
+                    can_int = self_holding or has_item
+
+            ent[i, 63] = 1.0 if (can_int or can_wrk) else 0.0
+            set_skill_mask(i, can_interact=can_int, can_work=can_wrk, can_throw=can_thr)
+
+        # =====================================================================
+        # TIER 1B: ALL Core Functional Stations (100% preserved, max ~26!)
+        # =====================================================================
+        for st in core_st:
+            _emit_station(st)
+
+        # =====================================================================
+        # TIER 2: ALL Live Dynamic Items (with exact `on_cooker` & full dedup ownership!)
+        # =====================================================================
         for it in items:
             pos = it.get("pos")
             if not pos or len(pos) < 3:
@@ -792,10 +1067,10 @@ class NativeObsBuilderV4:
             ent[i, ENT_KIND_TO_IDX["item"]] = 1.0
             ix, iy, iz = float(pos[0]), float(pos[1]), float(pos[2])
             rx, rz = apply_d4_vec(ix - sx, iz - sz, sym_id)
-            ent[i, 15] = _clip(rx / SCALE, -2.5, 2.5)
-            ent[i, 16] = _clip(rz / SCALE, -2.5, 2.5)
-            ent[i, 17] = _clip((iy - sy) / 3.0, -1.5, 1.5)
-            ent[i, 18] = min(math.hypot(rx, rz) / SCALE, 3.0)
+            ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
+            ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
+            ent[i, 18] = _clip((iy - sy) / 3.0, -1.5, 1.5)
+            ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
 
             kind = str(it.get("kind", ""))
             nm_l = str(it.get("name", "")).lower()
@@ -807,170 +1082,98 @@ class NativeObsBuilderV4:
             is_held_self = (iid != 0 and iid == held_id_self)
             is_held_mate = (iid != 0 and iid == held_id_mate)
             is_on_fire = bool(it.get("on_fire", False))
+            on_cooker = self._is_item_on_cooker(it, cooker_positions) if is_utensil else False
 
             on = it.get("order_node")
             cn = canonical_ingredient_name(str(on)) if on else ""
             is_finished_chop = (not is_plate) and (not is_utensil) and (not is_ext) and (not is_workable) and bool(cn) and (cn in self.choppable_ings or "chopped" in nm_l)
 
-            ent[i, 51] = 1.0 if is_plate else (0.5 if is_utensil else (-1.0 if is_ext else 0.0))
-            ent[i, 52] = 1.0 if (is_dirty or bool(it.get("is_burning", False))) else 0.0
-            ent[i, 53] = 1.0 if is_workable else 0.0
+            ent[i, 52] = 1.0 if is_plate else (0.5 if is_utensil else (-1.0 if is_ext else 0.0))
+            ent[i, 53] = 1.0 if (is_dirty or bool(it.get("is_burning", False))) else 0.0
+            ent[i, 54] = 1.0 if is_workable else 0.0
             wp = float(it.get("work_progress") or 0.0) if is_workable else (1.0 if is_finished_chop else 0.0)
-            ent[i, 54] = _clip(wp, 0.0, 1.0)
+            ent[i, 55] = _clip(wp, 0.0, 1.0)
             if "cook_time" in it:
                 ct = max(float(it.get("cook_time", 12.0) or 12.0), 1.0)
-                ent[i, 55] = _clip(float(it.get("cook_progress", 0.0) or 0.0) / ct, 0.0, 2.5)
+                ent[i, 56] = _clip(float(it.get("cook_progress", 0.0) or 0.0) / ct, 0.0, 2.5)
             if "mix_time" in it:
                 mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
-                ent[i, 56] = _clip(float(it.get("mix_progress", 0.0) or 0.0) / mt, 0.0, 2.5)
-            ent[i, 57] = 1.0 if (it.get("is_cooked") or it.get("is_mixed") or is_finished_chop) else 0.0
-            ent[i, 58] = float(it.get("fire_strength", 1.0) if is_on_fire else 0.0)
-            ent[i, 59] = 1.0 if (it.get("is_throwable") or it.get("is_cookable_prep")) else 0.0
-            ent[i, 60] = min(float(it.get("plate_count", 1) or 1) / 4.0, 2.0)
-            ent[i, 61] = 1.0 if is_held_self else 0.0
-            ent[i, 62] = 1.0 if is_held_mate else 0.0
+                ent[i, 57] = _clip(float(it.get("mix_progress", 0.0) or 0.0) / mt, 0.0, 2.5)
+            ent[i, 58] = 1.0 if (it.get("is_cooked") or it.get("is_mixed") or is_finished_chop) else 0.0
+            ent[i, 59] = float(it.get("fire_strength", 1.0) if is_on_fire else 0.0)
+            # CRITICAL v4.1 PHYSICAL FEATURE: ent[60] = exact `on_cooker` for utensils/cookables, or plate_count for plates!
+            ent[i, 60] = (1.0 if on_cooker else 0.0) if is_utensil else (min(float(it.get("plate_count", 1) or 1) / 4.0, 2.0) if is_plate else 0.0)
+            ent[i, 61] = 1.0 if (it.get("is_throwable") or it.get("is_cookable_prep")) else 0.0
+            ent[i, 62] = 1.0 if is_held_self else 0.0
+            ent[i, 63] = 1.0 if is_held_mate else 0.0
 
             raw_cs = it.get("cook_step") or it.get("cook_station_type")
             if raw_cs:
                 cs = canonical_cook_step(str(raw_cs))
                 if cs in COOK_STEP_TO_IDX:
-                    ent[i, 21 + COOK_STEP_TO_IDX[cs]] = 1.0
+                    ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
             if "mix_time" in it:
-                ent[i, 21 + COOK_STEP_TO_IDX["Mixer"]] = 1.0
+                ent[i, 22 + COOK_STEP_TO_IDX["Mixer"]] = 1.0
 
             if cn:
                 sl = self._slot_of(cn)
                 if sl >= 0:
-                    ent[i, 27 + sl] = 1.0
+                    ent[i, 28 + sl] = 1.0
             if it.get("contents"):
                 c_items, cooked, mixed, burned, cs2 = _flatten_assembled_contents(it.get("contents"))
                 for ing, ic, im, ib in c_items:
                     sl = self._slot_of(ing)
                     if sl >= 0:
-                        ent[i, 27 + sl] = min(ent[i, 27 + sl] + 1.0, 3.0)
+                        ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
                         if ic:
-                            ent[i, 35 + sl] = 1.0
+                            ent[i, 36 + sl] = 1.0
                         if im:
-                            ent[i, 43 + sl] = 1.0
+                            ent[i, 44 + sl] = 1.0
                 if cs2 in COOK_STEP_TO_IDX:
-                    ent[i, 21 + COOK_STEP_TO_IDX[cs2]] = 1.0
+                    ent[i, 22 + COOK_STEP_TO_IDX[cs2]] = 1.0
                 if cooked or mixed:
-                    ent[i, 57] = 1.0
+                    ent[i, 58] = 1.0
                 if burned:
-                    ent[i, 52] = 1.0
+                    ent[i, 53] = 1.0
 
             # Pure physical legality mask for item token
-            on_board = is_workable and (not is_held_self) and (not is_held_mate) and any(
-                abs(ix - bx) < 0.75 and abs(iz - bz) < 0.75 for bx, bz in board_positions
+            on_board = is_workable and (not is_held_self) and (not is_held_mate) and (
+                str(it.get("host_kind") or "") == "chopping_board"
+                or any(abs(ix - bx) < 0.75 and abs(iz - bz) < 0.75 for bx, bz in board_positions)
             )
-            if on_board:
-                workable_on_board_xy.append((ix, iz))
-
             if not is_held_self and not is_held_mate:
-                # Can interact unless burning OR mid-chop (physical OC2 rule: mid-chop can't be picked up)
                 mid_chop = is_workable and (0.01 < wp < 0.99)
                 can_int = (not is_on_fire) and (not mid_chop)
                 can_wrk = (on_board and not self_holding and not is_on_fire) or (is_on_fire and self_holding_ext)
-                can_thr = self_holding_throwable and (not is_on_fire) and (is_plate or is_utensil)
-                ent[i, 63] = 1.0 if (can_int or can_wrk) else 0.0
+                can_thr = self_holding_throwable and (not is_on_fire) and (is_plate or is_utensil or on_board)
                 set_skill_mask(i, can_interact=can_int, can_work=can_wrk, can_throw=can_thr)
 
-        # 5. Live Dynamic Stations (functional stations first, then nearest empty plain counters!)
-        func_st = [s for s in stations if s.get("kind") != "counter"]
-        plain_st = [s for s in stations if s.get("kind") == "counter"]
-        func_st.sort(key=lambda st: math.hypot(float(st["pos"][0]) - sx, float(st["pos"][2]) - sz))
-        plain_st.sort(key=lambda st: math.hypot(float(st["pos"][0]) - sx, float(st["pos"][2]) - sz))
-
-        for st in func_st + plain_st:
-            pos = st.get("pos")
-            if not pos or len(pos) < 3:
-                continue
-            sid = int(st.get("id") or 0)
-            i = add_tok(sid)
-            if i < 0:
-                break
-            skind = str(st.get("kind") or "counter")
-            kidx = ENT_KIND_TO_IDX.get(skind, ENT_KIND_TO_IDX["counter"])
-            ent[i, kidx] = 1.0
-            stx, sty, stz = float(pos[0]), float(pos[1]), float(pos[2])
-            rx, rz = apply_d4_vec(stx - sx, stz - sz, sym_id)
-            ent[i, 15] = _clip(rx / SCALE, -2.5, 2.5)
-            ent[i, 16] = _clip(rz / SCALE, -2.5, 2.5)
-            ent[i, 17] = _clip((sty - sy) / 3.0, -1.5, 1.5)
-            ent[i, 18] = min(math.hypot(rx, rz) / SCALE, 3.0)
-
-            nxt = st.get("exit_pos") or st.get("conv_next")
-            if nxt and len(nxt) >= 3:
-                cdx, cdz = apply_d4_vec(float(nxt[0]) - stx, float(nxt[2]) - stz, sym_id)
-                ent[i, 19] = _clip(cdx / SCALE, -2.0, 2.0)
-                ent[i, 20] = _clip(cdz / SCALE, -2.0, 2.0)
-
-            sp = st.get("spawns")
-            if sp:
-                sl = self._slot_of(sp)
-                if sl >= 0:
-                    ent[i, 27 + sl] = 1.0
-            ctype = canonical_cook_step(str(st.get("cooker_type") or ""))
-            if ctype in COOK_STEP_TO_IDX:
-                ent[i, 21 + COOK_STEP_TO_IDX[ctype]] = 1.0
-
-            has_item = bool(st.get("has_item", False))
-            ent[i, 52] = 1.0 if st.get("is_flammable") else 0.0
-            ent[i, 53] = 1.0 if st.get("choppable") else 0.0
-            ent[i, 57] = 1.0 if st.get("is_prep") else 0.0
-            ent[i, 59] = 1.0 if (has_item or st.get("throwable") or st.get("is_cookable_prep")) else 0.0
-            ent[i, 62] = 1.0 if st.get("is_drying") else 0.0
-
-            sink_dirty_here = 0
-            if skind == "washing":
-                for skx, skz, pc, prog in sink_by_xy:
-                    if abs(skx - stx) < 0.85 and abs(skz - stz) < 0.85:
-                        sink_dirty_here = pc
-                        ent[i, 60] = min(pc / 4.0, 2.0)
-                        ent[i, 54] = _clip(prog, 0.0, 1.0)
+        # =====================================================================
+        # TIER 3: Pure-Spatial Nearest-K Empty Plain Counters & Empty Conveyors
+        # =====================================================================
+        empty_counters.sort(key=lambda x: x[0])
+        chosen_counters = [x[1] for x in empty_counters[:MAX_EMPTY_COUNTERS]]
+        if self_holding_throwable and len(empty_counters) > MAX_EMPTY_COUNTERS:
+            # Also expose up to 2 mid-range empty counters (2.0..4.6m) for cross-chasm throwing!
+            chosen_ids = {int(c.get("id") or 0) for c in chosen_counters}
+            added_thr = 0
+            for d_c, c in empty_counters[MAX_EMPTY_COUNTERS:]:
+                if 2.0 <= d_c <= 4.6 and int(c.get("id") or 0) not in chosen_ids:
+                    chosen_counters.append(c)
+                    chosen_ids.add(int(c.get("id") or 0))
+                    added_thr += 1
+                    if added_thr >= MAX_THROW_COUNTERS:
                         break
+        for st in chosen_counters:
+            _emit_station(st)
 
-            # Pure physical legality mask for station token (ZERO recipe/order rules!)
-            on_fire_here = any(abs(fx - stx) < 0.75 and abs(fz - stz) < 0.75 for fx, fz in fire_positions)
-            if on_fire_here:
-                can_int = False
-                can_wrk = self_holding_ext
-                can_thr = False
-            else:
-                if skind == "crate":
-                    can_int = (not self_holding) or (not has_item)
-                    can_wrk = False
-                elif skind == "serving":
-                    can_int = self_holding_plate and (not self_holding_dirty)
-                    can_wrk = False
-                elif skind == "bin":
-                    can_int = self_holding
-                    can_wrk = False
-                elif skind == "washing":
-                    can_int = self_holding_dirty
-                    can_wrk = (not self_holding) and (sink_dirty_here > 0)
-                elif skind == "plate_slot":
-                    can_int = (not self_holding) and has_item
-                    can_wrk = False
-                elif skind == "chopping_board":
-                    has_workable_here = any(abs(wx - stx) < 0.75 and abs(wz - stz) < 0.75 for wx, wz in workable_on_board_xy)
-                    can_int = self_holding or has_item
-                    can_wrk = (not self_holding) and has_workable_here
-                elif skind == "switch_portal":
-                    can_int = True
-                    can_wrk = not self_holding
-                elif skind == "counter":
-                    can_int = self_holding or has_item
-                    can_wrk = False
-                else:  # cooker_station, conveyor
-                    can_int = self_holding or has_item
-                    can_wrk = False
-                can_thr = self_holding_throwable and (skind in ("counter", "chopping_board", "cooker_station", "conveyor", "switch_portal"))
+        empty_conveyors.sort(key=lambda x: x[0])
+        for _, st in empty_conveyors[:MAX_EMPTY_CONVEYORS]:
+            _emit_station(st)
 
-            ent[i, 63] = 1.0 if (can_int or can_wrk) else 0.0
-            set_skill_mask(i, can_interact=can_int, can_work=can_wrk, can_throw=can_thr)
-
-        # 6. Global + RL^2 vector (D_GLOB = 32)
+        # =====================================================================
+        # Global + RL^2 Vector (D_GLOB = 32)
+        # =====================================================================
         g = np.zeros(D_GLOB, dtype=np.float32)
         rnd = state.get("round") or {}
         t_rem = float(rnd.get("time_remaining", self.time_limit) or self.time_limit)
@@ -993,8 +1196,7 @@ class NativeObsBuilderV4:
         g[14] = float(prev_changed)
         op_clamped = max(0, min(int(prev_op), 4))
         g[15 + op_clamped] = 1.0
-        g[20] = 1.0 if prev_changed < 0.5 else 0.0  # explicit stalled/no-op indicator for RL^2!
-        # Self held IngSlots in [21..28]
+        g[20] = 1.0 if prev_changed < 0.5 else 0.0
         if held_self is not None:
             on = held_self.get("order_node")
             if on:
@@ -1021,7 +1223,7 @@ class NativeObsBuilderV4:
         )
 
 
-# Backward-compatible aliases so legacy imports don't silently crash
+# Backward-compatible aliases
 NativeObs = NativeObsV4
 NativeObsBuilder = NativeObsBuilderV4
 NATIVE_ACTIONS = MAX_ACTIONS
