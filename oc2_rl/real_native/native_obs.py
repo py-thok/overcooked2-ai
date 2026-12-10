@@ -455,10 +455,16 @@ class NativeObsBuilderV4:
         stations: List[Dict[str, Any]],
         platforms: List[Dict[str, Any]],
     ) -> np.ndarray:
-        """48-Dim Pure D4-Invariant, Clock-Free, Noisy-TV-Free Kitchen Transformation Fingerprint (v4.1).
+        """48-Dim Pure D4-Invariant, Clock-Free, Zero-Noisy-TV Kitchen Transformation Fingerprint (v4.2).
+
+        Strictly immune to fire-extinguisher holding, raw-crate counter-littering, empty-plate shuffling,
+        and terminal-toggle jiggling! Every non-zero transition corresponds to a genuine physical kitchen
+        milestone (chopping, on-cooker cooking/mixing, plating, cooked-in-plate, washing, firefighting,
+        delivering, or coarse 1.0m platform displacement).
 
         Layout (48 dims):
-          [0..5]   : P0 & P1 held identity + container fill + interacting/piloting (NO chef x,z coords!)
+          [0..5]   : carrying cooked/plated dish, carrying >=2-ing plate, actively chopping/washing,
+                     carrying extinguisher DURING active fire, reserved [4..5]=0
           [6..13]  : per-IngSlot chopped ingredient count
           [14..21] : per-IngSlot actively cooking/mixing ON COOKER (or finished cooked/mixed) count
           [22..29] : per-IngSlot clean-plated ingredient count
@@ -466,25 +472,40 @@ class NativeObsBuilderV4:
           [32..35] : ON-COOKER utensil contents, ON-COOKER cook_prog, ON-COOKER mix_prog, cooked/mixed utensils
           [36..39] : plated total ings, plates_1, plates_2 (>=2 ings), plates_3p (>=3 ings)
           [40..43] : dirty plates (incl. sink), wash progress, active fires + burning, deliveries (NO score/orders!)
-          [44..45] : multi-ingredient pots (len>=2 on cooker/cooked), total items count
-          [46..47] : quantized D4-invariant platform displacement / rotation (up to 2 platforms)
+          [44..45] : multi-ingredient pots (len>=2 on cooker/cooked), cooked/mixed ingredients inside clean plates
+          [46..47] : coarse 1.0m D4-invariant platform displacement / 30-deg rotation (up to 2 platforms)
         """
         v = np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32)
         players = state.get("players") or []
+        fires = state.get("fires") or []
+        n_held_cooked_or_plated = 0
+        n_held_pl2 = 0
+        any_work_interacting = False
+        any_ext_on_fire = False
         for pi in range(min(2, len(players))):
             pl = players[pi]
+            if pl.get("is_interacting"):
+                any_work_interacting = True
             held = pl.get("held")
-            base = pi * 3
             if held is not None:
-                v[base + 0] = 1.0
                 nm_l = str(held.get("name", "")).lower()
                 is_pl = bool(held.get("is_plate")) or ("plate" in nm_l)
+                is_dirty_h = "dirty" in nm_l
                 is_ext = "extinguisher" in nm_l
-                v[base + 1] = 1.0 if is_pl else (-1.0 if is_ext else 0.5)
+                if is_ext and len(fires) > 0:
+                    any_ext_on_fire = True
                 cnts = held.get("contents") or []
-                v[base + 2] = min(len(cnts) / 4.0, 1.0)
-            if pl.get("is_interacting") or pl.get("is_piloting"):
-                v[base + 2] = min(v[base + 2] + 0.5, 1.5)
+                c_items_h, h_cooked, h_mixed, h_burned, _ = _flatten_assembled_contents(cnts)
+                if is_pl and not is_dirty_h and len(c_items_h) >= 1:
+                    n_held_cooked_or_plated += 1
+                    if len(c_items_h) >= 2:
+                        n_held_pl2 += 1
+                elif (not is_pl) and (h_cooked or h_mixed) and not h_burned:
+                    n_held_cooked_or_plated += 1
+        v[0] = min(n_held_cooked_or_plated / 2.0, 1.0)
+        v[1] = min(n_held_pl2 / 2.0, 1.0)
+        v[2] = 1.0 if any_work_interacting else 0.0
+        v[3] = 1.0 if any_ext_on_fire else 0.0
 
         board_xy = [
             (float(s["pos"][0]), float(s["pos"][2]))
@@ -505,6 +526,7 @@ class NativeObsBuilderV4:
         cook_prog_sum = 0.0
         mix_prog_sum = 0.0
         n_plated_ings = 0
+        n_plated_cooked_ings = 0
         n_plates_1 = 0
         n_plates_2 = 0
         n_plates_3p = 0
@@ -530,7 +552,9 @@ class NativeObsBuilderV4:
                     n_plates_2 += 1
                 elif nc >= 3:
                     n_plates_3p += 1
-                for ing, _, _, _ in c_items:
+                for ing, ic, im, ib in c_items:
+                    if (ic or im) and not ib:
+                        n_plated_cooked_ings += 1
                     sl = self._slot_of(ing)
                     if sl >= 0:
                         v[22 + sl] = min(v[22 + sl] + 0.5, 1.5)
@@ -554,10 +578,10 @@ class NativeObsBuilderV4:
                 if active_cook:
                     cp = float(it.get("cook_progress", 0.0) or 0.0)
                     ct = max(float(it.get("cook_time", 12.0) or 12.0), 1.0)
-                    cook_prog_sum += min(cp / ct, 2.0)
+                    cook_prog_sum += math.floor(min(max(cp, 0.0) / ct, 2.0) * 4.0) * 0.25
                     mp = float(it.get("mix_progress", 0.0) or 0.0)
                     mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
-                    mix_prog_sum += min(mp / mt, 2.0)
+                    mix_prog_sum += math.floor(min(max(mp, 0.0) / mt, 2.0) * 4.0) * 0.25
                 if it.get("is_burning") or it.get("on_fire"):
                     n_burning += 1
             else:
@@ -568,7 +592,7 @@ class NativeObsBuilderV4:
                 cn = canonical_ingredient_name(str(on)) if on else ""
                 if is_workable:
                     wp = float(it.get("work_progress") or 0.0)
-                    work_prog_sum += wp
+                    work_prog_sum += math.floor(min(max(wp, 0.0), 1.0) * 8.0) * 0.125
                     pos = it.get("pos")
                     if not it.get("is_held") and pos and len(pos) >= 3:
                         ix, iz = float(pos[0]), float(pos[2])
@@ -583,10 +607,11 @@ class NativeObsBuilderV4:
         sinks = state.get("sinks") or []
         sink_dirty = sum(int(sk.get("plate_count", 0) or 0) for sk in sinks)
         sink_clean_prog = sum(
-            float(sk.get("cleaning_timer", 0.0) or 0.0) / max(float(sk.get("clean_plate_time", 2.5) or 2.5), 0.5)
+            math.floor(
+                min(max(float(sk.get("cleaning_timer", 0.0) or 0.0), 0.0) / max(float(sk.get("clean_plate_time", 2.5) or 2.5), 0.5), 1.0) * 4.0
+            ) * 0.25
             for sk in sinks
         )
-        fires = state.get("fires") or []
         rnd = state.get("round") or {}
 
         v[30] = min(n_raw_on_board / 4.0, 2.0)
@@ -604,19 +629,19 @@ class NativeObsBuilderV4:
         v[42] = min((len(fires) + n_burning) / 6.0, 2.0)
         v[43] = min(float(rnd.get("deliveries", 0) or 0) / 10.0, 3.0)
         v[44] = min(n_pots_multi / 3.0, 2.0)
-        v[45] = min(len(items) / 16.0, 2.0)
+        v[45] = min(n_plated_cooked_ings / 4.0, 2.0)
 
-        # [46..47]: Quantized 100% D4-invariant platform displacement from initial pose!
+        # [46..47]: Coarse 1.0m D4-invariant platform displacement (zero reward for 0.16s jiggle!)
         if platforms:
             sorted_p = sorted(platforms, key=lambda p: int(p.get("id") or 0))
             for pi, pl in enumerate(sorted_p[:2]):
                 pos = pl.get("pos") or [0.0, 0.0, 0.0]
                 ipos = pl.get("init_pos") or pos
                 dist = math.hypot(float(pos[0]) - float(ipos[0]), float(pos[2]) - float(ipos[2]))
-                q_dist = math.floor(dist / 0.4 + 0.5) * 0.4 / 4.0
+                q_dist = math.floor(dist / 1.0 + 0.5) * 1.0 / 4.0
                 rot_d = abs(float(pl.get("rot_y", 0.0) or 0.0) - float(pl.get("init_rot_y", 0.0) or 0.0))
                 rot_d = min(rot_d % 360.0, 360.0 - (rot_d % 360.0))
-                q_rot = math.floor(rot_d / 15.0 + 0.5) * 0.25
+                q_rot = math.floor(rot_d / 30.0 + 0.5) * 0.5
                 v[46 + pi] = _clip(q_dist + q_rot, 0.0, 3.0)
         return v
 

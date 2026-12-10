@@ -397,7 +397,9 @@ class NativeRealMAPPOAgent(nn.Module):
             h_in,
         )
         safe_mask = action_mask.clone()
-        safe_mask[:, MAX_ENT * NUM_ENTITY_SKILLS] = True  # WAIT always safe
+        empty_rows = ~safe_mask.any(dim=-1)
+        if empty_rows.any():
+            safe_mask[empty_rows, MAX_ENT * NUM_ENTITY_SKILLS] = True  # WAIT fallback ONLY if mask is empty!
         logits = logits.squeeze(1).masked_fill(~safe_mask, -1e9)
         dist = torch.distributions.Categorical(logits=logits)
         acts = logits.argmax(dim=-1) if deterministic else dist.sample()

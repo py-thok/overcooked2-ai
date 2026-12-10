@@ -407,11 +407,18 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 buf.final_v_int[t].fill(0.0)
 
                 # Gather PRE-RESET terminal curiosity states (ZERO cross-episode/cross-level spike!)
+                # Pure discrete-milestone gating: r_int fires ONLY on genuine kitchen state change
+                # ||term_cs - cur_cs|| > 1e-3 (step-rate invariant, zero idle/stalled/spam exploit!)
                 term_cs = np.stack([inf["terminal_curiosity_state"] for inf in infos], axis=0)
+                delta_cs = np.linalg.norm(term_cs - buf.curiosity_state[t], axis=-1)
+                chg_cs = (delta_cs > 1e-3).astype(np.float32)
                 with torch.no_grad():
                     r_rnd = rnd.compute_intrinsic(torch.as_tensor(term_cs, device=device)).cpu().numpy()
-                r_ep = ep_nov.score_and_add(term_cs)
-                buf.r_int[t] = np.clip(r_ep * r_rnd, 0.0, 5.0)
+                r_ep = np.zeros(E, dtype=np.float32)
+                for idx_e in range(E):
+                    if chg_cs[idx_e] > 0.5:
+                        r_ep[idx_e] = ep_nov.score_and_add_one(idx_e, term_cs[idx_e])
+                buf.r_int[t] = np.clip(r_ep * r_rnd * chg_cs, 0.0, 5.0)
 
                 # Exact truncated bootstrapping using PRE-RESET final_obs!
                 trunc_idxs = [
@@ -587,18 +594,22 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
                         safe_am = mb_am.clone()
-                        safe_am[:, :, MAX_ENT * 3] = True
+                        empty_am = ~safe_am.any(dim=-1)
+                        if empty_am.any():
+                            safe_am[empty_am, MAX_ENT * 3] = True
                         logits = logits.masked_fill(~safe_am, -1e9)
                         dist = torch.distributions.Categorical(logits=logits)
                         new_lp = dist.log_prob(mb_act)
-                        ent_val = dist.entropy().mean()
+                        dec_mask = (safe_am.sum(dim=-1) > 1).float()
+                        dec_denom = dec_mask.sum().clamp_min(1.0)
+                        ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
 
                         log_ratio = new_lp - mb_old_lp
                         ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
-                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                        approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
                         surr1 = ratio * mb_adv
                         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                        pg_loss = -torch.min(surr1, surr2).mean()
+                        pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
 
                         ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
                         ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
@@ -645,7 +656,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
             # Cooking funnel diagnostics straight from clean curiosity_state!
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
-            held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
+            held_pct = 100.0 * float(np.mean(cs_flat[:, 0] > 0.25))
             chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
             pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
             plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
@@ -928,7 +939,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             return
         d = scene_win.get(sc)
         if d is None:
-            d = {"trajs": 0.0, "steps": 0.0, "cook_steps": 0.0, "pl2_steps": 0.0, "plat_steps": 0.0,
+            d = {"trajs": 0.0, "steps": 0.0, "cook_steps": 0.0, "done_pot_steps": 0.0,
+                 "cpl_steps": 0.0, "pl2_steps": 0.0, "pl3_steps": 0.0, "plat_steps": 0.0,
                  "stalled": 0.0, "moving": 0.0, "falls": 0.0, "dt_sum": 0.0,
                  "ep_cnt": 0.0, "deliv_sum": 0.0, "beta_sum": 0.0}
             scene_win[sc] = d
@@ -1069,12 +1081,17 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 pool.release_slot(sl)
 
             # 3. Exact per-env ordered RND x NGU intrinsic rewards!
+            #    Gate strictly on genuine discrete-milestone kitchen transformation ||z_after - z_before|| > 1e-3:
+            #    step-rate invariant (zero 0.16s spam inflation, zero idle/extinguisher/counter-shuffle novelty,
+            #    and prevents 128-slot episodic ring buffer flush!).
+            delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
+            changed_mask = (delta_cs > 1e-3).astype(np.float32)
             with torch.no_grad():
                 r_rnd_flat = rnd.compute_intrinsic(
                     torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
                 ).cpu().numpy()
             r_rnd = r_rnd_flat.reshape(T, B_TRAJ)
-            r_ep = np.empty((T, B_TRAJ), dtype=np.float32)
+            r_ep = np.zeros((T, B_TRAJ), dtype=np.float32)
             done_arr = np.logical_or(buf.terminated, buf.truncated)
             for b, item in enumerate(collected):
                 gid = int(item["env_id"])
@@ -1082,12 +1099,13 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     ep_nov.score_and_add_one(gid, buf.curiosity_state[0, b])
                     seeded_envs.add(gid)
                 for t in range(T):
-                    r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
+                    if changed_mask[t, b] > 0.5:
+                        r_ep[t, b] = ep_nov.score_and_add_one(gid, term_cs_buf[t, b])
                     if done_arr[t, b]:
                         ep_nov.reset_env(gid)
                         nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
                         ep_nov.score_and_add_one(gid, nxt_cs)
-            buf.r_int = np.clip(r_ep * r_rnd, 0.0, 5.0)
+            buf.r_int = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
 
             # 4. Exact Critic bootstrap values (last_obs + truncated final_obs)
             agent.eval()
@@ -1141,8 +1159,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             if has_any_ext:
                 agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
+            rnd_train_arr = term_cs_buf[changed_mask > 0.5]
+            if rnd_train_arr.shape[0] < 32:
+                rnd_train_arr = term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM)
             rnd_loss = rnd.update_predictor(
-                torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
+                torch.as_tensor(rnd_train_arr, device=device),
                 update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
             )
 
@@ -1170,7 +1191,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 _acc_scene(sc_b, "trajs", 1.0)
                 _acc_scene(sc_b, "steps", float(T))
                 _acc_scene(sc_b, "cook_steps", float(np.sum(cs_b[:, 32] > 0.01)))
+                _acc_scene(sc_b, "done_pot_steps", float(np.sum(cs_b[:, 35] > 0.01)))
+                _acc_scene(sc_b, "cpl_steps", float(np.sum(cs_b[:, 45] > 0.01)))
                 _acc_scene(sc_b, "pl2_steps", float(np.sum((cs_b[:, 38] > 0.01) | (cs_b[:, 39] > 0.01))))
+                _acc_scene(sc_b, "pl3_steps", float(np.sum(cs_b[:, 39] > 0.01)))
                 _acc_scene(sc_b, "plat_steps", float(np.sum((cs_b[:, 46] > 0.01) | (cs_b[:, 47] > 0.01))))
                 _acc_scene(sc_b, "stalled", float(item.get("stalled", 0)))
                 _acc_scene(sc_b, "moving", float(item.get("moving", 0)))
@@ -1236,18 +1260,22 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
                         safe_am = mb_am.clone()
-                        safe_am[:, :, MAX_ENT * 3] = True
+                        empty_am = ~safe_am.any(dim=-1)
+                        if empty_am.any():
+                            safe_am[empty_am, MAX_ENT * 3] = True
                         logits = logits.masked_fill(~safe_am, -1e9)
                         dist = torch.distributions.Categorical(logits=logits)
                         new_lp = dist.log_prob(mb_act)
-                        ent_val = dist.entropy().mean()
+                        dec_mask = (safe_am.sum(dim=-1) > 1).float()
+                        dec_denom = dec_mask.sum().clamp_min(1.0)
+                        ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
 
                         log_ratio = new_lp - mb_old_lp
                         ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
-                        approx_kl = ((ratio - 1.0) - log_ratio).mean()
+                        approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
                         surr1 = ratio * mb_adv
                         surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                        pg_loss = -torch.min(surr1, surr2).mean()
+                        pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
 
                         ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
                         ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
@@ -1305,7 +1333,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 archive_pool.submit(_save_archive_atomic, shard_path, payload)
 
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
-            held_pct = 100.0 * float(np.mean((cs_flat[:, 0] > 0.5) | (cs_flat[:, 3] > 0.5)))
+            held_pct = 100.0 * float(np.mean(cs_flat[:, 0] > 0.25))
             chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
             pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
             plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
@@ -1383,10 +1411,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     print(
                         f"    {sc_k:20s} | samp={100.0*d['trajs']/tot_tr:4.1f}% ema={ema_v:6.1f} "
                         f"del={d['deliv_sum']/ep_n:4.1f}({int(d['ep_cnt']):3d}ep) | "
-                        f"hobPot={100.0*d['cook_steps']/st_n:4.1f}% pl2={100.0*d['pl2_steps']/st_n:4.1f}% "
-                        f"plat={100.0*d['plat_steps']/st_n:4.1f}% | "
-                        f"stl={100.0*d['stalled']/(2.0*st_n):4.1f}% mov={100.0*d['moving']/(2.0*st_n):4.1f}% "
-                        f"fall={int(d['falls']):3d} dt={d['dt_sum']/st_n:.2f}s b_int={d['beta_sum']/tr_n:.2f}",
+                        f"hobPot={100.0*d['cook_steps']/st_n:4.1f}% ckd={100.0*d['done_pot_steps']/st_n:4.1f}% "
+                        f"cPl={100.0*d['cpl_steps']/st_n:4.1f}% pl2={100.0*d['pl2_steps']/st_n:4.1f}% "
+                        f"pl3={100.0*d['pl3_steps']/st_n:4.1f}% plat={100.0*d['plat_steps']/st_n:4.1f}% | "
+                        f"stl={100.0*d['stalled']/(2.0*st_n):4.1f}% fall={int(d['falls']):3d} "
+                        f"dt={d['dt_sum']/st_n:.2f}s b_int={d['beta_sum']/tr_n:.2f}",
                         flush=True,
                     )
                 _reset_scene_win()

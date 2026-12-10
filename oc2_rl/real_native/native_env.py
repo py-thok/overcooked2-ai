@@ -17,6 +17,7 @@ Key v4 upgrades:
 from __future__ import annotations
 
 import concurrent.futures
+import math
 import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
@@ -40,11 +41,50 @@ from oc2_rl.real_native.native_obs import (
     MAX_ACTIONS,
     MAX_ENT,
     NATIVE_CURIOSITY_DIM,
+    NUM_ENTITY_SKILLS,
+    OP_INTERACT,
+    OP_THROW_AT,
     OP_WAIT,
+    OP_WORK,
     NativeObsBuilderV4,
     NativeObsV4,
     decode_skill_action,
 )
+
+
+def apply_chef_commitment_mask(
+    obs: NativeObsV4,
+    op: int,
+    tid: int,
+    status: str,
+    commit_dt: float,
+    stall_dt: float,
+    max_commit_dt: float = 3.6,
+    max_stall_dt: float = 0.50,
+) -> bool:
+    """Lock `obs.action_mask` to a single 1-hot continuing action when chef is mid-execution.
+
+    Returns True iff commitment remains active (mask was locked to 1-hot `(op, tid)`).
+    100% on-policy exact Semi-MDP option execution: `logp = 0`, `entropy = 0`, zero credit
+    corruption, and teammate fast actions (0.16s) can NEVER interrupt long walks or chops!
+    """
+    if status not in ("moving", "working"):
+        return False
+    if op not in (OP_INTERACT, OP_WORK, OP_THROW_AT) or tid == 0:
+        return False
+    if commit_dt >= max_commit_dt or stall_dt >= max_stall_dt:
+        return False
+    sk_off = 0 if op == OP_INTERACT else (1 if op == OP_WORK else 2)
+    matches = np.where(obs.entity_ids == int(tid))[0]
+    if matches.size == 0:
+        return False
+    slot_idx = int(matches[0])
+    act_idx = slot_idx * NUM_ENTITY_SKILLS + sk_off
+    if not (0 <= act_idx < MAX_ACTIONS) or not bool(obs.action_mask[act_idx]):
+        return False
+    obs.action_mask[:] = False
+    obs.action_mask[act_idx] = True
+    return True
 
 ALL_44_REAL_SCENES: List[str] = [
     # Tier 0: World 1 (Sashimi, Sushi, Dynamic Earthquake, Balloon Pasta)
@@ -230,6 +270,9 @@ class OC2NativeRealEnv:
         fake_nprocs: int = 2,
         first_ep_max_steps: Optional[int] = None,
         ep_jitter_steps: int = 0,
+        commit_skills: bool = True,
+        max_commit_dt: float = 3.6,
+        commit_stall_dt: float = 0.50,
         seed: int = 0,
     ):
         self.game_dir = os.path.abspath(game_dir)
@@ -248,6 +291,9 @@ class OC2NativeRealEnv:
         self.watchdog_sec = float(watchdog_sec)
         self.cpu_core = cpu_core
         self.fake_nprocs = int(fake_nprocs)
+        self.commit_skills = bool(commit_skills)
+        self.max_commit_dt = float(max_commit_dt)
+        self.commit_stall_dt = float(commit_stall_dt)
         self.rng = random.Random(seed)
 
         self._proc: Optional[subprocess.Popen] = None
@@ -266,6 +312,12 @@ class OC2NativeRealEnv:
         self._episode_count: int = 0
         self._is_stagger_ep: bool = False
         self._closing: bool = False
+        self._commit_op: List[int] = [0, 0]
+        self._commit_tid: List[int] = [0, 0]
+        self._commit_dt: List[float] = [0.0, 0.0]
+        self._commit_stall_dt: List[float] = [0.0, 0.0]
+        self._commit_anchor: List[Optional[Tuple[float, float]]] = [None, None]
+        self._last_player_xz: List[Optional[Tuple[float, float]]] = [None, None]
 
     def _rotate_port_if_stuck(self) -> None:
         if self._port_pool is None:
@@ -492,6 +544,16 @@ class OC2NativeRealEnv:
         p_min_y = min((float(p["pos"][1]) for p in pls0 if p.get("pos") and len(p["pos"]) >= 3), default=0.0)
         st_min_y = min((float(s["pos"][1]) for s in (st.get("stations") or []) if s.get("pos") and len(s["pos"]) >= 3), default=p_min_y)
         self._init_min_y = min(p_min_y, st_min_y)
+        self._commit_op = [0, 0]
+        self._commit_tid = [0, 0]
+        self._commit_dt = [0.0, 0.0]
+        self._commit_stall_dt = [0.0, 0.0]
+        self._commit_anchor = [None, None]
+        self._last_player_xz = [
+            (float(pls0[ci]["pos"][0]), float(pls0[ci]["pos"][2]))
+            if (ci < len(pls0) and pls0[ci].get("pos") and len(pls0[ci]["pos"]) >= 3) else None
+            for ci in range(2)
+        ]
 
         if self._episode_count == 1 and self.first_ep_max_steps < self.max_steps:
             self._cur_ep_max_steps = self.first_ep_max_steps
@@ -515,6 +577,13 @@ class OC2NativeRealEnv:
         a0, a1 = int(actions[0]), int(actions[1])
         op0, tid0, dx0, dz0 = decode_skill_action(a0, self._last_obs[0].entity_ids, self._sym_id)
         op1, tid1, dx1, dz1 = decode_skill_action(a1, self._last_obs[1].entity_ids, self._sym_id)
+        for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
+            if opi != self._commit_op[ci] or tidi != self._commit_tid[ci]:
+                self._commit_op[ci] = opi
+                self._commit_tid[ci] = tidi
+                self._commit_dt[ci] = 0.0
+                self._commit_stall_dt[ci] = 0.0
+                self._commit_anchor[ci] = self._last_player_xz[ci]
 
         st = self._cli.step_skill_2p(
             op0, tid0, dx0, dz0,
@@ -552,8 +621,53 @@ class OC2NativeRealEnv:
         obs_pair = self._obs_builder.build_pair(
             st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id
         )
-        self._last_obs = obs_pair
         pls_now = st.get("players") or []
+        now_xz = [
+            (float(pls_now[ci]["pos"][0]), float(pls_now[ci]["pos"][2]))
+            if (ci < len(pls_now) and pls_now[ci].get("pos") and len(pls_now[ci]["pos"]) >= 3) else None
+            for ci in range(2)
+        ]
+        self._last_player_xz = now_xz
+        skill_statuses = [c.get("status", "") for c in chefs_meta]
+
+        # Per-Chef Event-Driven Commitment: keep busy chef locked onto its active target so
+        # teammate's fast 0.16s interactions/stalls NEVER interrupt long cross-kitchen walks or chops!
+        committed_flags = [False, False]
+        if self.commit_skills and not (terminated or truncated):
+            for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
+                st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
+                self._commit_dt[ci] += dt_used
+                if st_ci == "working":
+                    self._commit_stall_dt[ci] = 0.0
+                elif now_xz[ci] is not None and self._commit_anchor[ci] is not None:
+                    moved = math.hypot(now_xz[ci][0] - self._commit_anchor[ci][0], now_xz[ci][1] - self._commit_anchor[ci][1])
+                    if moved >= 0.18:
+                        self._commit_anchor[ci] = now_xz[ci]
+                        self._commit_stall_dt[ci] = 0.0
+                    else:
+                        self._commit_stall_dt[ci] += dt_used
+                elif now_xz[ci] is not None:
+                    self._commit_anchor[ci] = now_xz[ci]
+                kept = apply_chef_commitment_mask(
+                    obs_pair[ci], opi, tidi, st_ci,
+                    self._commit_dt[ci], self._commit_stall_dt[ci],
+                    max_commit_dt=self.max_commit_dt, max_stall_dt=self.commit_stall_dt,
+                )
+                committed_flags[ci] = kept
+                if not kept:
+                    self._commit_op[ci] = 0
+                    self._commit_tid[ci] = 0
+                    self._commit_dt[ci] = 0.0
+                    self._commit_stall_dt[ci] = 0.0
+                    self._commit_anchor[ci] = now_xz[ci]
+        else:
+            self._commit_op = [0, 0]
+            self._commit_tid = [0, 0]
+            self._commit_dt = [0.0, 0.0]
+            self._commit_stall_dt = [0.0, 0.0]
+            self._commit_anchor = [None, None]
+
+        self._last_obs = obs_pair
         min_y_now = min((float(p["pos"][1]) for p in pls_now if p.get("pos") and len(p["pos"]) >= 3), default=0.0)
         fell_now = min_y_now < (getattr(self, "_init_min_y", 0.0) - 1.5)
         info = {
@@ -570,7 +684,8 @@ class OC2NativeRealEnv:
             "ops": (op0, op1),
             "changed": (chg0, chg1),
             "is_stagger_ep": self._is_stagger_ep,
-            "skill_statuses": [c.get("status", "") for c in chefs_meta],
+            "skill_statuses": skill_statuses,
+            "committed": tuple(committed_flags),
             "fell": fell_now,
             "min_y": min_y_now,
         }

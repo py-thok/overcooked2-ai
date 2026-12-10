@@ -544,3 +544,127 @@ def test_v41_plr_frontier_concentration_and_balanced_advantages():
     rms_0 = float(np.sqrt(np.mean(adv_comb[:, 0] ** 2)))
     rms_1 = float(np.sqrt(np.mean(adv_comb[:, 1] ** 2)))
     assert rms_1 > 0.4 * rms_0, f"Frontier trajectory drowned out! rms_0={rms_0:.3f}, rms_1={rms_1:.3f}"
+
+
+def test_v42_per_chef_commitment_mask_and_exact_on_policy_act():
+    from oc2_rl.real_native.native_env import apply_chef_commitment_mask
+    from oc2_rl.real_native.native_obs import OP_INTERACT, OP_WORK
+
+    li = {"scene": "s_sushi_1_4", "time_limit": 180.0, "recipes": []}
+    st = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 175.0},
+        "players": [
+            {"pos": [6.0, 0.0, -5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [18.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": [
+            {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [20.4, 0.0, -10.8], "has_item": True},
+            {"id": 11, "kind": "ingredient_crate", "pos": [5.0, 0.0, -5.0], "ingredient": "SushiRice", "has_item": False},
+        ],
+        "items": [{
+            "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -10.8],
+            "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+            "host_id": 10, "host_kind": "cooker_station", "on_cooker": True, "contents": [],
+        }],
+        "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+    obs0, obs1 = b.build_pair(st)
+    pot_slot = int(np.where(obs0.entity_ids == 500)[0][0])
+    expected_act = pot_slot * NUM_ENTITY_SKILLS + 0
+
+    # Moving chef must be locked strictly to 1-hot continuing action (WAIT must NOT be unlocked!)
+    kept = apply_chef_commitment_mask(obs0, OP_INTERACT, 500, "moving", commit_dt=0.8, stall_dt=0.0)
+    assert kept is True
+    assert int(obs0.action_mask.sum()) == 1 and bool(obs0.action_mask[expected_act])
+
+    # Agent.act() must preserve 1-hot mask -> deterministic continuing action with exact logp == 0!
+    agent = NativeRealMAPPOAgent(d_model=64, n_heads=4, actor_layers=1, critic_d_model=64, critic_layers=1, hidden_dim=64)
+    ego = torch.as_tensor(np.stack([obs0.ego_grid, obs1.ego_grid], axis=0))
+    ent = torch.as_tensor(np.stack([obs0.entities, obs1.entities], axis=0))
+    em = torch.as_tensor(np.stack([obs0.entity_mask, obs1.entity_mask], axis=0))
+    gv = torch.as_tensor(np.stack([obs0.globals_vec, obs1.globals_vec], axis=0))
+    am = torch.as_tensor(np.stack([obs0.action_mask, obs1.action_mask], axis=0))
+    h0 = torch.zeros(1, 2, 64)
+    acts, logp, _, _, _ = agent.act(ego, ent, em, gv, am, h0, deterministic=False)
+    assert int(acts[0].item()) == expected_act
+    assert abs(float(logp[0].item())) < 1e-5, f"Committed action must have logp=0, got {float(logp[0].item())}"
+    assert int(obs1.action_mask.sum()) > 1
+
+    # Commitment releases cleanly on done / stalled / stall timeout / max_commit_dt / vanished target
+    obs_fresh = b.build_pair(st)[0]
+    assert apply_chef_commitment_mask(obs_fresh, OP_INTERACT, 500, "done", 0.5, 0.0) is False
+    assert apply_chef_commitment_mask(obs_fresh, OP_INTERACT, 500, "stalled", 0.5, 0.0) is False
+    assert apply_chef_commitment_mask(obs_fresh, OP_INTERACT, 500, "moving", 0.5, 0.55) is False
+    assert apply_chef_commitment_mask(obs_fresh, OP_INTERACT, 500, "moving", 3.7, 0.0) is False
+    assert apply_chef_commitment_mask(obs_fresh, OP_INTERACT, 999999, "moving", 0.5, 0.0) is False
+    assert apply_chef_commitment_mask(obs_fresh, OP_WORK, 500, "working", 0.5, 0.0) is False  # pot cannot WORK
+
+
+def test_v42_purified_curiosity_zero_noisy_tv():
+    li = {"scene": "s_sushi_1_4", "time_limit": 180.0, "recipes": []}
+    base = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 170.0},
+        "players": [
+            {"pos": [6.0, 0.0, -5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_piloting": False},
+            {"pos": [18.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_piloting": False},
+        ],
+        "stations": [
+            {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [20.4, 0.0, -10.8], "has_item": True},
+            {"id": 11, "kind": "counter", "pos": [10.0, 0.0, -10.8], "has_item": False},
+        ],
+        "items": [
+            {"id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -10.8],
+             "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+             "host_id": 10, "host_kind": "cooker_station", "on_cooker": True, "contents": []},
+            {"id": 501, "name": "utensil_fire_extinguisher_01", "kind": "item", "pos": [12.0, 0.6, -10.8]},
+        ],
+        "orders": [], "fires": [], "sinks": [],
+        "platforms": [{"id": 801, "name": "MovingSection", "is_rot": False, "pos": [13.2, 0.0, 1.2],
+                       "rot_y": 0.0, "init_pos": [13.2, 0.0, 1.2], "init_rot_y": 0.0}],
+    }
+    b = NativeObsBuilderV4(li)
+    z0 = b.build_pair(base)[0].curiosity_state
+
+    # 1. Grabbing fire extinguisher with NO fire -> ZERO curiosity delta!
+    st_ext = json.loads(json.dumps(base))
+    st_ext["players"][0]["held"] = {"name": "utensil_fire_extinguisher_01", "is_plate": False, "contents": []}
+    assert np.allclose(b.build_pair(st_ext)[0].curiosity_state, z0, atol=1e-6), "Extinguisher with no fire must give 0 delta!"
+
+    # 2. Littering raw Cucumber onto empty counter & holding raw Cucumber -> ZERO curiosity delta!
+    st_lit = json.loads(json.dumps(base))
+    st_lit["players"][0]["held"] = {"name": "Cucumber", "is_plate": False, "contents": []}
+    st_lit["items"].append({"id": 502, "name": "Cucumber", "kind": "item", "order_node": "Cucumber",
+                            "pos": [10.0, 0.6, -10.8], "is_workable": True, "work_progress": 0.0})
+    assert np.allclose(b.build_pair(st_lit)[0].curiosity_state, z0, atol=1e-6), "Raw counter-littering must give 0 delta!"
+
+    # 3. Toggling is_piloting + 0.25m tiny platform jiggle -> ZERO curiosity delta!
+    st_jig = json.loads(json.dumps(base))
+    st_jig["players"][0]["is_piloting"] = True
+    st_jig["platforms"][0]["pos"] = [13.2, 0.0, 1.45]
+    assert np.allclose(b.build_pair(st_jig)[0].curiosity_state, z0, atol=1e-6), "Terminal toggle + 0.25m jiggle must give 0 delta!"
+
+    # 4. Putting SushiRice into hob pot -> STRONG positive delta, and small cook_progress 0.0->0.10 gives 0 extra tick!
+    st_rice = json.loads(json.dumps(base))
+    st_rice["items"][0]["contents"] = [{"kind": "ingredient", "name": "SushiRice"}]
+    z_rice = b.build_pair(st_rice)[0].curiosity_state
+    assert float(np.linalg.norm(z_rice - z0)) > 0.25
+    st_rice_tick = json.loads(json.dumps(st_rice))
+    st_rice_tick["items"][0]["cook_progress"] = 1.0  # 1/12 = 0.083 < 0.25 bucket
+    assert np.allclose(b.build_pair(st_rice_tick)[0].curiosity_state, z_rice, atol=1e-6)
+    st_rice_q1 = json.loads(json.dumps(st_rice))
+    st_rice_q1["items"][0]["cook_progress"] = 3.1  # 3.1/12 = 0.258 -> hits 0.25 milestone!
+    assert float(np.linalg.norm(b.build_pair(st_rice_q1)[0].curiosity_state - z_rice)) > 0.05
+
+    # 5. Plating cooked SushiRice sets v[45] > 0!
+    st_pl = json.loads(json.dumps(base))
+    st_pl["items"].append({
+        "id": 503, "name": "utensil_plate_01", "kind": "plate", "pos": [10.0, 0.6, -10.8],
+        "contents": [{
+            "kind": "CookedCompositeAssembledNode", "progress": "Cooked", "cooking_step": "Pot",
+            "children": [{"kind": "ingredient", "name": "SushiRice"}],
+        }],
+    })
+    z_pl = b.build_pair(st_pl)[0].curiosity_state
+    assert z_pl[45] > 0.2, f"Cooked rice in clean plate must light up cs[45], got {z_pl[45]}"
+
