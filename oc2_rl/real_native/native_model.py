@@ -216,8 +216,8 @@ class NativeV4PointerActor(nn.Module):
         k = self.pool_k(h)
         v = self.pool_v(h)
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_model)
-        scores = scores.masked_fill(pad_mask.unsqueeze(1), -1e9)
-        w = torch.softmax(scores, dim=-1)
+        scores_f = scores.float().masked_fill(pad_mask.unsqueeze(1), -1e9)
+        w = torch.softmax(scores_f, dim=-1).to(v.dtype)
         pooled = torch.matmul(w, v).squeeze(1)
 
         self_tok = h[:, 0, :]
@@ -310,8 +310,8 @@ class NativeV4IndependentDualCritic(nn.Module):
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
 
     def _attn_pool(self, h: torch.Tensor, pad_mask: torch.Tensor, scorer: nn.Linear) -> torch.Tensor:
-        w = scorer(h).squeeze(-1).masked_fill(pad_mask, -1e9)
-        alpha = torch.softmax(w, dim=-1).unsqueeze(-1)
+        w = scorer(h).squeeze(-1).float().masked_fill(pad_mask, -1e9)
+        alpha = torch.softmax(w, dim=-1).to(h.dtype).unsqueeze(-1)
         return (h * alpha).sum(dim=1)
 
     def forward(
@@ -400,9 +400,9 @@ class NativeRealMAPPOAgent(nn.Module):
         empty_rows = ~safe_mask.any(dim=-1)
         if empty_rows.any():
             safe_mask[empty_rows, MAX_ENT * NUM_ENTITY_SKILLS] = True  # WAIT fallback ONLY if mask is empty!
-        logits = logits.squeeze(1).masked_fill(~safe_mask, -1e9)
-        dist = torch.distributions.Categorical(logits=logits)
-        acts = logits.argmax(dim=-1) if deterministic else dist.sample()
+        logits_f = logits.squeeze(1).float().masked_fill(~safe_mask, -1e9)
+        dist = torch.distributions.Categorical(logits=logits_f)
+        acts = logits_f.argmax(dim=-1) if deterministic else dist.sample()
         logp = dist.log_prob(acts)
 
         E = ego_grid.shape[0] // 2

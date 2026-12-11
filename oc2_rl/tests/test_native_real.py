@@ -21,6 +21,7 @@ from oc2_rl.real_native.native_obs import (
     MAX_EMPTY_CONVEYORS,
     MAX_EMPTY_COUNTERS,
     MAX_ENT,
+    MAX_FIRES,
     MAX_THROW_COUNTERS,
     NATIVE_CURIOSITY_DIM,
     NUM_ENTITY_SKILLS,
@@ -36,7 +37,11 @@ from oc2_rl.real_native.native_obs import (
     invert_d4_vec,
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
-from oc2_rl.real_native.train_native_real import combine_advantages_balanced, compute_gae_vec_exact
+from oc2_rl.real_native.train_native_real import (
+    combine_advantages_balanced,
+    compute_gae_vec_exact,
+    compute_guarded_ent_coef,
+)
 
 
 def test_d4_vec_and_grid_equivariance():
@@ -667,4 +672,392 @@ def test_v42_purified_curiosity_zero_noisy_tv():
     })
     z_pl = b.build_pair(st_pl)[0].curiosity_state
     assert z_pl[45] > 0.2, f"Cooked rice in clean plate must light up cs[45], got {z_pl[45]}"
+
+
+def test_v43_curiosity_zero_burn_fire_flipbit_and_raw_dough():
+    """Verify all 3 v4.3 curiosity invariants + raw Pizza Dough chopping fix."""
+    li = {"scene": "s_sushi_1_4", "time_limit": 210.0, "recipes": []}
+    base = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 200.0},
+        "players": [
+            {"pos": [6.0, 0.0, -5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_interacting": False},
+            {"pos": [18.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_interacting": False},
+        ],
+        "stations": [
+            {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [20.4, 0.0, -10.8], "has_item": True},
+            {"id": 11, "kind": "chopping_board", "pos": [10.0, 0.0, -10.8], "has_item": False},
+        ],
+        "items": [
+            {
+                "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -10.8],
+                "cook_time": 12.0, "cook_progress": 12.0, "cook_step": "Pot", "is_cooked": True, "is_burning": False,
+                "host_id": 10, "host_kind": "cooker_station", "on_cooker": True,
+                "contents": [{"kind": "CookedCompositeAssembledNode", "progress": "Cooked", "cooking_step": "Pot",
+                              "children": [{"kind": "ingredient", "name": "SushiRice"}]}],
+            },
+            {
+                "id": 501, "name": "utensil_plate_01", "kind": "plate", "pos": [12.0, 0.6, -10.8],
+                "contents": [
+                    {"kind": "ingredient", "name": "Seaweed"},
+                    {"kind": "CookedCompositeAssembledNode", "progress": "Cooked", "cooking_step": "Pot",
+                     "children": [{"kind": "ingredient", "name": "SushiRice"}]},
+                ],
+            },
+        ],
+        "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+    z_cooked = b.build_pair(base)[0].curiosity_state
+    assert np.all(z_cooked[:6] == 0.0), f"Reversible flip bits v[0..5] must be strictly 0, got {z_cooked[:6]}"
+    assert z_cooked[33] > 0.0 and z_cooked[35] > 0.0
+
+    # 1. Overcooking 100% -> 150% -> 195% MUST produce ZERO additional curiosity!
+    for cp in (15.0, 18.0, 23.4):
+        st_oc = json.loads(json.dumps(base))
+        st_oc["items"][0]["cook_progress"] = cp
+        assert np.allclose(b.build_pair(st_oc)[0].curiosity_state, z_cooked, atol=1e-6), \
+            f"Overcooking at cp={cp} leaked extra curiosity!"
+
+    # 2. Burnt pot (even with Unity is_cooked=True!) MUST drop cooking dims to 0 & NOT score v[35]/v[42]!
+    st_burnt = json.loads(json.dumps(base))
+    st_burnt["items"][0]["cook_progress"] = 24.5
+    st_burnt["items"][0]["is_cooked"] = True
+    st_burnt["items"][0]["is_burning"] = True
+    st_burnt["items"][0]["host_on_fire"] = True
+    st_burnt["fires"] = [{"id": 10, "pos": [20.4, 0.0, -10.8], "intensity": 1.0}]
+    z_burnt = b.build_pair(st_burnt)[0].curiosity_state
+    assert z_burnt[32] == 0.0 and z_burnt[33] == 0.0 and z_burnt[35] == 0.0 and z_burnt[42] == 0.0
+    assert float(z_burnt[14:22].sum()) == 0.0
+
+    # 3. Spreading fire (1 -> 20 fires) + grabbing extinguisher + grabbing plated dish + toggling is_interacting = ZERO delta!
+    st_chaos = json.loads(json.dumps(st_burnt))
+    st_chaos["fires"] = [{"id": 1000 + k, "pos": [float(k), 0.0, 0.0], "intensity": 1.0} for k in range(20)]
+    st_chaos["players"][0]["held"] = {
+        "id": 501, "name": "utensil_plate_01", "is_plate": True, "contents": base["items"][1]["contents"],
+    }
+    st_chaos["players"][1]["held"] = {
+        "id": 509, "name": "utensil_fire_extinguisher_01", "is_extinguisher": True, "contents": [],
+    }
+    st_chaos["players"][0]["is_interacting"] = True
+    z_chaos = b.build_pair(st_chaos)[0].curiosity_state
+    assert np.allclose(z_chaos, z_burnt, atol=1e-6), f"Fire spread / flip-bits leaked novelty: diff={z_chaos - z_burnt}"
+
+    # 4. Raw Pizza Dough (both is_workable=True AND is_cookable_prep=True) MUST score chopping progress!
+    st_dough = json.loads(json.dumps(base))
+    st_dough["items"].append({
+        "id": 600, "name": "Dough", "kind": "carryable", "order_node": "Dough",
+        "is_workable": True, "is_cookable_prep": True, "work_progress": 0.5,
+        "pos": [10.0, 0.6, -10.8], "host_id": 11, "host_kind": "chopping_board",
+    })
+    z_dough = b.build_pair(st_dough)[0].curiosity_state
+    assert z_dough[30] > 0.0 and z_dough[31] > 0.0, "Raw Dough must count as workable on chopping board!"
+
+
+def test_v43_mask_audit_exact_csharp_fire_piloting_serving_3d_pinning():
+    """Verify every audited mask-formation invariant: fire cap/dedup, C# p_int/p_wrk/p_thr,
+    serving/cooker/bin/prep legality, piloting mode, host_kind exactness, 3D counters & pinning.
+    """
+    li = {"scene": "s_sushi_1_4", "time_limit": 210.0, "recipes": []}
+    b = NativeObsBuilderV4(li)
+
+    # A. 25 active fires -> capped to MAX_FIRES=8, items preserved, fire exclusively owns WRK (no duplicate on station/pot!)
+    st_fire = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [0.0, 0.0, 0.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+             "held": {"id": 999, "name": "utensil_fire_extinguisher_01", "is_extinguisher": True, "contents": []}},
+            {"pos": [5.0, 0.0, 0.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": [
+            {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [1.0, 0.0, 0.0], "has_item": True, "on_fire": True},
+            {"id": 11, "kind": "counter", "pos": [2.0, 0.0, 0.0], "has_item": False},
+        ],
+        "items": [
+            {"id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [1.0, 0.6, 0.0],
+             "host_id": 10, "host_kind": "cooker_station", "on_cooker": True, "host_on_fire": True, "contents": []},
+        ],
+        "fires": [{"id": 10, "pos": [1.0, 0.0, 0.0], "intensity": 1.0}] + [
+            {"id": 2000 + k, "pos": [float(k + 3), 0.0, 0.0], "intensity": 1.0} for k in range(24)
+        ],
+        "orders": [], "sinks": [], "platforms": [],
+    }
+    o_f0 = b.build_pair(st_fire)[0]
+    n_fire_toks = int(np.sum(o_f0.entities[: int(o_f0.entity_mask.sum()), ENT_KIND_TO_IDX["fire"]] > 0.5))
+    assert n_fire_toks == MAX_FIRES, f"Fires must be capped at {MAX_FIRES}, got {n_fire_toks}"
+    pot_idx = int(np.where(o_f0.entity_ids == 500)[0][0])
+    assert o_f0.entities[pot_idx, 59] > 0.5, "Pot on burning hob must have fire indicator ent[59]>0"
+    assert not np.any(o_f0.action_mask[pot_idx * 3 : pot_idx * 3 + 3]), "Pot on burning hob must have 0 legal actions!"
+    # Station id=10 appears as BOTH Tier-0 fire (WRK=True) and Tier-1B cooker_station (all False -> zero duplicate WRK!)
+    slots_10 = np.where(o_f0.entity_ids == 10)[0]
+    assert len(slots_10) == 2
+    wrk_flags = [bool(o_f0.action_mask[int(s) * 3 + 1]) for s in slots_10]
+    assert wrk_flags.count(True) == 1, f"Fire id=10 must have exactly 1 WRK action (Tier-0 only), got {wrk_flags}"
+
+    # B. Serving/Bin/Cooker/host_kind/PreparationContainer offline physics + exact C# bitmasks
+    st_mask = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [0.0, 0.0, 0.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+             "held": {"id": 701, "name": "utensil_plate_01", "kind": "plate", "is_plate": True, "contents": []}},
+            {"pos": [0.0, 0.0, 2.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+             "held": {"id": 702, "name": "DirtyPlateStack", "kind": "dirty_plate_stack", "is_dirty_stack": True, "contents": []}},
+        ],
+        "stations": [
+            {"id": 20, "kind": "serving", "pos": [2.0, 0.0, 0.0], "has_item": False},
+            {"id": 21, "kind": "bin", "pos": [3.0, 0.0, 0.0], "has_item": False},
+            {"id": 22, "kind": "cooker_station", "cooker_type": "Hob", "pos": [4.0, 0.0, 0.0], "has_item": False},
+            {"id": 23, "kind": "chopping_board", "pos": [5.0, 0.0, 0.0], "has_item": False},
+            {"id": 24, "kind": "counter", "pos": [6.0, 0.0, 0.0], "has_item": False, "p_int": 2, "p_wrk": 0, "p_thr": 0},
+        ],
+        "items": [
+            # Floor fish right next to chopping board (host_kind='floor') -> must NOT get WRK=True!
+            {"id": 801, "name": "SushiFish", "kind": "carryable", "order_node": "SushiFish",
+             "is_workable": True, "work_progress": 0.0, "pos": [5.2, 0.1, 0.2], "host_id": 0, "host_kind": "floor"},
+        ],
+        "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o0, o1 = b.build_pair(st_mask)
+    s_serv = int(np.where(o0.entity_ids == 20)[0][0])
+    s_bin = int(np.where(o0.entity_ids == 21)[0][0])
+    s_hob = int(np.where(o0.entity_ids == 22)[0][0])
+    s_cnt = int(np.where(o0.entity_ids == 24)[0][0])
+    assert not o0.action_mask[s_serv * 3 + 0], "Empty plate MUST NOT be servable!"
+    assert not o0.action_mask[s_bin * 3 + 0], "Empty plate into bin is a no-op -> must be masked!"
+    assert not o0.action_mask[s_hob * 3 + 0], "Plate onto empty Hob must be masked!"
+    # Exact C# p_int=2 (bit 0=0 for chef 0, bit 1=1 for chef 1)
+    assert not o0.action_mask[s_cnt * 3 + 0]
+    s_cnt1 = int(np.where(o1.entity_ids == 24)[0][0])
+    assert o1.action_mask[s_cnt1 * 3 + 0]
+    assert o1.globals_vec[30] == 0.0, "DirtyPlateStack must NOT set g[30]=1.0!"
+
+    # Empty-handed chef checking floor fish near chopping board -> WRK must be False!
+    st_floor_fish = json.loads(json.dumps(st_mask))
+    st_floor_fish["players"][0]["held"] = None
+    o_ff = b.build_pair(st_floor_fish)[0]
+    f_idx = int(np.where(o_ff.entity_ids == 801)[0][0])
+    assert o_ff.action_mask[f_idx * 3 + 0] and (not o_ff.action_mask[f_idx * 3 + 1]), \
+        "Floor fish next to chopping board must NOT allow WORK!"
+
+    # Filled PreparationContainer (Tortilla with Rice) must NOT allow THROW_AT!
+    st_prep = json.loads(json.dumps(st_mask))
+    st_prep["players"][0]["held"] = {
+        "id": 703, "name": "Tortilla", "is_prep_container": True, "is_throwable": True,
+        "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+    }
+    o_prep = b.build_pair(st_prep)[0]
+    assert not np.any(o_prep.action_mask[2 : MAX_ENT * 3 : 3]), "Filled PreparationContainer cannot be thrown!"
+
+    # C. Piloting mode (`is_piloting=True`) -> ONLY 1 exit terminal INTERACT + 9 escape actions!
+    st_pilot = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [3.6, 0.0, 9.6], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_piloting": True},
+            {"pos": [16.0, 0.0, 1.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None, "is_piloting": False},
+        ],
+        "stations": [
+            {"id": 901, "kind": "switch_portal", "pos": [3.6, 0.0, 9.6], "is_terminal": True, "has_item": False},
+            {"id": 902, "kind": "crate", "pos": [1.0, 0.0, 1.0], "spawns": "SushiFish", "has_item": False},
+            {"id": 903, "kind": "counter", "pos": [2.0, 0.0, 1.0], "has_item": False},
+        ],
+        "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o_p = b.build_pair(st_pilot)[0]
+    n_ent_legal = int(o_p.action_mask[: MAX_ENT * 3].sum())
+    t_slot = int(np.where(o_p.entity_ids == 901)[0][0])
+    assert n_ent_legal == 1 and bool(o_p.action_mask[t_slot * 3 + 0]), \
+        f"Piloting mode must expose exactly 1 exit action (terminal), got {n_ent_legal}"
+    assert o_p.action_mask[MAX_ENT * 3 :].all(), "All 9 escape actions must remain legal while piloting!"
+
+    # D. 3D floor-aware counters + commitment pinning + throw-only extra counters
+    st_3d = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [0.0, 0.0, 0.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+             "held": {"id": 710, "name": "SushiFish", "is_throwable": True, "contents": []}},
+            {"pos": [10.0, 0.0, 0.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": (
+            [{"id": 300 + k, "kind": "counter", "pos": [0.5 + 0.2 * k, 0.0, 0.0], "has_item": False} for k in range(6)]
+            + [{"id": 400, "kind": "counter", "pos": [0.1, 4.0, 0.1], "has_item": False}]   # Different floor!
+            + [{"id": 401, "kind": "counter", "pos": [3.5, 0.0, 0.0], "has_item": False}]   # Mid-range throw-only!
+            + [{"id": 402, "kind": "counter", "pos": [20.0, 0.0, 0.0], "has_item": False}]  # Far pinned counter!
+        ),
+        "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o_3d = b.build_pair(st_3d, pinned_ids=(402, 0))[0]
+    present = set(int(x) for x in o_3d.entity_ids if int(x) != 0)
+    assert 400 not in present, "Upper-floor counter (dy=4.0) must NOT beat same-floor counters!"
+    assert 402 in present, "Pinned committed counter 402 must NEVER be evicted!"
+    thr_slot = int(np.where(o_3d.entity_ids == 401)[0][0])
+    assert (not o_3d.action_mask[thr_slot * 3 + 0]) and bool(o_3d.action_mask[thr_slot * 3 + 2]), \
+        "Mid-range extra throw counter must be THROW-ONLY (can_int=False, can_thr=True)!"
+
+
+def test_v43_amp_fp16_bf16_safety_and_entropy_guard_and_dup_commit():
+    """Verify fp16/bf16 attention & Categorical safety, 0-delivery entropy guard, and dup-id commitment."""
+    from oc2_rl.real_native.native_env import apply_chef_commitment_mask
+    from oc2_rl.real_native.native_obs import NativeObsV4
+
+    agent = NativeRealMAPPOAgent(d_model=64, n_heads=4, actor_layers=1, critic_d_model=64, critic_layers=1, hidden_dim=64)
+    ego = torch.randn(2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+    ent = torch.randn(2, MAX_ENT, D_ENT)
+    em = torch.zeros(2, MAX_ENT, dtype=torch.bool)
+    em[:, :10] = True
+    gv = torch.randn(2, D_GLOB)
+    am = torch.zeros(2, MAX_ACTIONS, dtype=torch.bool)
+    am[:, MAX_ENT * 3 :] = True
+    h0 = torch.zeros(1, 2, 64)
+
+    # bfloat16 autocast must run cleanly with exact fp32 logp
+    with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+        acts, logp, ve, vi, h1 = agent.act(ego, ent, em, gv, am, h0)
+    assert logp.dtype == torch.float32
+    assert torch.isfinite(logp).all() and torch.isfinite(ve).all() and torch.isfinite(vi).all()
+
+    # Zero-delivery entropy guard
+    plr = RealCampaignPLR(tiers=[["s_sushi_1_4"]], start_unlocked_tiers=1, seed=0)
+    assert abs(compute_guarded_ent_coef(0.015, 0.004, progress=0.8, plr=plr) - 0.015) < 1e-6
+    for _ in range(10):
+        plr.record_episode("s_sushi_1_4", 0.0)
+    assert abs(compute_guarded_ent_coef(0.015, 0.004, progress=0.8, plr=plr) - 0.015) < 1e-6
+    for _ in range(25):
+        plr.record_episode("s_sushi_1_4", 160.0)
+    ec_post = compute_guarded_ent_coef(0.015, 0.004, progress=0.8, plr=plr)
+    assert ec_post < 0.007, f"Entropy coef should decay once frontier EMA > 0, got {ec_post}"
+
+    # Duplicate entity_id in commitment mask: slot 0 has mask=False, slot 1 has mask=True -> MUST lock slot 1!
+    eids = np.zeros(MAX_ENT, dtype=np.int64)
+    eids[2] = 77
+    eids[5] = 77
+    am_dup = np.zeros(MAX_ACTIONS, dtype=bool)
+    am_dup[5 * 3 + 1] = True
+    dummy_obs = NativeObsV4(
+        np.zeros((EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32),
+        np.zeros((MAX_ENT, D_ENT), dtype=np.float32),
+        np.ones(MAX_ENT, dtype=bool),
+        eids,
+        np.zeros(D_GLOB, dtype=np.float32),
+        am_dup,
+        np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32),
+    )
+    assert apply_chef_commitment_mask(dummy_obs, OP_WORK, 77, "working", 0.5, 0.0) is True
+    assert bool(dummy_obs.action_mask[5 * 3 + 1]) and int(dummy_obs.action_mask.sum()) == 1
+
+
+def test_v43_no_pot_to_pot_exploit_zero_revisit_ngu_and_sink_milestone():
+    """Regression test for:
+      1. Pouring mid-cooked rice between hob pot & held pot produces ZERO curiosity delta (while raw dead-pot remains 0).
+      2. EpisodicNoveltyTracker returns exact 0.0 on any revisit within an episode (even after ring-buffer wraparound).
+      3. Dishwashing curiosity: passive dirty-plate spawn gives 0 delta, loading dirty plate into sink fires v[40] > 0.
+    """
+    from oc2_rl.algo.curiosity import EpisodicNoveltyTracker
+
+    li = {"scene": "s_sushi_1_4", "time_limit": 210.0, "recipes": []}
+    base = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [19.2, 0.0, -9.6], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [10.0, 0.0, -5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": [
+            {"id": 10, "kind": "cooker_station", "cooker_type": "Hob", "pos": [20.4, 0.0, -9.6], "has_item": True},
+            {"id": 11, "kind": "counter", "pos": [10.0, 0.0, -10.8], "has_item": False},
+            {"id": 12, "kind": "washing", "pos": [6.0, 0.0, -7.2], "has_item": False},
+        ],
+        "items": [],
+        "orders": [],
+        "fires": [],
+        "sinks": [{"id": 12, "pos": [6.0, 0.0, -7.2], "plate_count": 0, "cleaning_timer": 0.0, "clean_plate_time": 3.0}],
+        "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+
+    # 1. Mid-cooked rice (cp=4.5/12.0, 37.5%) on Hob Pot A while holding empty Pot B
+    st_on_hob = json.loads(json.dumps(base))
+    st_on_hob["items"] = [
+        {
+            "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -9.6],
+            "cook_time": 12.0, "cook_progress": 4.5, "cook_step": "Pot", "is_cooked": False,
+            "host_id": 10, "host_kind": "cooker_station", "on_cooker": True,
+            "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+        },
+        {
+            "id": 501, "name": "utensil_pot_01 (1)", "kind": "utensil", "pos": [19.2, 0.6, -9.6],
+            "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+            "is_held": True, "host_id": 0, "host_kind": "held", "on_cooker": False,
+            "contents": [],
+        },
+    ]
+    z_on_hob = b.build_pair(st_on_hob)[0].curiosity_state
+
+    # Pour mid-cooked rice from Hob Pot A into held Pot B (on_cooker=False, cp=4.5 preserved by Unity!)
+    st_in_hand = json.loads(json.dumps(base))
+    st_in_hand["items"] = [
+        {
+            "id": 500, "name": "utensil_pot_01", "kind": "utensil", "pos": [20.4, 0.6, -9.6],
+            "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+            "host_id": 10, "host_kind": "cooker_station", "on_cooker": True,
+            "contents": [],
+        },
+        {
+            "id": 501, "name": "utensil_pot_01 (1)", "kind": "utensil", "pos": [19.2, 0.6, -9.6],
+            "cook_time": 12.0, "cook_progress": 4.5, "cook_step": "Pot", "is_cooked": False,
+            "is_held": True, "host_id": 0, "host_kind": "held", "on_cooker": False,
+            "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+        },
+    ]
+    z_in_hand = b.build_pair(st_in_hand)[0].curiosity_state
+    assert np.allclose(z_on_hob, z_in_hand, atol=1e-6), \
+        f"Pot-to-pot mid-cook transfer must produce ZERO curiosity delta, got diff={z_in_hand - z_on_hob}"
+
+    # B17 invariant still holds: raw unstarted rice (cp=0.0) in off-cooker dead pot scores strictly 0!
+    st_dead_raw = json.loads(json.dumps(base))
+    st_dead_raw["items"] = [
+        {
+            "id": 501, "name": "utensil_pot_01", "kind": "utensil", "pos": [10.0, 0.6, -10.8],
+            "cook_time": 12.0, "cook_progress": 0.0, "cook_step": "Pot", "is_cooked": False,
+            "host_id": 11, "host_kind": "counter", "on_cooker": False,
+            "contents": [{"kind": "ingredient", "name": "SushiRice"}],
+        },
+    ]
+    z_dead_raw = b.build_pair(st_dead_raw)[0].curiosity_state
+    assert z_dead_raw[32] == 0.0 and float(z_dead_raw[14:22].sum()) == 0.0
+
+    # 2. EpisodicNoveltyTracker: exact revisits ALWAYS return 0.0 (even in A<->B loops & after capacity wraparound!)
+    ep = EpisodicNoveltyTracker(num_envs=2, state_dim=8, capacity=8, k=3)
+    za = np.zeros(8, dtype=np.float32)
+    zb = np.array([0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    assert ep.score_and_add_one(0, za) > 0.0  # seed step-0
+    assert ep.score_and_add_one(0, zb) > 0.0  # first visit to zb
+    for _ in range(20):
+        assert ep.score_and_add_one(0, za) == 0.0
+        assert ep.score_and_add_one(0, zb) == 0.0
+    # Push 12 distinct states to overflow capacity=8 ring buffer -> za/zb MUST STILL return 0.0!
+    for k in range(1, 13):
+        zk = np.array([0.0, float(k) * 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        assert ep.score_and_add_one(0, zk) > 0.0
+    assert ep.score_and_add_one(0, za) == 0.0
+    assert ep.score_and_add_one(0, zb) == 0.0
+    # After reset_env, za/zb are novel again in the next episode
+    ep.reset_env(0)
+    assert ep.score_and_add_one(0, za) > 0.0
+    assert ep.score_and_add_one(0, zb) > 0.0
+
+    # 3. Dishwashing curiosity: passive dirty plate spawn outside sink gives 0 delta; loading sink lights up v[40]!
+    z_empty = b.build_pair(base)[0].curiosity_state
+    st_dirty_return = json.loads(json.dumps(base))
+    st_dirty_return["items"] = [
+        {"id": 601, "name": "DirtyPlateStack", "kind": "dirty_plate_stack", "is_dirty_stack": True,
+         "plate_count": 1, "pos": [13.2, 0.6, -12.0]},
+    ]
+    z_dirty_ret = b.build_pair(st_dirty_return)[0].curiosity_state
+    assert np.allclose(z_dirty_ret, z_empty, atol=1e-6), "Passive dirty plate return must not cause curiosity noise!"
+
+    st_in_sink = json.loads(json.dumps(base))
+    st_in_sink["sinks"][0]["plate_count"] = 1
+    z_in_sink = b.build_pair(st_in_sink)[0].curiosity_state
+    assert z_in_sink[40] > 0.1 and float(np.linalg.norm(z_in_sink - z_dirty_ret)) > 0.1, \
+        "Loading dirty plate into sink must produce positive curiosity milestone!"
+
+
 

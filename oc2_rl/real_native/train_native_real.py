@@ -148,6 +148,29 @@ def combine_advantages_balanced(
     return adv_comb, betas
 
 
+def compute_guarded_ent_coef(
+    ent_start: float,
+    ent_end: float,
+    progress: float,
+    plr: Optional[RealCampaignPLR] = None,
+    recent_scores: Optional[List[float]] = None,
+    ema_full_score: float = 150.0,
+) -> float:
+    """Zero-Delivery Entropy Guard (v4.3): hold `ent_coef = ent_start` until the frontier breaks ice (>0 score)!
+
+    Prevents linear-schedule entropy collapse during the 0-delivery exploration phase while smoothly
+    annealing toward `ent_end` as frontier EMA climbs from 0 -> `ema_full_score`.
+    """
+    if plr is not None:
+        frontier_tier = max(0, int(plr.unlocked_tiers) - 1)
+        frontier_ema = float(plr.tier_mean_ema(frontier_tier))
+    else:
+        frontier_ema = float(np.mean(recent_scores[-50:])) if recent_scores else 0.0
+    deliv_prog = float(np.clip(frontier_ema / max(float(ema_full_score), 1.0), 0.0, 1.0))
+    eff_prog = min(float(np.clip(progress, 0.0, 1.0)), deliv_prog)
+    return float(ent_start) + (float(ent_end) - float(ent_start)) * eff_prog
+
+
 class NativeV4RolloutBuffer:
     def __init__(self, T: int, E: int, hidden_dim: int):
         self.T, self.E, self.H = T, E, hidden_dim
@@ -352,9 +375,14 @@ def train_native(cfg: Dict[str, Any]) -> str:
             opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
             opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
 
-            ent_coef = float(p_cfg.get("ent_coef_start", 0.012)) + (
-                float(p_cfg.get("ent_coef_end", 0.002)) - float(p_cfg.get("ent_coef_start", 0.012))
-            ) * progress
+            ent_coef = compute_guarded_ent_coef(
+                float(p_cfg.get("ent_coef_start", 0.015)),
+                float(p_cfg.get("ent_coef_end", 0.004)),
+                progress,
+                plr=plr,
+                recent_scores=recent_scores,
+                ema_full_score=float(p_cfg.get("ent_guard_full_score", 150.0)),
+            )
             int_coef = float(c_cfg.get("int_coef_start", 0.35)) + (
                 float(c_cfg.get("int_coef_end", 0.04)) - float(c_cfg.get("int_coef_start", 0.35))
             ) * progress
@@ -593,31 +621,33 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
-                        safe_am = mb_am.clone()
-                        empty_am = ~safe_am.any(dim=-1)
-                        if empty_am.any():
-                            safe_am[empty_am, MAX_ENT * 3] = True
-                        logits = logits.masked_fill(~safe_am, -1e9)
-                        dist = torch.distributions.Categorical(logits=logits)
-                        new_lp = dist.log_prob(mb_act)
-                        dec_mask = (safe_am.sum(dim=-1) > 1).float()
-                        dec_denom = dec_mask.sum().clamp_min(1.0)
-                        ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
-
-                        log_ratio = new_lp - mb_old_lp
-                        ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
-                        approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
-                        surr1 = ratio * mb_adv
-                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                        pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
-
                         ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
-                        ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
-                        vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL))
-                        ve_p_n = agent.critic.v_ext_head.normalize(ve_pred)
-                        vi_p_n = agent.critic.v_int_head.normalize(vi_pred)
-                        vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
-                        loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+
+                    # Exact FP32 masking, Categorical, log_prob, entropy, KL, and PPO/VF losses (zero bf16 quantization or fp16 overflow!)
+                    safe_am = mb_am.clone()
+                    empty_am = ~safe_am.any(dim=-1)
+                    if empty_am.any():
+                        safe_am[empty_am, MAX_ENT * 3] = True
+                    logits_f = logits.float().masked_fill(~safe_am, -1e9)
+                    dist = torch.distributions.Categorical(logits=logits_f)
+                    new_lp = dist.log_prob(mb_act)
+                    dec_mask = (safe_am.sum(dim=-1) > 1).float()
+                    dec_denom = dec_mask.sum().clamp_min(1.0)
+                    ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
+
+                    log_ratio = new_lp - mb_old_lp.float()
+                    ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
+                    approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
+                    surr1 = ratio * mb_adv.float()
+                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv.float()
+                    pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
+
+                    ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL).float())
+                    vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL).float())
+                    ve_p_n = agent.critic.v_ext_head.normalize(ve_pred.float())
+                    vi_p_n = agent.critic.v_int_head.normalize(vi_pred.float())
+                    vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
+                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
 
                     opt.zero_grad(set_to_none=True)
                     scaler.scale(loss).backward()
@@ -656,7 +686,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
             # Cooking funnel diagnostics straight from clean curiosity_state!
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
-            held_pct = 100.0 * float(np.mean(cs_flat[:, 0] > 0.25))
+            held_pct = 100.0 * float(np.mean(np.any(buf.globals_vec[..., 29] > 0.5, axis=-1)))
             chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
             pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
             plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
@@ -692,6 +722,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 "ev_ext": round(ev_ext, 3),
                 "ev_int": round(ev_int, 3),
                 "ent": round(float(np.mean(ent_m)), 4),
+                "ent_coef": round(float(ent_coef), 5),
                 "kl": round(float(np.mean(kl_m)), 5),
                 "rnd_loss": round(float(rnd_loss), 5),
                 **(plr.summary() if plr is not None else {}),
@@ -709,7 +740,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     f"sc50={rec['score_50']:5.1f} (max={rec['score_max']:.0f}) del={rec['deliv_50']:4.2f} | "
                     f"funnel[h={held_pct:4.1f}% c={chop_pct:4.1f}% p={pot_pct:4.1f}% pl={plate_pct:4.1f}% chg={chg_pct:4.0f}%] "
                     f"op[W/I/WK/T/M={op_pcts[0]}/{op_pcts[1]}/{op_pcts[2]}/{op_pcts[3]}/{op_pcts[4]}%] | "
-                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f} kl={rec['kl']:.4f}{plr_str}",
+                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f}(ec={ent_coef:.3f}) kl={rec['kl']:.4f}{plr_str}",
                     flush=True,
                 )
             if upd % int(cfg.get("save_every_updates", 20)) == 0 or upd == num_updates:
@@ -971,9 +1002,14 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             lr_scale = 1.0 - 0.75 * progress
             opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
             opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
-            ent_coef = float(p_cfg.get("ent_coef_start", 0.012)) + (
-                float(p_cfg.get("ent_coef_end", 0.002)) - float(p_cfg.get("ent_coef_start", 0.012))
-            ) * progress
+            ent_coef = compute_guarded_ent_coef(
+                float(p_cfg.get("ent_coef_start", 0.015)),
+                float(p_cfg.get("ent_coef_end", 0.004)),
+                progress,
+                plr=plr,
+                recent_scores=recent_scores,
+                ema_full_score=float(p_cfg.get("ent_guard_full_score", 150.0)),
+            )
             int_coef = float(c_cfg.get("int_coef_start", 0.35)) + (
                 float(c_cfg.get("int_coef_end", 0.04)) - float(c_cfg.get("int_coef_start", 0.35))
             ) * progress
@@ -1259,31 +1295,33 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
                     with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
                         logits, _, _ = agent.actor.forward_seq(mb_ego, mb_ent, mb_em, mb_g, mb_h0, resets=mb_rst)
-                        safe_am = mb_am.clone()
-                        empty_am = ~safe_am.any(dim=-1)
-                        if empty_am.any():
-                            safe_am[empty_am, MAX_ENT * 3] = True
-                        logits = logits.masked_fill(~safe_am, -1e9)
-                        dist = torch.distributions.Categorical(logits=logits)
-                        new_lp = dist.log_prob(mb_act)
-                        dec_mask = (safe_am.sum(dim=-1) > 1).float()
-                        dec_denom = dec_mask.sum().clamp_min(1.0)
-                        ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
-
-                        log_ratio = new_lp - mb_old_lp
-                        ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
-                        approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
-                        surr1 = ratio * mb_adv
-                        surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv
-                        pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
-
                         ve_pred, vi_pred = agent.critic(cr_ego0, cr_ego1, cr_ent0, cr_em0, cr_g0, cr_g1)
-                        ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL))
-                        vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL))
-                        ve_p_n = agent.critic.v_ext_head.normalize(ve_pred)
-                        vi_p_n = agent.critic.v_int_head.normalize(vi_pred)
-                        vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
-                        loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+
+                    # Exact FP32 masking, Categorical, log_prob, entropy, KL, and PPO/VF losses (zero bf16 quantization or fp16 overflow!)
+                    safe_am = mb_am.clone()
+                    empty_am = ~safe_am.any(dim=-1)
+                    if empty_am.any():
+                        safe_am[empty_am, MAX_ENT * 3] = True
+                    logits_f = logits.float().masked_fill(~safe_am, -1e9)
+                    dist = torch.distributions.Categorical(logits=logits_f)
+                    new_lp = dist.log_prob(mb_act)
+                    dec_mask = (safe_am.sum(dim=-1) > 1).float()
+                    dec_denom = dec_mask.sum().clamp_min(1.0)
+                    ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
+
+                    log_ratio = new_lp - mb_old_lp.float()
+                    ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
+                    approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
+                    surr1 = ratio * mb_adv.float()
+                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv.float()
+                    pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
+
+                    ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL).float())
+                    vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL).float())
+                    ve_p_n = agent.critic.v_ext_head.normalize(ve_pred.float())
+                    vi_p_n = agent.critic.v_int_head.normalize(vi_pred.float())
+                    vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
+                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
 
                     opt.zero_grad(set_to_none=True)
                     scaler.scale(loss).backward()
@@ -1333,7 +1371,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 archive_pool.submit(_save_archive_atomic, shard_path, payload)
 
             cs_flat = buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM)
-            held_pct = 100.0 * float(np.mean(cs_flat[:, 0] > 0.25))
+            held_pct = 100.0 * float(np.mean(np.any(buf.globals_vec[..., 29] > 0.5, axis=-1)))
             chop_pct = 100.0 * float(np.mean(cs_flat[:, 31] > 0.01))
             pot_pct = 100.0 * float(np.mean(cs_flat[:, 32] > 0.01))
             plate_pct = 100.0 * float(np.mean(cs_flat[:, 36] > 0.01))
@@ -1377,6 +1415,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "ev_ext": round(ev_ext, 3),
                 "ev_int": round(ev_int, 3),
                 "ent": round(float(np.mean(ent_m)), 4),
+                "ent_coef": round(float(ent_coef), 5),
                 "kl": round(float(np.mean(kl_m)), 5),
                 "rnd_loss": round(float(rnd_loss), 5),
                 **(plr.summary() if plr is not None else {}),
@@ -1395,7 +1434,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     f"sc50={rec['score_50']:5.1f} (max={rec['score_max']:.0f}) del={rec['deliv_50']:4.2f} | "
                     f"funnel[h={held_pct:4.1f}% c={chop_pct:4.1f}% p={pot_pct:4.1f}% pl={plate_pct:4.1f}% chg={chg_pct:4.0f}%] "
                     f"op[W/I/WK/T/M={op_pcts[0]}/{op_pcts[1]}/{op_pcts[2]}/{op_pcts[3]}/{op_pcts[4]}%] | "
-                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f} kl={rec['kl']:.4f}{plr_str}",
+                    f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f}(ec={ent_coef:.3f}) kl={rec['kl']:.4f}{plr_str}",
                     flush=True,
                 )
 

@@ -48,34 +48,68 @@ class RunningMeanStd:
 
 
 class EpisodicNoveltyTracker:
-    """Per-environment episodic kNN novelty memory (NGU short-term exhaustible exploration)."""
+    """Per-environment episodic kNN novelty memory (NGU short-term exhaustible exploration).
 
-    def __init__(self, num_envs: int, state_dim: int, capacity: int = 128, k: int = 5, c: float = 0.05):
+    Strictly zero-revisit: revisiting an already-visited milestone fingerprint `z` within the
+    same episode returns `0.0` and does NOT consume a ring-buffer slot, closing all reversible
+    `A <-> B` ping-pong curiosity exploits (pot-to-pot pouring, board lift/drop, platform jiggle,
+    trash-bin cycling) across every level.
+    """
+
+    def __init__(
+        self,
+        num_envs: int,
+        state_dim: int,
+        capacity: int = 128,
+        k: int = 5,
+        c: float = 0.05,
+        revisit_tol: float = 1e-4,
+    ):
         self.num_envs = num_envs
         self.state_dim = state_dim
         self.capacity = capacity
         self.k = k
         self.c = c
+        self.revisit_tol = float(revisit_tol)
         self._mem = np.zeros((num_envs, capacity, state_dim), dtype=np.float32)
         self._len = np.zeros((num_envs,), dtype=np.int32)
         self._ptr = np.zeros((num_envs,), dtype=np.int32)
+        # Unbounded per-episode visited fingerprint set so ring wraparound never resurrects old states
+        self._seen: list[set[bytes]] = [set() for _ in range(num_envs)]
 
     def reset_env(self, env_idx: int) -> None:
-        self._len[env_idx] = 0
-        self._ptr[env_idx] = 0
+        e = int(env_idx)
+        self._len[e] = 0
+        self._ptr[e] = 0
+        self._seen[e].clear()
 
     def reset_all(self) -> None:
         self._len.fill(0)
         self._ptr.fill(0)
+        for s in self._seen:
+            s.clear()
+
+    @staticmethod
+    def _quant_key(z: np.ndarray) -> bytes:
+        # Quantize to 1e-3 grid (matches discrete-milestone `delta_cs > 1e-3` gate)
+        return np.rint(z * 1000.0).astype(np.int32).tobytes()
 
     def score_and_add_one(self, env_idx: int, z: np.ndarray) -> float:
-        """Compute episodic novelty r_ep in [0.05, 1.5] for a single env slot and insert into its memory."""
+        """Compute episodic novelty r_ep in {0.0} U [0.05, 1.5] for a single env slot and insert if novel."""
         e = int(env_idx)
+        zf = np.asarray(z, dtype=np.float32)
+        key = self._quant_key(zf)
+        if key in self._seen[e]:
+            return 0.0
+
         n = int(self._len[e])
         val = 1.0
         if n > 0:
             mem = self._mem[e, :n]
-            d2 = np.sum((mem - z[None, :]) ** 2, axis=-1)
+            d2 = np.sum((mem - zf[None, :]) ** 2, axis=-1)
+            if float(np.min(d2)) < self.revisit_tol * self.revisit_tol:
+                self._seen[e].add(key)
+                return 0.0
             if n > self.k:
                 top_d2 = np.partition(d2, self.k)[: self.k]
             else:
@@ -83,8 +117,10 @@ class EpisodicNoveltyTracker:
             eps = 0.02
             sim_sum = float(np.sum(eps / (top_d2 + eps)))
             val = float(1.0 / (math.sqrt(sim_sum) + self.c))
+
+        self._seen[e].add(key)
         p = int(self._ptr[e])
-        self._mem[e, p] = z
+        self._mem[e, p] = zf
         self._ptr[e] = (p + 1) % self.capacity
         if n < self.capacity:
             self._len[e] = n + 1

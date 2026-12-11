@@ -16,7 +16,16 @@ from oc2_rl.real_native.native_env import MVP_4_SCENES, OC2NativeRealEnv
 from oc2_rl.real_native.native_model import NativeRealMAPPOAgent
 
 
-def evaluate(ckpt_path: str, game_dir: str, scenes: List[str], port: int = 8990, device_str: str = "cpu") -> None:
+def evaluate(
+    ckpt_path: str,
+    game_dir: str,
+    scenes: List[str],
+    port: int = 8990,
+    device_str: str = "cpu",
+    windowed: bool = False,
+    skill_timescale: float = 2.0,
+    max_steps: int = 400,
+) -> None:
     device = torch.device(device_str)
     ck = torch.load(ckpt_path, map_location=device, weights_only=False)
     agent = NativeRealMAPPOAgent().to(device)
@@ -28,9 +37,11 @@ def evaluate(ckpt_path: str, game_dir: str, scenes: List[str], port: int = 8990,
         port=port,
         scenes=scenes,
         max_skill_dt=1.0,
-        max_steps=400,
+        max_steps=max_steps,
         d4_augment=False,
         max_idle_sec=120.0,
+        skill_timescale=skill_timescale,
+        windowed=windowed,
     )
     scores = []
     try:
@@ -70,5 +81,12 @@ if __name__ == "__main__":
     ap.add_argument("--scenes", nargs="+", default=MVP_4_SCENES)
     ap.add_argument("--port", type=int, default=8990)
     ap.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--windowed", action="store_true", help="Show a visible game window (for screen recording).")
+    ap.add_argument("--skill-timescale", type=float, default=2.0)
+    ap.add_argument("--max-steps", type=int, default=400)
     args = ap.parse_args()
-    evaluate(args.ckpt, args.game_dir, args.scenes, port=args.port, device_str=args.device)
+    evaluate(
+        args.ckpt, args.game_dir, args.scenes,
+        port=args.port, device_str=args.device,
+        windowed=args.windowed, skill_timescale=args.skill_timescale, max_steps=args.max_steps,
+    )

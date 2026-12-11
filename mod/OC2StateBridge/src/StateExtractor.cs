@@ -87,6 +87,11 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
         private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
+        private static readonly System.Collections.Generic.HashSet<int> _onFireIds = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.List<ServerFlammable> _liveFires = new System.Collections.Generic.List<ServerFlammable>(32);
+        private static readonly ServerPlayerAttachmentCarrier[] _chefCarriers = new ServerPlayerAttachmentCarrier[2];
+        private static readonly GameObject[] _chefHeldObjs = new GameObject[2];
+        private static readonly bool[] _chefCanThrow = new bool[2];
         private static float _nextV4StationScan = 0f;
         private static string _v4StationScene = "";
         private static readonly RaycastHit[] _rayHits = new RaycastHit[16];
@@ -114,12 +119,13 @@ namespace OC2StateBridge
             _nextCookerScan = 0f;
             _nextMixerScan = 0f;
             _nextSinkScan = 0f;
-            _nextFlammableScan = 0f;
             _nextItemScan = 0f;
             _v4Stations.Clear();
             _v4Platforms.Clear();
             _itemHostIdx.Clear();
             _objById.Clear();
+            _onFireIds.Clear();
+            _liveFires.Clear();
             _colRoleCache.Clear();
             _colTravCache.Clear();
             _cachedHazardMask = 0;
@@ -301,6 +307,7 @@ namespace OC2StateBridge
             WritePlayers(w, sceneChanged);
             EnsureV4StationsCache(curScene, sceneChanged);
             RefreshItemHostMap();
+            RefreshChefStatesAndFires();
             WriteCookers(w, sceneChanged);
             WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
@@ -670,6 +677,284 @@ namespace OC2StateBridge
             }
         }
 
+        private static bool CanObjectBeThrown(GameObject go)
+        {
+            if (go == null) return false;
+            ServerThrowableItem sti = go.GetComponent<ServerThrowableItem>();
+            if (sti != null)
+            {
+                try { return sti.CanHandleThrow(null, Vector2.up); }
+                catch { return false; }
+            }
+            return go.GetComponent<ThrowableItem>() != null;
+        }
+
+        private static bool IsGhostOrStackedItem(GameObject go)
+        {
+            if (go == null || !go.activeInHierarchy) return true;
+            ServerPlate sp = go.GetComponent<ServerPlate>();
+            if (sp != null && sp.IsReserved()) return true;
+            Transform par = go.transform.parent;
+            if (par != null && par.GetComponentInParent<PlateStackBase>() != null) return true;
+            ServerHandlePickupReferral refP = go.GetComponent<ServerHandlePickupReferral>();
+            if (refP != null && refP.enabled)
+            {
+                IHandlePickup rf = refP.GetHandlePickupReferree();
+                if (rf is ServerRubbishBin || rf is ServerTeleportalAttachmentSender || rf is ServerTeleportalAttachmentReceiver)
+                    return true;
+            }
+            return false;
+        }
+
+        private static void RefreshChefStatesAndFires()
+        {
+            for (int pi = 0; pi < 2; pi++)
+            {
+                _chefCarriers[pi] = null;
+                _chefHeldObjs[pi] = null;
+                _chefCanThrow[pi] = false;
+                if (_players != null && pi < _players.Length && _players[pi] != null)
+                {
+                    ServerPlayerAttachmentCarrier sac = _players[pi].GetComponent<ServerPlayerAttachmentCarrier>();
+                    _chefCarriers[pi] = sac;
+                    if (sac != null)
+                    {
+                        try
+                        {
+                            GameObject h = sac.InspectCarriedItem();
+                            _chefHeldObjs[pi] = h;
+                            _chefCanThrow[pi] = CanObjectBeThrown(h);
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            _onFireIds.Clear();
+            _liveFires.Clear();
+            try
+            {
+                foreach (ServerFlammable f in ServerFlammable.GetAllOnFire())
+                {
+                    if (f != null && f.gameObject != null && f.OnFire())
+                    {
+                        _liveFires.Add(f);
+                        _onFireIds.Add(f.gameObject.GetInstanceID());
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static int GetContainerContentsCount(GameObject go)
+        {
+            if (go == null) return 0;
+            try
+            {
+                IIngredientContents ic = go.RequestInterface<IIngredientContents>();
+                return ic != null ? ic.GetContentsCount() : 0;
+            }
+            catch { return 0; }
+        }
+
+        private static void ComputeStationMasks(CachedStationInfo st, bool onFire, out int pInt, out int pWrk, out int pThr)
+        {
+            pInt = 0;
+            pWrk = 0;
+            pThr = 0;
+            if (onFire || st.Go == null) return;
+            PlacementContext pctx = new PlacementContext(PlacementContext.Source.Player);
+
+            for (int pi = 0; pi < 2; pi++)
+            {
+                if (_players == null || pi >= _players.Length || _players[pi] == null) continue;
+                GameObject pgo = _players[pi];
+                ServerPlayerAttachmentCarrier carrier = _chefCarriers[pi];
+                if (carrier == null) continue;
+                GameObject held = _chefHeldObjs[pi];
+                int bit = (1 << pi);
+                bool canInt = false;
+                bool canWrk = false;
+                bool canThr = false;
+
+                try
+                {
+                    if (st.Portal != null)
+                    {
+                        bool hasExit = (st.Portal.m_exitPortal != null);
+                        canInt = hasExit && (st.AcceptsPlayer || (held != null && st.AcceptsItem));
+                        if (hasExit && held != null && _chefCanThrow[pi] && st.AcceptsItem) canThr = true;
+                    }
+                    else if (st.Kind == "switch_portal")
+                    {
+                        if (held == null)
+                        {
+                            ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
+                            canInt = (ci != null) ? ci.CanInteract(pgo) : true;
+                        }
+                    }
+                    else if (st.Kind == "serving")
+                    {
+                        if (held != null && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
+                        {
+                            if (st.AttachStation == null || !st.AttachStation.HasItem())
+                            {
+                                IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                                canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            }
+                        }
+                    }
+                    else if (st.Kind == "bin")
+                    {
+                        if (held != null && held.RequestInterface<IDisposalBehaviour>() != null)
+                        {
+                            bool isEmptyContainer = (held.GetComponent<ServerContentsDisposalBehaviour>() != null && GetContainerContentsCount(held) <= 0);
+                            if (!isEmptyContainer)
+                            {
+                                IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                                canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            }
+                        }
+                    }
+                    else if (st.Kind == "washing")
+                    {
+                        if (held != null)
+                        {
+                            WashingStation ws = st.Go.GetComponent<WashingStation>();
+                            canInt = (ws != null && held.GetComponent<DirtyPlateStack>() != null);
+                        }
+                        else
+                        {
+                            ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
+                            canWrk = (ci != null && ci.CanInteract(pgo));
+                        }
+                    }
+                    else if (st.Kind == "plate_slot")
+                    {
+                        if (held == null && st.AttachStation != null && st.AttachStation.HasItem())
+                        {
+                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
+                            canInt = (hp != null && hp.CanHandlePickup(carrier));
+                        }
+                    }
+                    else if (st.Kind == "crate")
+                    {
+                        if (held == null)
+                        {
+                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
+                            canInt = (hp != null && hp.CanHandlePickup(carrier));
+                        }
+                        else if (st.AttachStation != null)
+                        {
+                            IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                            canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                        }
+                    }
+                    else
+                    {
+                        // counter, conveyor, chopping_board, cooker_station
+                        if (held == null)
+                        {
+                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
+                            canInt = (hp != null && hp.CanHandlePickup(carrier));
+                            if (st.Kind == "chopping_board")
+                            {
+                                ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
+                                canWrk = (ci != null && ci.CanInteract(pgo));
+                            }
+                        }
+                        else
+                        {
+                            IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                            canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            if (_chefCanThrow[pi])
+                            {
+                                ServerAttachStation sas = st.Go.GetComponent<ServerAttachStation>();
+                                AttachStation ast = st.Go.GetComponent<AttachStation>();
+                                if (sas != null && !sas.HasItem() && (ast == null || ast.m_canCatch))
+                                {
+                                    canThr = sas.CanAttachToSelf(held, pctx);
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (canInt) pInt |= bit;
+                if (canWrk) pWrk |= bit;
+                if (canThr) pThr |= bit;
+            }
+        }
+
+        private static void ComputeItemMasks(GameObject go, bool heldNow, bool isFlying, string hostKind, GameObject hostGo, bool onFire,
+            out int pInt, out int pWrk, out int pThr)
+        {
+            pInt = 0;
+            pWrk = 0;
+            pThr = 0;
+            if (heldNow || isFlying || onFire || go == null) return;
+            PlacementContext pctx = new PlacementContext(PlacementContext.Source.Player);
+
+            for (int pi = 0; pi < 2; pi++)
+            {
+                if (_players == null || pi >= _players.Length || _players[pi] == null) continue;
+                GameObject pgo = _players[pi];
+                ServerPlayerAttachmentCarrier carrier = _chefCarriers[pi];
+                if (carrier == null) continue;
+                GameObject held = _chefHeldObjs[pi];
+                int bit = (1 << pi);
+                bool canInt = false;
+                bool canWrk = false;
+                bool canThr = false;
+
+                try
+                {
+                    GameObject effGo = (hostGo != null) ? hostGo : go;
+                    if (held == null)
+                    {
+                        IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(effGo);
+                        if (hp == null && effGo != go) hp = PlayerControlsHelper.GetControllingPickupHandler_Server(go);
+                        canInt = (hp != null && hp.CanHandlePickup(carrier));
+                        if (hostKind == "chopping_board" && hostGo != null && go.GetComponent<WorkableItem>() != null)
+                        {
+                            ClientInteractable ci = hostGo.GetComponent<ClientInteractable>();
+                            canWrk = (ci != null && ci.CanInteract(pgo));
+                        }
+                    }
+                    else if (held != go)
+                    {
+                        IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(effGo);
+                        if (pl == null && effGo != go) pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(go);
+                        canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                        if (_chefCanThrow[pi])
+                        {
+                            ICatchable catchable = held.RequestInterface<ICatchable>();
+                            if (catchable != null)
+                            {
+                                IHandleCatch catcher = go.RequestInterface<IHandleCatch>();
+                                if (catcher == null && go.GetComponent<CleanPlateStack>() != null)
+                                {
+                                    ServerStack ss = go.GetComponent<ServerStack>();
+                                    GameObject top = ss != null ? ss.InspectTopOfStack() : null;
+                                    if (top != null) catcher = top.RequestInterface<IHandleCatch>();
+                                }
+                                if (catcher != null)
+                                {
+                                    canThr = catcher.CanHandleCatch(catchable, Vector2.up);
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                if (canInt) pInt |= bit;
+                if (canWrk) pWrk |= bit;
+                if (canThr) pThr |= bit;
+            }
+        }
+
         private static void RebuildV4StationsCache(string curScene)
         {
             bool newScene = (curScene != _v4StationScene);
@@ -950,13 +1235,10 @@ namespace OC2StateBridge
                         _objById[_items[i].gameObject.GetInstanceID()] = _items[i].gameObject;
                 }
             }
-            if (_flammables != null)
+            for (int i = 0; i < _liveFires.Count; i++)
             {
-                for (int i = 0; i < _flammables.Length; i++)
-                {
-                    if (_flammables[i] != null && _flammables[i].gameObject != null)
-                        _objById[_flammables[i].gameObject.GetInstanceID()] = _flammables[i].gameObject;
-                }
+                if (_liveFires[i] != null && _liveFires[i].gameObject != null)
+                    _objById[_liveFires[i].gameObject.GetInstanceID()] = _liveFires[i].gameObject;
             }
 
             w.Key("stations");
@@ -972,11 +1254,19 @@ namespace OC2StateBridge
                     : st.Go.transform.position;
 
                 bool hasItem = (st.AttachStation != null && st.AttachStation.HasItem());
+                bool stOnFire = _onFireIds.Contains(st.Id);
+                int pInt, pWrk, pThr;
+                ComputeStationMasks(st, stOnFire, out pInt, out pWrk, out pThr);
                 w.BeginObject();
                 w.Key("id"); w.Value(st.Id);
                 w.Key("kind"); w.Value(st.Kind);
                 w.Key("pos"); WriteVec3(w, pos);
                 w.Key("has_item"); w.Value(hasItem);
+                if (stOnFire) { w.Key("on_fire"); w.Value(true); }
+                w.Key("p_int"); w.Value(pInt);
+                w.Key("p_wrk"); w.Value(pWrk);
+                w.Key("p_thr"); w.Value(pThr);
+                if (st.AttachStation != null) { w.Key("has_attach"); w.Value(true); }
                 if (!string.IsNullOrEmpty(st.Spawns)) { w.Key("spawns"); w.Value(st.Spawns); }
                 if (st.Choppable) { w.Key("choppable"); w.Value(true); }
                 if (st.Throwable) { w.Key("throwable"); w.Value(true); }
@@ -1291,6 +1581,7 @@ namespace OC2StateBridge
             {
                 if (pa == null) continue;
                 GameObject go = pa.gameObject;
+                if (IsGhostOrStackedItem(go)) continue;
                 w.BeginObject();
                 w.Key("id"); w.Value(go.GetInstanceID());
                 w.Key("name"); w.Value(CleanName(go.name));
@@ -1305,11 +1596,23 @@ namespace OC2StateBridge
                 bool isCookPrep = go.GetComponent<CookablePreparationContainer>() != null;
                 if (isPrep) { w.Key("is_prep_container"); w.Value(true); }
                 if (isCookPrep) { w.Key("is_cookable_prep"); w.Value(true); }
-                w.Key("is_throwable"); w.Value(go.GetComponent<ThrowableItem>() != null);
+                ServerThrowableItem stiItem = go.GetComponent<ServerThrowableItem>();
+                bool isFlying = (stiItem != null && stiItem.IsFlying());
+                w.Key("is_throwable"); w.Value(CanObjectBeThrown(go));
+                if (isFlying) { w.Key("is_flying"); w.Value(true); }
                 if (go.GetComponent<Plate>() != null || go.GetComponent<CookableContainer>() != null ||
                     go.GetComponent<MixableContainer>() != null || isPrep)
                 {
                     w.Key("contents"); WriteContents(w, go);
+                }
+                else if (go.GetComponent<CleanPlateStack>() != null)
+                {
+                    ServerStack ss = go.GetComponent<ServerStack>();
+                    GameObject topPl = ss != null ? ss.InspectTopOfStack() : null;
+                    if (topPl != null && GetContainerContentsCount(topPl) > 0)
+                    {
+                        w.Key("contents"); WriteContents(w, topPl);
+                    }
                 }
                 ServerCookingHandler sch = go.GetComponent<ServerCookingHandler>();
                 if (sch != null)
@@ -1335,12 +1638,14 @@ namespace OC2StateBridge
                     w.Key("is_mixed"); w.Value(smh.IsMixed());
                     w.Key("is_overmixed"); w.Value(smh.IsOverMixed());
                 }
-                // v4.1 exact physical host station & on_cooker truth (zero distance guessing!)
+                // v4.3 exact physical host station, host_on_fire & on_cooker truth (zero distance guessing!)
                 int iidForHost = go.GetInstanceID();
                 bool heldNow = _heldIds.Contains(iidForHost);
                 string hostKind = heldNow ? "held" : "floor";
                 int hostId = 0;
+                GameObject hostGo = null;
                 bool onCooker = false;
+                bool hostOnFire = false;
                 if (!heldNow)
                 {
                     int hIdx;
@@ -1348,7 +1653,9 @@ namespace OC2StateBridge
                     {
                         CachedStationInfo hst = _v4Stations[hIdx];
                         hostId = hst.Id;
+                        hostGo = hst.Go;
                         hostKind = hst.IsMixingStation ? "mixing_station" : hst.Kind;
+                        hostOnFire = _onFireIds.Contains(hostId);
                         if (sch != null && hst.CookerComp != null)
                         {
                             try { onCooker = (hst.CookerComp.m_stationType == sch.GetRequiredStationType()); }
@@ -1363,18 +1670,24 @@ namespace OC2StateBridge
                 w.Key("host_id"); w.Value(hostId);
                 w.Key("host_kind"); w.Value(hostKind);
                 w.Key("on_cooker"); w.Value(onCooker);
+                if (hostOnFire) { w.Key("host_on_fire"); w.Value(true); }
+                bool selfOnFire = false;
                 ServerFlammable iflm = go.GetComponent<ServerFlammable>();
                 if (iflm != null)
                 {
-                    bool ion = false;
-                    try { ion = iflm.OnFire(); } catch { }
-                    w.Key("on_fire"); w.Value(ion);
-                    if (ion)
+                    try { selfOnFire = iflm.OnFire(); } catch { }
+                    w.Key("on_fire"); w.Value(selfOnFire);
+                    if (selfOnFire)
                     {
                         float fs = ToFloat(GetField(iflm, "m_fireStrength"));
                         w.Key("fire_strength"); w.Value(fs >= 0f ? fs : 1.0f);
                     }
                 }
+                int ipInt, ipWrk, ipThr;
+                ComputeItemMasks(go, heldNow, isFlying, hostKind, hostGo, selfOnFire || hostOnFire, out ipInt, out ipWrk, out ipThr);
+                w.Key("p_int"); w.Value(ipInt);
+                w.Key("p_wrk"); w.Value(ipWrk);
+                w.Key("p_thr"); w.Value(ipThr);
                 ClientPlateStackBase ps = go.GetComponent<ClientPlateStackBase>();
                 if (ps != null)
                 {
@@ -2423,35 +2736,54 @@ namespace OC2StateBridge
             w.EndArray();
         }
 
-        private static ServerFlammable[] _flammables = new ServerFlammable[0];
-        private static float _nextFlammableScan;
-
         private static void WriteFires(JsonWriter w, bool forceScan)
         {
-            if (forceScan || Time.time >= _nextFlammableScan)
-            {
-                _nextFlammableScan = Time.time + 2f;
-                try { _flammables = UnityEngine.Object.FindObjectsOfType<ServerFlammable>(); }
-                catch { _flammables = new ServerFlammable[0]; }
-            }
             w.Key("fires");
             w.BeginArray();
-            foreach (ServerFlammable f in _flammables)
+            if (_liveFires.Count > 0)
             {
-                if (f == null) continue;
-                bool lit = false;
-                try { lit = f.OnFire(); } catch { }
-                if (!lit) continue;
-                w.BeginObject();
-                w.Key("id"); w.Value(f.gameObject.GetInstanceID());
-                Vector3 pos = f.transform.position;
-                w.Key("pos"); WriteVec3(w, pos);
-                w.Key("grid"); WriteGridIndex(w, pos);
-                float fstr = ToFloat(GetField(f, "m_fireStrength"));
-                w.Key("intensity"); w.Value(fstr >= 0f ? fstr : 1.0f);
-                Flammable flCfg = f.GetComponent<Flammable>();
-                if (flCfg != null) { w.Key("spread_radius"); w.Value(flCfg.m_fireSpreadRadius); }
-                w.EndObject();
+                for (int i = 0; i < _liveFires.Count; i++)
+                {
+                    ServerFlammable f = _liveFires[i];
+                    if (f == null || f.gameObject == null) continue;
+                    bool lit = false;
+                    try { lit = f.OnFire(); } catch { }
+                    if (!lit) continue;
+                    w.BeginObject();
+                    w.Key("id"); w.Value(f.gameObject.GetInstanceID());
+                    Vector3 pos = f.transform.position;
+                    w.Key("pos"); WriteVec3(w, pos);
+                    w.Key("grid"); WriteGridIndex(w, pos);
+                    float fstr = ToFloat(GetField(f, "m_fireStrength"));
+                    w.Key("intensity"); w.Value(fstr >= 0f ? fstr : 1.0f);
+                    Flammable flCfg = f.GetComponent<Flammable>();
+                    if (flCfg != null) { w.Key("spread_radius"); w.Value(flCfg.m_fireSpreadRadius); }
+                    w.EndObject();
+                }
+            }
+            else
+            {
+                try
+                {
+                    foreach (ServerFlammable f in ServerFlammable.GetAllOnFire())
+                    {
+                        if (f == null || f.gameObject == null) continue;
+                        bool lit = false;
+                        try { lit = f.OnFire(); } catch { }
+                        if (!lit) continue;
+                        w.BeginObject();
+                        w.Key("id"); w.Value(f.gameObject.GetInstanceID());
+                        Vector3 pos = f.transform.position;
+                        w.Key("pos"); WriteVec3(w, pos);
+                        w.Key("grid"); WriteGridIndex(w, pos);
+                        float fstr = ToFloat(GetField(f, "m_fireStrength"));
+                        w.Key("intensity"); w.Value(fstr >= 0f ? fstr : 1.0f);
+                        Flammable flCfg = f.GetComponent<Flammable>();
+                        if (flCfg != null) { w.Key("spread_radius"); w.Value(flCfg.m_fireSpreadRadius); }
+                        w.EndObject();
+                    }
+                }
+                catch { }
             }
             w.EndArray();
         }
@@ -2500,9 +2832,23 @@ namespace OC2StateBridge
             w.BeginObject();
             w.Key("id"); w.Value(item.GetInstanceID());
             w.Key("name"); w.Value(CleanName(item.name));
+            w.Key("kind"); w.Value(ClassifyItem(item));
             w.Key("is_plate"); w.Value(item.GetComponent<Plate>() != null);
-            w.Key("is_throwable"); w.Value(item.GetComponent<ThrowableItem>() != null);
+            w.Key("is_dirty_stack"); w.Value(item.GetComponent<DirtyPlateStack>() != null);
+            w.Key("is_clean_stack"); w.Value(item.GetComponent<CleanPlateStack>() != null);
+            w.Key("is_utensil"); w.Value(item.GetComponent<CookableContainer>() != null || item.GetComponent<MixableContainer>() != null);
+            w.Key("is_extinguisher"); w.Value(item.GetComponent<FireExtinguishSpray>() != null);
+            w.Key("is_prep_container"); w.Value(item.GetComponent<PreparationContainer>() != null);
+            w.Key("is_cookable_prep"); w.Value(item.GetComponent<CookablePreparationContainer>() != null);
+            w.Key("is_throwable"); w.Value(CanObjectBeThrown(item));
             w.Key("is_workable"); w.Value(item.GetComponent<WorkableItem>() != null);
+            ServerCookingHandler sch = item.GetComponent<ServerCookingHandler>();
+            if (sch != null)
+            {
+                w.Key("cook_station_type"); w.Value(sch.GetRequiredStationType().ToString());
+                w.Key("is_cooked"); w.Value(sch.IsCooked());
+                w.Key("is_burning"); w.Value(sch.IsBurning());
+            }
             string ordNode = GetOrderNodeName(item);
             if (ordNode != null) { w.Key("order_node"); w.Value(ordNode); }
             w.Key("pos"); WriteVec3(w, item.transform.position);

@@ -213,7 +213,12 @@ namespace OC2StateBridge
             if (op == OP_THROW_AT && pgo != null)
             {
                 GameObject held = GetHeldObj(pgo);
-                if (held == null || held.GetComponent<ThrowableItem>() == null)
+                ServerThrowableItem sti = held != null ? held.GetComponent<ServerThrowableItem>() : null;
+                bool canThrowNow = (held != null) && (
+                    (sti != null && sti.CanHandleThrow(null, Vector2.up)) ||
+                    (sti == null && held.GetComponent<ThrowableItem>() != null)
+                );
+                if (!canThrowNow)
                 {
                     t.Status = "invalid";
                     t.Phase = 3;
@@ -1177,6 +1182,7 @@ namespace OC2StateBridge
         {
             if (target == null) return false;
             ServerFlammable sf = target.GetComponent<ServerFlammable>();
+            if (sf == null) sf = target.GetComponentInParent<ServerFlammable>();
             if (sf == null) return false;
             try { return sf.OnFire(); } catch { return false; }
         }

@@ -78,12 +78,16 @@ def apply_chef_commitment_mask(
     matches = np.where(obs.entity_ids == int(tid))[0]
     if matches.size == 0:
         return False
-    slot_idx = int(matches[0])
-    act_idx = slot_idx * NUM_ENTITY_SKILLS + sk_off
-    if not (0 <= act_idx < MAX_ACTIONS) or not bool(obs.action_mask[act_idx]):
+    chosen_act = -1
+    for m_idx in matches:
+        act_idx = int(m_idx) * NUM_ENTITY_SKILLS + sk_off
+        if 0 <= act_idx < MAX_ACTIONS and bool(obs.action_mask[act_idx]):
+            chosen_act = act_idx
+            break
+    if chosen_act < 0:
         return False
     obs.action_mask[:] = False
-    obs.action_mask[act_idx] = True
+    obs.action_mask[chosen_act] = True
     return True
 
 ALL_44_REAL_SCENES: List[str] = [
@@ -274,6 +278,7 @@ class OC2NativeRealEnv:
         max_commit_dt: float = 3.6,
         commit_stall_dt: float = 0.50,
         seed: int = 0,
+        windowed: bool = False,
     ):
         self.game_dir = os.path.abspath(game_dir)
         self._port_pool = port_pool
@@ -295,6 +300,7 @@ class OC2NativeRealEnv:
         self.max_commit_dt = float(max_commit_dt)
         self.commit_stall_dt = float(commit_stall_dt)
         self.rng = random.Random(seed)
+        self.windowed = bool(windowed)
 
         self._proc: Optional[subprocess.Popen] = None
         self._cli: Optional[BridgeClient] = None
@@ -316,6 +322,7 @@ class OC2NativeRealEnv:
         self._commit_tid: List[int] = [0, 0]
         self._commit_dt: List[float] = [0.0, 0.0]
         self._commit_stall_dt: List[float] = [0.0, 0.0]
+        self._commit_was_working: List[bool] = [False, False]
         self._commit_anchor: List[Optional[Tuple[float, float]]] = [None, None]
         self._last_player_xz: List[Optional[Tuple[float, float]]] = [None, None]
 
@@ -369,7 +376,11 @@ class OC2NativeRealEnv:
         else:
             run_dir = self.game_dir
             exe = os.path.join(self.game_dir, "Overcooked2.exe")
-            cmd = [exe, "-batchmode", "-nographics", "-logFile", "NUL"]
+            if self.windowed:
+                # Visible 720p window for screen recording (no -batchmode/-nographics).
+                cmd = [exe, "-screen-width", "1280", "-screen-height", "720", "-screen-fullscreen", "0", "-logFile", "NUL"]
+            else:
+                cmd = [exe, "-batchmode", "-nographics", "-logFile", "NUL"]
             popen_kwargs = {}
 
         self._proc = subprocess.Popen(
@@ -504,7 +515,7 @@ class OC2NativeRealEnv:
             )
             if saw_reload and cur_sc == scene and round_active and n_pl >= 2 and t_el < 12.0 and score == 0.0:
                 self._cli.set_paused(True)
-                self._cli.set_headless(True)
+                self._cli.set_headless(not self.windowed)
                 self._cli.set_mode("drive")
                 self._cli.set_paused(True)
                 # 1 tiny 0.12s warmup tick at 25Hz so initial orders/utensils are 100% settled!
@@ -548,6 +559,7 @@ class OC2NativeRealEnv:
         self._commit_tid = [0, 0]
         self._commit_dt = [0.0, 0.0]
         self._commit_stall_dt = [0.0, 0.0]
+        self._commit_was_working = [False, False]
         self._commit_anchor = [None, None]
         self._last_player_xz = [
             (float(pls0[ci]["pos"][0]), float(pls0[ci]["pos"][2]))
@@ -583,6 +595,7 @@ class OC2NativeRealEnv:
                 self._commit_tid[ci] = tidi
                 self._commit_dt[ci] = 0.0
                 self._commit_stall_dt[ci] = 0.0
+                self._commit_was_working[ci] = False
                 self._commit_anchor[ci] = self._last_player_xz[ci]
 
         st = self._cli.step_skill_2p(
@@ -618,8 +631,13 @@ class OC2NativeRealEnv:
         terminated = (not round_active) or (self._step_count >= 5 and t_rem <= 0.05)
         truncated = (not terminated) and (self._step_count >= self._cur_ep_max_steps)
 
+        skill_statuses = [c.get("status", "") for c in chefs_meta]
+        pinned_ids = (
+            self._commit_tid[0] if (self.commit_skills and not (terminated or truncated) and len(skill_statuses) > 0 and skill_statuses[0] in ("moving", "working")) else 0,
+            self._commit_tid[1] if (self.commit_skills and not (terminated or truncated) and len(skill_statuses) > 1 and skill_statuses[1] in ("moving", "working")) else 0,
+        )
         obs_pair = self._obs_builder.build_pair(
-            st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id
+            st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id, pinned_ids=pinned_ids,
         )
         pls_now = st.get("players") or []
         now_xz = [
@@ -628,7 +646,6 @@ class OC2NativeRealEnv:
             for ci in range(2)
         ]
         self._last_player_xz = now_xz
-        skill_statuses = [c.get("status", "") for c in chefs_meta]
 
         # Per-Chef Event-Driven Commitment: keep busy chef locked onto its active target so
         # teammate's fast 0.16s interactions/stalls NEVER interrupt long cross-kitchen walks or chops!
@@ -636,18 +653,25 @@ class OC2NativeRealEnv:
         if self.commit_skills and not (terminated or truncated):
             for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
                 st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
-                self._commit_dt[ci] += dt_used
                 if st_ci == "working":
+                    if not self._commit_was_working[ci]:
+                        # Grant full working budget when transitioning from moving -> working!
+                        self._commit_dt[ci] = 0.0
+                        self._commit_was_working[ci] = True
+                    self._commit_dt[ci] += dt_used
                     self._commit_stall_dt[ci] = 0.0
-                elif now_xz[ci] is not None and self._commit_anchor[ci] is not None:
-                    moved = math.hypot(now_xz[ci][0] - self._commit_anchor[ci][0], now_xz[ci][1] - self._commit_anchor[ci][1])
-                    if moved >= 0.18:
+                else:
+                    self._commit_was_working[ci] = False
+                    self._commit_dt[ci] += dt_used
+                    if now_xz[ci] is not None and self._commit_anchor[ci] is not None:
+                        moved = math.hypot(now_xz[ci][0] - self._commit_anchor[ci][0], now_xz[ci][1] - self._commit_anchor[ci][1])
+                        if moved >= 0.18:
+                            self._commit_anchor[ci] = now_xz[ci]
+                            self._commit_stall_dt[ci] = 0.0
+                        else:
+                            self._commit_stall_dt[ci] += dt_used
+                    elif now_xz[ci] is not None:
                         self._commit_anchor[ci] = now_xz[ci]
-                        self._commit_stall_dt[ci] = 0.0
-                    else:
-                        self._commit_stall_dt[ci] += dt_used
-                elif now_xz[ci] is not None:
-                    self._commit_anchor[ci] = now_xz[ci]
                 kept = apply_chef_commitment_mask(
                     obs_pair[ci], opi, tidi, st_ci,
                     self._commit_dt[ci], self._commit_stall_dt[ci],
@@ -659,12 +683,14 @@ class OC2NativeRealEnv:
                     self._commit_tid[ci] = 0
                     self._commit_dt[ci] = 0.0
                     self._commit_stall_dt[ci] = 0.0
+                    self._commit_was_working[ci] = False
                     self._commit_anchor[ci] = now_xz[ci]
         else:
             self._commit_op = [0, 0]
             self._commit_tid = [0, 0]
             self._commit_dt = [0.0, 0.0]
             self._commit_stall_dt = [0.0, 0.0]
+            self._commit_was_working = [False, False]
             self._commit_anchor = [None, None]
 
         self._last_obs = obs_pair
