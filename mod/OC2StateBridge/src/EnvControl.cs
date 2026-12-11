@@ -151,6 +151,32 @@ namespace OC2StateBridge
         }
 
         /// <summary>
+        /// Overcooked! 2 freezes the round timer (and therefore ALL order expiration) until the
+        /// first delivery whenever m_recipesBeforeTimerStarts > 0 (ServerCampaignMode.Begin
+        /// registers a Suppressor on the ServerRoundTimer). Under RL exploration this is a
+        /// degenerate incentive: never delivering yields exactly 0 while delivering once activates
+        /// -30/order timeouts, so the optimal policy is "never cook" and every episode burns the
+        /// artificial max_steps cap. We release the suppressor at round start so the timer and
+        /// order expiry run natively from t=0; episodes then end at the level's real time_limit.
+        /// </summary>
+        public static void SkipFirstOrderTimerFreeze(ServerKitchenFlowControllerBase flow, ManualLogSource log)
+        {
+            try
+            {
+                if (flow == null) return;
+                IServerRoundTimer roundTimer = flow.RoundTimer;
+                if (roundTimer == null || roundTimer.Suppressor == null) return;
+                if (!roundTimer.IsSuppressed) return;
+                roundTimer.Suppressor.Reset();
+                if (log != null) log.LogInfo("[OC2Bridge] recipes_before_timer_starts skipped: round timer + order expiry run from t=0");
+            }
+            catch (Exception e)
+            {
+                if (log != null) log.LogWarning("[OC2Bridge] SkipFirstOrderTimerFreeze failed: " + e.Message);
+            }
+        }
+
+        /// <summary>
         /// Called every Plugin.Update. Automatically dismisses level tutorial popups and
         /// fast-forwards Ready/Go countdowns so round_active starts immediately (~0.2s wall)
         /// with zero 100-step intro freeze.
@@ -241,6 +267,7 @@ namespace OC2StateBridge
                 }
 
                 // Round is NOW truly active in target scene! Freeze immediately at step 0, rehook inputs, strip visuals!
+                SkipFirstOrderTimerFreeze(flow, log);
                 _autoSkipIntro = false;
                 _introTargetScene = null;
                 _introSawUnload = false;

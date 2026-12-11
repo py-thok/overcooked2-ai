@@ -1470,6 +1470,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 if len(recent_scores) >= 10 and rec["score_50"] > best_score50:
                     best_score50 = rec["score_50"]
                     torch.save(ckpt, os.path.join(run_dir, "best.pt"))
+                # Periodic restorable curriculum checkpoints (mirrors the sync path).
+                if upd % 200 == 0:
+                    torch.save(ckpt, os.path.join(run_dir, f"ckpt_upd_{upd:05d}.pt"))
     finally:
         if archive_pool is not None:
             archive_pool.shutdown(wait=True)

@@ -24,7 +24,7 @@ $$r_t^{\text{ext}} = \frac{\text{score}_{t+1} - \text{score}_t}{20.0}$$
 2. **终局与截断严格分离**：
    - `terminated = True`（Unity 真实倒计时结束或 `round_active == False`）：$V_{\text{next}} = 0$，不做 bootstrap；
    - `truncated = True`（仅在安全上限 `max_steps = 2500` 或单槽故障恢复时触发）：使用 reset **之前**同一回合终态的 `final_obs` 计算 $V_{\text{final}}$ 做 bootstrap，绝不用下一局 step 0 污染本局；
-   - 生产配置统一设置 `max_steps = 2500`，即使全程高频短步也能覆盖整局倒计时，确保常规回合 100% 自然结束。
+   - 生产配置统一设置 `max_steps = 2500` 作为安全上限；由于 C# 侧 `SkipFirstOrderTimerFreeze` 在开局即释放 `recipes_before_timer_starts` 的倒计时 Suppressor，所有关卡（含 8 个 `recipes_before_timer_starts > 0` 的新手关）都从 `t=0` 起按真实 `time_limit` 自然结束回合，杜绝“首单前倒计时冻结 → 硬跑满 2500 步”的算力黑洞与“不出餐 0 分优于出餐 -30/单”的奖励倒挂。
 3. **双路独立 GAE + 双 PopArt + SmoothL1**：
    - 外在流（$\gamma_{\text{ext}} = 0.995, \lambda = 0.95$）与内在流（$\gamma_{\text{int}} = 0.99, \lambda = 0.95$）分别计算 $(A_t^{\text{ext}}, R_t^{\text{ext}})$ 与 $(A_t^{\text{int}}, R_t^{\text{int}})$；
    - 两套独立的 `PopArtValueHead` 在线维护 $(\mu, \sigma)$ 并做保输出重参数化（仅在 `has_any_ext` 为真时更新 `v_ext_head` 统计量）；Critic 损失在归一化空间采用 `0.5 * SmoothL1(V_ext) + 0.5 * SmoothL1(V_int)`（`beta = 1.0`）。
