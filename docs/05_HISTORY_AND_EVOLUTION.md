@@ -1,0 +1,131 @@
+# 05 — 架构演进史、版本变更录与历史 Bug 根因档案库
+
+> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.3），不再混杂历史叙述。
+> **最后更新**：2026-12-11
+
+---
+
+## 1. 项目代际演进总览（v1 → v4.3）
+
+| 代际 | 核心范式 | 已验证的阶段性结论 | 暴露的本质缺陷 / 驱动下一代演进的原因 |
+| :--- | :--- | :--- | :--- |
+| **v1** | Python 克隆仿真 + 静态网格宏技能 + PBRS 塑形 + 专家行为克隆 | 通用 Transformer 底座可在静态关高分泛化（`s_sushi_1_4` 达 `797.6`） | 含 6 处人工烹饪启发式；手写模拟器与原生 Unity 物理存在显著 Sim-to-Real 差距 |
+| **v2** | Python 克隆仿真 + Procgen + 零专家/零塑形 + RND×NGU + 真 PLR | 纯自探索 Transformer 可零样本通关 `s_sushi_1_4`；验证了 RND×NGU 与解耦 PLR 的有效性 | 导出全战役 44 关后发现 15 个多 `GridManager`、4 个移动平台、3 个动态地震、3 个传送门、8 个薄墙——Python 克隆模拟器根本无法覆盖全战役物理 |
+| **v3** | 原生 Linux 无头真机（1P）+ 16 原生微动作 + 零网格 Transformer + 离线 Stage-2 UTD | 攻克资产瘦身（`8.6 GB → 1.02 GB`，`-88.1%`）与 Linux `32×` 并发真机 + Seccomp 基础设施 | ① 1P 模式下 `SingleplayerChopTimeMultiplier = 5`（35 刀 7.0s）；② 开局 100 步教学/倒计时冻结；③ `ent = 0.03` 使策略僵化于均匀随机；④ 84 万步 0 切菜 0 出餐；⑤ 离线 Stage-2 在 0 分轨迹上空转过拟合且存在 Q_ext 熵膨胀 |
+| **v4.0** | 真 2P 真机 + C# `12.5Hz/50Hz` 纯几何宏技能 + `9×9` Ego 地形 + 独立双塔 + 异步双卡 | 32 路聚合吞吐达 `288 macro/s`（`180×` 实时）；1 小时内 `s_sushi_1_1` 升至 `912` 分、`s_dynamic_Stage_01` 破冰至 `-24.5`；引入连续时间 Semi-MDP GAE 根治 `RAW_MOVE` 时间膨胀套利 | 44 关全量审计与实机运行暴露 10 类缺口：跨深渊跳崖至 `-1143m`；移动平台不可见且 0 好奇心；锅无 `on_cooker` 位且与灶台重复生成动作；45 个空台面稀释与 83 格传送带挤爆 Token；`SwitchStation` 按错键、`Teleportal` 进不去；`1-1` 高分梯度压制未破冰关且 PLR 退化均分 |
+| **v4.1** | 完整物理可观测 + 全 44 关悬崖护栏（含非操盘 `RAW_MOVE`）+ 4 级裁剪去重 + 48 维好奇心 + 分场景均衡 & 真 PLR + `max_steps=2500` | 一次性闭合 v4.0 的 10 类物理与 RL 缺口；彻底消灭 `max_steps` 截断躲超时套利；在全 44 关离线测试与真机 5 高风险关建立三道门禁 | `STEP_SKILL_2P` 任一厨师早停（`0.16s`）导致另一名长距走位/切菜厨师频繁被打断重采样；连续步进好奇心在高频短步下仍有步频膨胀与环表冲刷 |
+| **v4.2** | 逐厨师事件驱动 1-hot 技能承诺 + 离散里程碑好奇心门控（`||Δz|| > 1e-3`）+ `dec_mask` 真决策步更新 | 彻底阻断队友短动作对长距寻路与切菜的中断；好奇心严格步频不变；新增 `1-4` 单关验证配置与 `ckd / cPl / pl3` 细粒度漏斗审计 | 随后进一步审计暴露出深度探索作弊面与掩码精度缺口：可逆 `A↔B` 往返刷分（含半熟倒锅、拿放盘/灭火器、环表回绕复活）；过煮 `100%→200%`/烧焦/火势蔓延 Noisy-TV；Python 启发式掩码与 Unity 服务端真值存在边角偏差；0 出餐长跑线性退火易早坍缩；AMP 下 bf16/fp16 掩码数值漂移 |
+| **v4.3（当前）** | C# 原生服务端精确掩码（`p_int/p_wrk/p_thr`）+ 零翻转位/零烧焦/零火势里程碑指纹 + 严格零回访 NGU + 零出餐熵守卫 + FP32 关键路径 + 3D 距离与承诺防驱逐 | 掩码 100% 对齐 Unity 服务端真值；永久封死所有可逆往返与火势/烧焦 Noisy-TV；零出餐探索期熵不坍缩；支持本地有窗评测录屏 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
+
+---
+
+## 2. v4 主线版本变更录
+
+### 2.1 v4.0 → v4.1（`ca80496`, `c970f96`, `20222c6`）
+
+针对 v4.0 在 4 关混合训练及 44 关静态审计中暴露的问题，完成架构级闭合：
+
+- **C# 物理与可观测性**：
+  - `SkillExecutor` 删除无路径时的 `wp = goalPos` 盲走回退，新增零半径 `IsPointOpenChasm` 多点探地、动量刹车与 `6.6m×2.2m` 真朝向冲刺保护，并将同一悬崖护栏补齐到非操盘 `OP_RAW_MOVE`（`c970f96`）；
+  - 修复 `SwitchStation` 因先判 `ClientAttachStation` 导致按 `PICKUP` 失效的缺陷，补齐 `TeleportalPlayerSender` 走入逻辑，严禁出餐口与持物态 `fallbackClose`；
+  - `StateExtractor` 新增 `platforms[]`、控制台 `exit_pos`（`m_pilotableObject`）与物品精确 `host_kind / on_cooker`。
+- **观测与动作空间**：`MAX_ENT` 由 `112` 优化为 `96`，实施 4 级优先级装填（空台面 `K = 6` + 远端 `2`，空传送带 `K = 4`）与一格一动作物理去重；`max_skill_dt` 由 `1.0s` 提升至 `1.8s`。
+- **RL 算法与课程**：
+  - `max_steps` 由 `360 / 600` 提至 `2500`（`20222c6`），配合连续时间 Semi-MDP GAE 彻底封死任何拆步截断躲超时套利；
+  - 将全局线性衰减的 `int_coef` 与全局 `adv_ext` 标准化升级为**分场景 EMA 门控探索系数 $\beta_b$ + 轨迹组优势均衡 + 轨迹级 RMS 软均衡**；
+  - 将 v4.0 的 `w(s) = 0.35 * sqrt(staleness) + 0.65 / (1 + max(EMA, 0)/80)`（导致 4 关退化为 25% 均匀采样）替换为解耦优先度 + 有界陈旧度（`rho_stale = 0.12`）真 PLR，将 >85% 算力集中到未破冰前沿关。
+
+### 2.2 v4.1 → v4.2（`d3e86dc`）
+
+- **逐厨师技能承诺（`apply_chef_commitment_mask`）**：解决双厨共用 `STEP_SKILL_2P` 时，一名厨师 `0.16s` 完成拿放/卡死打断另一名厨师长距走位或切菜的根因；在 PPO 更新中引入 `dec_mask = (safe_am.sum(-1) > 1)`，仅在真实决策步计梯度/熵/KL。
+- **离散里程碑好奇心门控**：引入 `||term_cs - cur_cs|| > 1e-3` 门控与进度量化（切菜 `1/8`、烹饪/搅拌/洗碗 `1/4`），仅对真实里程碑跃迁计内在奖励、写入 NGU 记忆与训练 RND，新增 `curiosity[45]` 追踪已装入洁净盘的熟料。
+- **单关证明配置与审计增强**：新增 `oc2_rl/configs/a100_native_v4_1_4_proof.yaml`，`[Scene Audit]` 增加 `ckd%`（已熟锅）、`cPl%`（熟料入盘）、`pl3%`（三料盘）。
+
+### 2.3 仓内历史代码清零（`02b540e`）
+
+- 全面移除 v1–v3 遗留代码（共删除 87 个旧文件、17,533 行）：Python 模拟器 `oc2_rl/sim/*`、`oc2_rl/core/*`、`oc2_rl/skills/*`、`oc2_rl/models/*`、`oc2_rl/eval/*`、`oc2_rl/tools/*`、离线 UTD `train_native_utd.py`、旧桥接 `src/`、`oc2_rl/bridge/real_env.py`、旧版配置与单测、旧部署文档 `docs/LINUX_DEPLOYMENT_A100.md`。
+- 精简 C# Mod，移除废弃的 `Discovery.cs`、`Janitor.cs`、`SemanticActions.cs` 与 `0Harmony20.dll`。
+
+### 2.4 v4.2 → v4.3（当前版本）
+
+- **Unity 服务端精确掩码与快照净化（`StateExtractor.cs` / `SkillExecutor.cs`）**：
+  - 直接查询 Unity 原生服务端接口（`IHandlePickup / IHandlePlacement / ClientInteractable / IHandleCatch / CanHandleThrow`）导出逐厨师位掩码 `p_int / p_wrk / p_thr`；
+  - 过滤预留盘、盘堆内部子盘、垃圾桶/传送门转交幽灵物品，透出 `CleanPlateStack` 顶盘内容物；
+  - 补充 `host_on_fire`、`is_flying`、`is_throwable`（调用 `CanHandleThrow` 准确排除已装料 `PreparationContainer`）、丰富手持物品字段；`SkillExecutor` 同步升级 `OP_THROW_AT` 校验与 `ReadTargetFireLit` 父节点火源查找。
+- **观测装填与掩码审计加固（`native_obs.py` / `native_env.py`）**：
+  - 火焰 Token 限流 `MAX_FIRES = 8` 且 Tier-0 `fire` 独占灭火 `OP_WORK`（燃烧站点/物品掩码全屏蔽）；
+  - Tier-2 物品先于 `item_host_ids` 完成优先级排序与预算截断，杜绝未装入物品幽灵去重底层站点；
+  - 统一改用 Floor-aware 3D 距离 `_dist3`；引入承诺目标 `pinned_id` 全层级防驱逐；持可抛物时新增的远端空台面严格标为 `throw_only`；操盘模式仅留 1 个规范化退出控制台 + 9 兜底动作；修正 `DirtyPlateStack` 误置 `g[30]`。
+- **好奇心终极净化与零回访 NGU（`native_obs.py` / `curiosity.py`）**：
+  - `curiosity_state[0..5]` 与 `[42]` 严格归零（清除可逆拿放/灭火器/火势蔓延 Noisy-TV）；
+  - `cook_prog / mix_prog` 严格封顶 `1.0` 并彻底剔除烧焦/过搅拌/着火厨具；
+  - 引入 `has_started_cook`（`cp > 0.01 or mp > 0.01`）实现半熟料离火/换锅不变性，同时保持未加热死锅严格为 `0`；
+  - 修正生披萨面团（同时带 `is_workable` 与 `is_cookable_prep`）误归厨具的问题；
+  - `[40]` 改为仅计水槽内脏盘（被动回盘口刷脏盘产生 `0` 变化）；平台位移量化由 `0.4m` 放宽至 `1.0m / 30°`；
+  - `EpisodicNoveltyTracker` 新增无界每回合 `_seen` 集合（`1e-3` 量化 + `revisit_tol = 1e-4`），任何重访返回精确 `0.0`，即使超过 128 槽回绕也永不复活。
+- **训练稳定性与评测工具（`native_model.py` / `train_native_real.py` / `native_env.py` / `eval_native_real.py`）**：
+  - 注意力/动作 `-1e9` 掩码、`softmax`、`Categorical`、`log_prob`、`entropy`、KL 与 PopArt 损失全部移出 AMP 强制 FP32 执行；
+  - 新增零出餐熵守卫 `compute_guarded_ent_coef`（前沿层 `EMA <= 0` 锁住 `ent_start`）；
+  - 技能承诺新增 `moving → working` 时长预算重置与同 ID 多槽合法匹配；`held_pct` 指标改由 `globals_vec[..., 29]` 统计；
+  - `eval_native_real.py` 与 `OC2NativeRealEnv` 支持 `--windowed`（Windows 720p 有窗渲染，用于可视化评测与录屏）。
+
+---
+
+## 3. 历史性能与吞吐演进对照
+
+以下为 `ssh a100` 32 路真机在不同代际的实测/设计对照数据：
+
+| 指标 | v3（32 路同步微动作） | v4.0 实测（32 路异步，`max_skill_dt=1.0s`, 112 ent） | v4.1+ 标准（32 路异步，`max_skill_dt=1.8s`, 96 ent） |
+| :--- | :---: | :---: | :---: |
+| **聚合步速** | `~65–165 micro/s` | `267–288 macro/s` | `~230–270 macro/s` |
+| **等效实时倍速（RT）** | `13–33× RT` | `165–185× RT` | `~200–240× RT` |
+| **单轮 PPO 更新耗时** | `~1.8s` | `1.34–1.44s`（`cuda:0` bf16） | `~1.1–1.3s`（注意力计算降 ~25%） |
+| **容器总内存（Anon/RSS）** | `32–42 GiB` | `28.7–31.2 GiB / 64 GiB` | `~28–32 GiB / 64 GiB` |
+| **CPU / GPU 利用率** | `40/64 核`，单卡 | `~26/64 核`（0 限流），双卡分离 | `~26/64 核`（0 限流），双卡分离 |
+| **有效决策视界（`T = 64`）** | `12.8s` | `42–55s` | `55–80s` |
+
+> **历史环境备忘**：A100 容器历史上因 v3 阶段未配后台看门狗且受 `Seccomp: 2` 禁止 `kill()` 限制，曾遗留旧僵尸进程（PID 124427）占用端口 `8806`；因此 v4 生产配置将端口池统一起始于 `base_port: 8810`（动态范围 `8810..9600`）以永久避开。
+
+---
+
+## 4. 历史 Bug 根因档案库（`B01` – `B27`）
+
+每一条历史灾难均已沉淀为 [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 中的永久性不变量与自动化回归测试：
+
+| 编号 | 暴露代际 | 曾引发的故障现象 | 根本原因 | 解决版本与永久性方案 |
+| :-: | :-: | :--- | :--- | :--- |
+| **B01** | v3 | 84 万步切菜率 `0.0%` | 1P 模式 `SingleplayerChopTimeMultiplier = 5`（35 刀 7s）+ `ent = 0.03` 僵化于均匀随机 | v4.0：`SETUP_2P`（`user_count = 2`）+ 健康熵区间 + 合成优势再标准化 |
+| **B02** | v3 | 每局前 100 步全员冻结 | `in_round` 误判为 `flow != null`，未跳过 15s 教学弹窗与 Ready/Go | v4.0：`round_active = flow.InRound && !TimeManager.IsPaused(Main)` + `TickIntroSkip` |
+| **B03** | v3 | 切关后前 5–10 步输入被吞 | `InputInjector` 用 `Time.time + 2f` 节流重挂 | v4.0：场景名变化瞬间零延迟 `ForceRehook` |
+| **B04** | v3 | 拾取/放下滞后 1 步 | 5Hz 单帧步进，`ChefEventMessage` 下一帧才在 Server 生效 | v4.0：`12.5Hz Update / 50Hz PhysX` + `2` 帧（`0.16s`）settle |
+| **B05** | v3 | 切菜前 5 步 0 反馈 | `GetProgress()` 忽略 `m_subProgress` | v4.0：反射计算 `(m_progress * m_chopsPerSlice + m_subProgress) / (m_chopsPerSlice * (m_stages - 1))` |
+| **B06** | v3 | 乱冲刺刷好奇心 + 海苔误算已切 | `curiosity_state` 混入厨师 `(x, z)`、得分、订单数；未判 `is_workable` | v4.0/v4.3：严禁坐标/时钟/得分/订单数；严格限定 `choppable_ings` |
+| **B07** | v3 | 11 关食材特征碰撞（如 `Dough == Tomato`） | 全局 `idx % 16` 哈希冲突 | v4.0：关卡内确定性匿名 `IngSlot 0..7`（全 44 关 0 碰撞） |
+| **B08** | v3 | `V_int` 破坏 Actor 特征 | Actor/Critic 共享 Transformer + GRU | v4.0：双塔零权重共享 + 双独立 PopArt + SmoothL1 |
+| **B09** | v3 | 跨回合价值泄漏 & 重置好奇心假峰 | 混用 `terminated / truncated`；在 reset 后新状态计算 `r_int` | v4.0：严格分离 `terminated / truncated` + pre-reset `final_obs` & `term_curiosity_state` |
+| **B10** | v3 | 切关高频 `SIGSEGV (rc = -11)` | 加载期间轮询 `GET_FRESH` 触发 PhysX 射线命中半销毁 Collider | v4.0：切关轮询严格仅用零 PhysX `GET_STATUS` |
+| **B11** | v3 | 单 Worker 僵死拖垮 32 路 | 看门狗锁在 Unity 主线程 + 固定端口重拉 | v4.0：独立后台心跳看门狗线程（45s 强退）+ 动态端口池 `8810..9600` |
+| **B12** | v4.0 | 加速下拾取冷却被拉长至 7.5s | `ClientTime.m_fLocalRunningTime` 读墙钟而非游戏时间 | v4.0：`SkillExecutor` 每帧同步推进 `m_fLocalRunningTime` |
+| **B13** | v4.0 | 异步池启动瞬间 `SIGBUS` 崩溃 | 容器 `/dev/shm` 硬限 `64 MB`，SHM 缓冲需 `~185 MB` | v4.0：环形缓冲一律使用 `/tmp` 文件映射 `float16 mmap` |
+| **B14** | v4.0/v4.1 | `RAW_MOVE` / `0.16s` 短步刷步截断躲超时 | 定步折扣 + 人为 `max_steps = 360 / 600` 截断提前结束回合 | v4.0/v4.1：连续时间 Semi-MDP 折扣 $\gamma^{\Delta t / 0.65}$ + `max_steps = 2500` |
+| **B15** | v4.0 | `MovingPlatform2` 厨师跳崖至 `-1143m` | A\* 无路径时回退 `wp = goalPos` 且无地板探针；非操盘 `RAW_MOVE` 无护栏 | v4.1：删回退 + 全域零半径 `IsPointOpenChasm` + 动量急停 + `6.6m×2.2m` 真朝向冲刺包络（含非操盘 `RAW_MOVE`） |
+| **B16** | v4.0 | 操盘对岸浮桥 100% 盲 + 0 好奇心 | `StateExtractor` 未导出 `PilotMovement` 及 `Terminal.m_pilotableObject` | v4.1：导出 `platforms[]` + `exit_pos` + 独立 `platform` Token + `curiosity[46..47]` 位姿变化 |
+| **B17** | v4.0 | `1-4` 开局 14 步端走 3 口锅且死锅刷好奇心 | 锅无 `on_cooker` 位 + 灶/锅双重复动作 + 死锅照计 `n_in_pots` | v4.1：导出 `host_kind / on_cooker` + 一格一动作去重 + 未加热死锅严格归零 |
+| **B18** | v4.0 | `1-4` 45 空台面稀释 + `4-5` 83 格传送带挤爆 Token | 空普通台面与空传送带未分级裁剪 | v4.1：4 级优先级装填（空台面 `K=6`、空传送带 `K=4`），全 44 关恒 `≤ 68 < 96` |
+| **B19** | v4.0 | `4-5 / 5-1` 开关失效 & `3-3` 传送门进不去 | `SwitchStation` 被 `ClientAttachStation` 抢先判 `false`；传送门停在 1.48m 外 | v4.1：`ShouldUseButton` 优先判开关/会话交互；`TeleportalPlayerSender` 导航至中心走入 |
+| **B20** | v4.0 | `1-1` 高分压制 `1-4 / MP2` 且 PLR 退化均分 | 全局 `int_coef` 过早衰减 + 全局 `adv_ext` 覆盖 + `staleness` 权重过大 | v4.1：分场景 EMA 门控 `int_coef` + 轨迹 RMS 均衡 + 解耦有界陈旧度真 PLR |
+| **B21** | v4.1 | 跨厨房寻路与切菜被队友 `0.16s` 快动作反复打断 | 双厨共用 `STEP_SKILL_2P` 早停，未对忙碌厨师实施动作承诺 | v4.2/v4.3：逐厨师 1-hot 技能承诺 + `moving→working` 预算重置 + `dec_mask` 真决策步更新 |
+| **B22** | v4.1/v4.2 | 高频短步刷内在分 + `A ↔ B` 可逆循环与环表回绕复活刷分 | 每步无条件调用 NGU 导致步频膨胀；`EpisodicNoveltyTracker` 对已访态仍返 `≥ 0.05` 且 128 槽回绕后遗忘旧态 | v4.2/v4.3：离散里程碑门控（`||Δz|| > 1e-3`）+ 无界每回合 `_seen` 集合严格零回访 NGU |
+| **B23** | v4.2 | 拿放盘/灭火器、故意过煮烧焦与火势蔓延刷爆好奇心 | `curiosity[0..5]` 含可逆持物/交互位；`cook_prog` 未封顶 `1.0` 且烧焦/着火仍计分；`curiosity[42]` 计火点 | v4.3：`[0..5]` 与 `[42]` 严格归零；`cook_prog/mix_prog` 封顶 `1.0` 且剔除一切烧焦/着火厨具 |
+| **B24** | v4.2 | 半熟倒锅刷分、回盘口脏盘噪声、生披萨面团漏计切菜 | 仅靠 `on_cooker` 使半熟离火/倒锅来回翻转；脏盘未区分回盘口与水槽；`is_utensil` 早于 `is_workable` 截胡生面团 | v4.3：`has_started_cook` 保持倒锅不变性（死锅仍为 0）；`[40]` 仅计水槽脏盘；先判 `is_workable` 再判 `is_utensil` |
+| **B25** | v4.2 | 失控火场挤爆 Token、火焰重复动作、幽灵物品与启发式掩码偏差 | 火焰未设 Token 上限且站/物重复开放灭火；未过滤预留盘/堆内盘；Python 离线规则难覆盖全部 Unity 交互边角（如已装料 `PreparationContainer` 抛掷、脏盘堆误置 `g[30]`、操盘多出口） | v4.3：C# 直查 Unity 服务端原生接口输出 `p_int / p_wrk / p_thr` + 幽灵过滤 + `MAX_FIRES = 8` 火焰独占 + 操盘单出口 |
+| **B26** | v4.2 | 0 出餐长跑过早熵坍缩 + AMP 下 `fp16` 溢出 / `bf16` log-prob 漂移 | `ent_coef` 按全局步数无条件线性衰减；`-1e9` 掩码与 `Categorical` 落在 autocast 内 | v4.3：零出餐熵守卫 `compute_guarded_ent_coef` + 掩码/`softmax`/`Categorical`/Loss 强制 FP32 |
+| **B27** | v4.2 | 多层关跨楼层误裁剪、承诺目标被驱逐、同 ID 多槽承诺失效 | 2D 距离未计楼层高度差；Tier-3/火焰排序未保活 `commit_tid`；燃烧站同 ID 双槽时只查 `matches[0]`；Tier-2 截断晚于 `item_host_ids` | v4.3：Floor-aware `_dist3` + `pinned_id` 全层级防驱逐 + 遍历所有同 ID 槽匹配合法动作 + Tier-2 先预算再建去重表 |
+
+---
+
+## 5. 已废弃设计决策记录
+
+1. **Python 克隆模拟器（v1–v2，已移除）**：Overcooked! 2 全战役 44 关包含大量 Unity 特有刚体、多 `GridManager`、动态分裂地块与移动平台逻辑，维护克隆模拟器的工程成本与 Sim-to-Real 风险远高于直接运行瘦身后的原生无头 Unity 真机。
+2. **1P 单人模式（v3，已禁用）**：Unity 官方对 1P 施加 `SingleplayerChopTimeMultiplier = 5`（切菜速度降为 1/5）且依赖切人管理，全面切换为 `SETUP_2P` 原生 2P 本地合作。
+3. **独立离线 Stage-2 高 UTD 训练（v3，已移除）**：在 Stage-1 尚未覆盖目标关稳定出餐前，离线高 UTD 只会在零分轨迹上空转过拟合且引发 Q_ext 熵膨胀；当前 `cuda:1` 专职异步合并微批推理服务，未来仅在 Stage-1 全目标关稳定出餐、归档池具备足量高分多模态样本后再评估是否引入闭环精调。

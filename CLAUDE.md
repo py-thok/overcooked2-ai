@@ -6,12 +6,13 @@
 
 ## 1. 权威文档索引（先读文档，再动代码）
 
-项目文档拆分为 **4 份高内聚模块化权威文档**，严格按分层查阅：
+项目文档分为 **4 份纯最新架构文档（v4.3）+ 1 份独立历史演进文档**，严格按分层查阅：
 
-1. **[docs/01_SYSTEM_ARCHITECTURE.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/01_SYSTEM_ARCHITECTURE.md)** — v4 端到端系统架构、演进复盘、完整观测/动作规范（4 级裁剪、一格一动作去重、`on_cooker`、`PilotMovement` 平台）与独立双塔网络。
-2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、逐厨师技能承诺、分场景 EMA 门控探索与优势均衡、48 维无 Noisy-TV 好奇心、真 Learning-Potential PLR 与 43 关自动课程。
-3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod 模块契约、Linux A100 部署、Seccomp 沙箱六条铁律与 32 路异步双卡性能模型。
-4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](file:///C:/Users/13313/Desktop/proj/overcooked-agent/docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — 全 44 关 10 大极限机制审视、历史 Bug 根因库与发版前硬不变量。
+1. **[docs/01_SYSTEM_ARCHITECTURE.md](./docs/01_SYSTEM_ARCHITECTURE.md)** — 当前端到端系统架构、观测/动作空间（4 级裁剪、3D 距离、服务端精确掩码与去重）、逐厨师技能承诺与零 Dropout 独立双塔网络（含 FP32 关键路径保护）。
+2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](./docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、分场景 EMA 门控探索与轨迹均衡、零出餐熵守卫、48 维纯里程碑好奇心（离散门控 + 零回访 NGU）与 43 关 PLR 课程。
+3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](./docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod 协议与模块契约、Linux A100 部署、Seccomp 沙箱六条约束与运维/评测命令。
+4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](./docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — 全 44 关 10 大极限机制覆盖矩阵、不可违背的架构不变量清单与三级发版门禁。
+5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.3）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B27`）与已废弃设计记录。
 
 *(本地 `docs/hands-on-modern-rl/` 与 `work/decomp/` 为离线参考书与反编译参考目录，已在 `.gitignore` 忽略不入库。)*
 
