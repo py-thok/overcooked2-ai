@@ -61,4 +61,4 @@ touch ~/overcooked-agent/runs/<run_dir>/STOP
 
 ## 5. Commit 规范
 
-英文、尽量短，结尾附加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`。
+英文、尽量短；作者固定为 `py-thok <13313720778@163.com>`，提交信息不附加任何 AI 共同作者署名。
