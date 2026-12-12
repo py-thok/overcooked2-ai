@@ -84,7 +84,13 @@ class BridgeClient:
             f"STEP_SKILL_2P {int(op0)} {int(tid0)} {float(dx0):.3f} {float(dz0):.3f} "
             f"{int(op1)} {int(tid1)} {float(dx1):.3f} {float(dz1):.3f} {float(max_dt):.4f}"
         )
-        return json.loads(self._cmd(cmd))
+        st = json.loads(self._cmd(cmd))
+        # A bridge-side error/timeout reply has no "round": treating it as a state would look like
+        # `round_active == False` -> a bogus terminal step with reward -score. Fail loudly instead
+        # so the env layer recovers the slot as a truncation.
+        if isinstance(st, dict) and "error" in st and "round" not in st:
+            raise RuntimeError(f"STEP_SKILL_2P bridge error on port {self.port}: {st.get('error')}")
+        return st
 
     def get_stations(self) -> Dict[str, Any]:
         return json.loads(self._cmd("STATIONS"))

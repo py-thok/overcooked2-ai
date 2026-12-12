@@ -1,6 +1,6 @@
 # 03 — C# Mod 协议、Linux A100 部署与运维
 
-> **当前基础设施版本**：v4.3（实时对齐当前生产代码）
+> **当前基础设施版本**：v4.4（实时对齐当前生产代码）
 > **更新日期**：2026-12-11
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) · **历史演进**：[05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)
 
@@ -26,6 +26,11 @@
 | [JsonParser.cs](../mod/OC2StateBridge/src/JsonParser.cs) / [JsonWriter.cs](../mod/OC2StateBridge/src/JsonWriter.cs) | 零第三方依赖、低分配轻量 JSON 编解码（配合预分配 `StringBuilder`） |
 
 ### 1.2 TCP 协议指令集
+
+> **v4.4 Bridge 修复要点**（详见 [05](./05_HISTORY_AND_EVOLUTION.md) B31–B33）：
+> - **坠落/重生被动化**：`StateExtractor.IsChefIncapacitated` 的判定条件是"无 `GroundCast` 地面接触且 `vy < -3 m/s`"，或者"低于场景最低台面 2.5m"。快照导出 `players[i].incap`；`SkillExecutor` 把这样的厨师处理成状态 `falling` 的被动 WAIT，**不触发早停**。
+> - **A\* 队友回退**：避开队友的规划失败时，先不避让队友重规划，再交给物理与 `CheckStall` 裁决。
+> - **同步指令防错位**：每条同步指令新建 `SyncRequest`；15s 超时后标记 `Abandoned`，主线程跳过不执行。Python `step_skill_2p` 收到 `{"error"}` 会抛异常，由 env 层按截断恢复。
 
 | 类别 | 指令 | 返回 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -108,10 +113,10 @@ nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
   --config oc2_rl/configs/a100_native_v4_1_4_proof.yaml \
   > logs/native_v43_1_4_proof.log 2>&1 < /dev/null &
 
-# 2. 断点续训
-.venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
-  --config oc2_rl/configs/a100_native_v4_mvp.yaml \
-  --resume runs/<run_dir>/latest.pt
+# 2. 断点续训（v4.4：all43 配置的 reset_unlocked_on_resume=true 会把 v4.3 检查点重新锁回 Tier 0）
+nohup setsid .venv_a100/bin/python -u -m oc2_rl.real_native.train_native_real \
+  --config oc2_rl/configs/a100_native_v4_all43.yaml \
+  --resume runs/<run_dir>/final.pt > logs/native_v44_all43.log 2>&1 < /dev/null &
 
 # 3. 真机确定性无头评测
 .venv_a100/bin/python -u -m oc2_rl.real_native.eval_native_real \

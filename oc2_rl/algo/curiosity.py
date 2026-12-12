@@ -173,6 +173,12 @@ class RNDModule(nn.Module):
         self.register_buffer("obs_count", torch.tensor(1e-4))
         self.register_buffer("rew_var", torch.ones(1))
         self.register_buffer("rew_count", torch.tensor(1e-4))
+        # Centered running stats of the raw prediction error for the NGU life-long modulator
+        # alpha = clip(1 + (err - mu) / sigma, 1, L) (Badia et al. 2020).
+        self.register_buffer("err_mean", torch.zeros(1))
+        self.register_buffer("err_var", torch.ones(1))
+        self.register_buffer("err_count", torch.zeros(1))
+        self.max_modulator = 5.0
 
         self.optimizer = torch.optim.Adam(self.predictor.parameters(), lr=lr, eps=1e-5)
 
@@ -206,6 +212,26 @@ class RNDModule(nn.Module):
         b_ms = raw_err.pow(2).mean().clamp_min(1e-4)
         self.rew_var.copy_(b_ms.view(1))
         self.rew_count.fill_(1.0)
+        self.err_mean.copy_(raw_err.mean().view(1))
+        self.err_var.copy_(raw_err.var(unbiased=False).clamp_min(1e-8).view(1))
+        self.err_count.fill_(1.0)
+
+    @torch.no_grad()
+    def compute_modulator(self, z: torch.Tensor) -> torch.Tensor:
+        """NGU life-long novelty modulator alpha = clip(1 + (err - mu_err) / sigma_err, 1, L).
+
+        Unlike a plain `err / rms` product, alpha only AMPLIFIES episodic novelty for life-long rare states
+        and never multiplies it towards 0 once the predictor has learned common milestones (which collapsed
+        v4.3's r_int to ~0.01 and left 10-15 of 32 trajectories with zero intrinsic signal).
+        """
+        orig_shape = z.shape[:-1]
+        zn = self._normalize_obs(z.reshape(-1, self.in_dim).float())
+        raw_err = (self.predictor(zn) - self.target(zn)).pow(2).mean(dim=-1)
+        if float(self.err_count.item()) < 0.5:
+            return torch.ones_like(raw_err).reshape(orig_shape)
+        sig = torch.sqrt(self.err_var.clamp_min(1e-8))
+        alpha = (1.0 + (raw_err - self.err_mean) / sig).clamp(1.0, float(self.max_modulator))
+        return alpha.reshape(orig_shape)
 
     @torch.no_grad()
     def compute_intrinsic(self, z: torch.Tensor) -> torch.Tensor:
@@ -238,6 +264,16 @@ class RNDModule(nn.Module):
             else:
                 self.rew_var.mul_(0.95).add_(b_ms.view(1) * 0.05)
                 self.rew_count.add_(1.0)
+            e_mean = per_sample.detach().mean().view(1)
+            e_var = per_sample.detach().var(unbiased=False).clamp_min(1e-8).view(1)
+            if self.err_count.item() < 0.5:
+                self.err_mean.copy_(e_mean)
+                self.err_var.copy_(e_var)
+            else:
+                d = e_mean - self.err_mean
+                self.err_mean.add_(0.05 * d)
+                self.err_var.mul_(0.95).add_(0.05 * (e_var + 0.95 * d * d))
+            self.err_count.add_(1.0)
 
         if update_proportion < 1.0:
             mask = (torch.rand_like(per_sample) < update_proportion).float()

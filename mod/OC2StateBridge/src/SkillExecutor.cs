@@ -225,6 +225,13 @@ namespace OC2StateBridge
                     t.EarlyStopTrigger = true;
                 }
             }
+            // A falling / respawning chef is a passive WAIT: it must never cut the teammate's macro step short.
+            if (StateExtractor.IsChefIncapacitated(pgo))
+            {
+                t.Status = "falling";
+                t.Phase = 3;
+                t.EarlyStopTrigger = false;
+            }
         }
 
         public static void Tick(ManualLogSource log)
@@ -313,7 +320,7 @@ namespace OC2StateBridge
         private static bool ComputeChanged(ChefTask t, GameObject pgo)
         {
             if (t.Op == OP_WAIT) return true;
-            if (t.Status == "invalid" || t.Status == "stalled") return false;
+            if (t.Status == "invalid" || t.Status == "stalled" || t.Status == "falling") return false;
             if (pgo == null) return false;
             int nowHeld = GetHeldId(pgo);
             if (nowHeld != t.InitHeldId) return true;
@@ -350,6 +357,17 @@ namespace OC2StateBridge
             PlayerControls pc = pgo.GetComponent<PlayerControls>();
             GameObject mate = (players.Length > 1 && players[1 - idx] != null) ? players[1 - idx] : null;
             t.Elapsed += dt;
+
+            // Chef fell off the kitchen (chasm / void / river) and is waiting for the native respawn:
+            // release all inputs and become a passive WAIT WITHOUT early-stopping (otherwise every macro step
+            // of BOTH chefs collapses to a single 0.08s frame for the whole multi-second fall).
+            if (StateExtractor.IsChefIncapacitated(pgo))
+            {
+                InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                t.Status = "falling";
+                t.Phase = 3;
+                return;
+            }
 
             // OP_WAIT
             if (t.Op == OP_WAIT)
@@ -775,7 +793,14 @@ namespace OC2StateBridge
             Vector3 pPos = pgo.transform.position;
             if (t.Elapsed >= t.NextPlanTime || t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
             {
-                PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : new Vector3(999f, 0f, 999f), walkOntoGoal);
+                Vector3 farMate = new Vector3(999f, 0f, 999f);
+                PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : farMate, walkOntoGoal);
+                // Teammate standing in a 1-cell corridor must not make the target "unreachable": replan through
+                // the teammate and let physics + CheckStall arbitrate (the teammate usually moves away).
+                if (mate != null && !t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.50f)
+                {
+                    PlanLocalAStar(t, pPos, goalPos, farMate, walkOntoGoal);
+                }
                 t.NextPlanTime = t.Elapsed + 0.40f;
             }
 

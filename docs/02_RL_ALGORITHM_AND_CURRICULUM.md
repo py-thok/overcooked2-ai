@@ -1,7 +1,7 @@
 # 02 — RL 算法、探索机制与自动课程
 
-> **当前算法版本**：v4.3（实时对齐当前生产代码）
-> **更新日期**：2026-12-11
+> **当前算法版本**：v4.4（实时对齐当前生产代码；对照《Hands-on Modern RL》ch.9/10/14 审计）
+> **更新日期**：2026-12-12
 > **前置阅读**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · **历史演进**：[05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)
 
 ---
@@ -19,17 +19,27 @@ $$r_t^{\text{ext}} = \frac{\text{score}_{t+1} - \text{score}_t}{20.0}$$
 
 实现于 [train_native_real.py](../oc2_rl/real_native/train_native_real.py) 的 `compute_gae_vec_exact`：
 
-1. **连续时间步长折扣**：每一步技能消耗的真实游戏时长 $\Delta t_t$ 不同（`WAIT ≈ 0.24s`、`RAW_MOVE ≈ 0.40s`、长距技能可达 `1.80s`）。采用连续时间折扣保证单位游戏时间的折扣率恒定，数学上彻底消除短步拆解套利：
-   $$\gamma_t = \gamma^{\,\text{clip}(\Delta t_t,\, 0.04,\, 2.0) / \Delta t_{\text{ref}}}, \qquad \Delta t_{\text{ref}} = 0.65\text{s}$$
+1. **连续时间步长折扣**：每一步技能消耗的真实游戏时长 $\Delta t_t$ 不同（`WAIT ≈ 0.24s`、`RAW_MOVE ≈ 0.40s`、长距技能可达 `1.80s`）。折扣 **与 GAE 迹衰减均按游戏秒计**（v4.4），数学上消除短步拆解套利，且一串 0.08s 微步不再把长技能的功劳按 $\lambda^k$ 衰减掉：
+   $$\gamma_t = \gamma^{\,\text{clip}(\Delta t_t,\, 0.04,\, 2.0) / \Delta t_{\text{ref}}}, \qquad \lambda_t = \lambda^{\,\text{clip}(\Delta t_t,\, 0.04,\, 2.0) / \Delta t_{\text{ref}}}, \qquad \Delta t_{\text{ref}} = 0.65\text{s}$$
 2. **终局与截断严格分离**：
    - `terminated = True`（Unity 真实倒计时结束或 `round_active == False`）：$V_{\text{next}} = 0$，不做 bootstrap；
    - `truncated = True`（仅在安全上限 `max_steps = 2500` 或单槽故障恢复时触发）：使用 reset **之前**同一回合终态的 `final_obs` 计算 $V_{\text{final}}$ 做 bootstrap，绝不用下一局 step 0 污染本局；
    - 生产配置统一设置 `max_steps = 2500` 作为安全上限；由于 C# 侧 `SkipFirstOrderTimerFreeze` 在开局即释放 `recipes_before_timer_starts` 的倒计时 Suppressor，所有关卡（含 8 个 `recipes_before_timer_starts > 0` 的新手关）都从 `t=0` 起按真实 `time_limit` 自然结束回合，杜绝“首单前倒计时冻结 → 硬跑满 2500 步”的算力黑洞与“不出餐 0 分优于出餐 -30/单”的奖励倒挂。
 3. **双路独立 GAE + 双 PopArt + SmoothL1**：
-   - 外在流（$\gamma_{\text{ext}} = 0.995, \lambda = 0.95$）与内在流（$\gamma_{\text{int}} = 0.99, \lambda = 0.95$）分别计算 $(A_t^{\text{ext}}, R_t^{\text{ext}})$ 与 $(A_t^{\text{int}}, R_t^{\text{int}})$；
-   - 两套独立的 `PopArtValueHead` 在线维护 $(\mu, \sigma)$ 并做保输出重参数化（仅在 `has_any_ext` 为真时更新 `v_ext_head` 统计量）；Critic 损失在归一化空间采用 `0.5 * SmoothL1(V_ext) + 0.5 * SmoothL1(V_int)`（`beta = 1.0`）。
+   - 外在流（$\gamma_{\text{ext}} = 0.995, \lambda = 0.95$）按回合截断；内在流（$\gamma_{\text{int}} = 0.99, \lambda = 0.95$）按 RND 原文做法**非回合式**（不在回合边界截断）；
+   - 异步路径在 GAE 前用**当前 learner critic** 重新评估整批 $V(s)$，与 `last/final` bootstrap 使用同一个价值函数；
+   - 两套独立的 `PopArtValueHead` **每批都更新** $(\mu, \sigma)$ 并做保输出重参数化；Critic 损失在归一化空间采用 `0.5 * SmoothL1(V_ext) + 0.5 * SmoothL1(V_int)`（`beta = 1.0`）。
 
-### 1.3 Chunked BPTT 与决策步过滤
+### 1.3 Decoupled PPO（异步离策略修正，v4.4）
+
+异步 Actor 的采样策略最多滞后 learner `max_policy_lag = 4` 个版本。按书中 async-training 的建议，在"有界陈旧度"之外再叠加截断重要性修正：
+
+$$L^{\text{clip}} = -\,\mathbb{E}\Big[\underbrace{\min\!\big(1, \tfrac{\pi_{\text{prox}}}{\pi_{\text{behav}}}\big)}_{\text{截断 IS}} \cdot \min\!\big(r A,\; \text{clip}(r, 1\pm\epsilon) A\big)\Big], \qquad r = \frac{\pi_\theta}{\pi_{\text{prox}}}$$
+
+- $\pi_{\text{prox}}$：更新前用当前 learner 做一次 no-grad 前向得到；KL 早停也相对 $\pi_{\text{prox}}$ 计算。这样只要有一点 lag，首个 minibatch 的 KL 也不会虚高，旧样本的梯度也不会被裁成 0。
+- 监控：`kl_lag`（$\pi_{\text{prox}}$ 与 $\pi_{\text{behav}}$ 的 KL）、`behav_w`（平均 IS 权重）、`clip_frac`、`grad_norm`。
+
+### 1.4 Chunked BPTT 与决策步过滤
 
 - 轨迹长度 `T = 64`，按 `chunk_len = 16` 切片执行 Chunked Recurrent BPTT（默认 `batch_trajs = 32` → `128` chunks，每轮 `batch_chunks = 64`, `ppo_epochs = 4`）。
 - `dec_mask = (safe_am.sum(dim=-1) > 1).float()` 严格剔除技能承诺产生的 1-hot 续步，**仅在真实决策步上平均 PPO 策略损失、策略熵与 Schulman 近似 KL**。
@@ -39,28 +49,26 @@ $$r_t^{\text{ext}} = \frac{\text{score}_{t+1} - \text{score}_t}{20.0}$$
 
 ## 2. 多场景均衡与零出餐熵守卫
 
-### 2.1 分场景 EMA 门控探索与轨迹均衡
+### 2.1 分场景成功率门控探索与回报尺度优势合成（v4.4）
 
-实现于 `combine_advantages_balanced`（[train_native_real.py](../oc2_rl/real_native/train_native_real.py)）与 `RealCampaignPLR.curiosity_coef`（[real_plr.py](../oc2_rl/real_native/real_plr.py)）：
+实现于 `combine_advantages_scaled`（[train_native_real.py](../oc2_rl/real_native/train_native_real.py)）与 `RealCampaignPLR.curiosity_coef`（[real_plr.py](../oc2_rl/real_native/real_plr.py)）：
 
-1. **分场景门控探索系数 $\beta_b$**：每条轨迹附带主导场景名 `scene`，按该场景当前真实得分 EMA 动态决定探索权重：
-   $$\beta_b = \begin{cases} \beta_{\text{start}}, & \text{if } \text{visits}(s_b) = 0 \text{ 或 } \text{EMA}(s_b) \le 0 \\ \beta_{\text{start}} + (\beta_{\text{end}} - \beta_{\text{start}}) \cdot \text{clip}\!\left(\dfrac{\text{EMA}(s_b)}{150.0},\, 0,\, 1\right), & \text{if } \text{EMA}(s_b) > 0 \end{cases}$$
-   未破冰前沿关始终保持满额探索权重 $\beta_{\text{start}} = 0.35$，高分成熟关平滑退火至 $\beta_{\text{end}} = 0.04$（单关验证配置为 `0.06`）。
-2. **分轨迹组外在优势均衡**：
-   - **正分轨迹**（轨迹内存在 $r^{\text{ext}} > 10^{-4}$）：组内联合标准化并截断至 `[-6.0, 6.0]`；
-   - **仅负分轨迹**（无正出餐但发生订单超时扣分）：逐轨迹标准化并施加方差下限 `max(std, 0.35)`、截断至 `[-2.0, 2.0]`，防止孤立超时形成极端负尖峰；
-   - **零外在轨迹**：$\hat{A}^{\text{ext}} = 0$。
-3. **轨迹级 RMS 软均衡**：合成 $A^{\text{raw}}_{t,b} = \hat{A}^{\text{ext}}_{t,b} + \beta_b \hat{A}^{\text{int}}_{t,b}$ 后，对每条轨迹除以 `clip(rms_b, 0.4, 2.5)` 再执行全局标准化，防止高分简单关的梯度幅值压制未破冰前沿关，同时保持同轨迹内部时间步相对优势符号不变。
+1. **分场景门控探索系数 $\beta_b$**：按轨迹主导场景的成功率 EMA $p(s_b)$（有 ≥ 1 次出餐的回合占比）线性退火：
+   $$\beta_b = \beta_{\text{start}} + (\beta_{\text{end}} - \beta_{\text{start}}) \cdot p(s_b), \qquad \beta_{\text{start}} = 0.35,\; \beta_{\text{end}} = 0.04$$
+2. **回报尺度合成 + 单次批级标准化**（《Hands-on Modern RL》ch.10：GAE 后只做一次标准化）：
+   $$A^{\text{raw}}_{t,b} = \frac{A^{\text{ext}}_{t,b}}{\sigma^{\text{PopArt}}_{\text{ext}}} + \beta_b \frac{A^{\text{int}}_{t,b}}{\sigma^{\text{PopArt}}_{\text{int}}}, \qquad A = \frac{A^{\text{raw}} - \mu}{\sigma}$$
+   - 无奖励片段保留 critic 的 TD 自举信号（v4.1–v4.3 直接清零）；
+   - 不再做分组标准化和逐轨迹 RMS 均衡：旧做法会把未破冰关因超时扣分产生的确定性噪声放大到 2.5 倍，反而把稀少的出餐轨迹压小。
 
 ### 2.2 零出餐熵守卫（Zero-Delivery Entropy Guard）
 
 实现于 `compute_guarded_ent_coef`（[train_native_real.py](../oc2_rl/real_native/train_native_real.py)）：
 
-$$\text{eff\_prog} = \min\!\left(\text{clip}(\text{progress}, 0, 1),\; \text{clip}\!\left(\frac{\text{EMA}_{\text{frontier}}}{150.0},\, 0,\, 1\right)\right)$$
+$$\text{eff\_prog} = \min\!\left(\text{clip}(\text{progress}, 0, 1),\; \bar p_{\text{frontier}}\right), \qquad \bar p_{\text{frontier}} = \frac{1}{|\text{tier}|}\sum_{s \in \text{tier}} p(s)$$
 $$\text{ent\_coef} = \text{ent\_start} + (\text{ent\_end} - \text{ent\_start}) \cdot \text{eff\_prog}$$
 
-- 当当前前沿层均分 $\text{EMA}_{\text{frontier}} \le 0$ 时，`ent_coef` 严格锁定在 `ent_start`（`0.012` 或 `0.015`），杜绝零出餐阶段因按步数线性退火导致的过早熵坍缩；
-- 前沿破冰拿到正分后，熵系数随得分与训练进度协同平滑退火至 `ent_end`（`0.003` 或 `0.004`）。
+- 前沿层全部关卡成功率为 0 时，`ent_coef` 锁定在 `ent_start`，避免零出餐阶段按步数线性退火导致熵过早坍缩；
+- v4.4 起用**前沿层平均成功率**代替**平均分 EMA**。超时扣分计入后，平均分 EMA 对未破冰层永远 ≤ 0，v4.3 的 `ent_coef` 因此被永久锁死在 `0.012`。
 
 ---
 
@@ -96,11 +104,14 @@ $$\text{ent\_coef} = \text{ent\_start} + (\text{ent\_end} - \text{ent\_start}) \
 2. **严格零回访 Episodic NGU（`EpisodicNoveltyTracker`）**：
    - 每个并行环境维护独立环形表（`capacity = 128, k = 5, c = 0.05, eps = 0.02`）与**无界每回合已访问指纹集合 `_seen[e]`**（按 `1e-3` 网格量化为字节键，辅以 `revisit_tol = 1e-4` 欧氏距离校验）。
    - **同一回合内重访任何已到达过的里程碑状态，直接返回精确 `0.0` 且不消耗环形表槽位**（即使超过 128 步回绕也不会复活旧状态），彻底封死一切 `A ↔ B` 可逆循环刷分；新状态返回 $r_{\text{ep}} \in [0.05, 1.5]$。回合结束时清零该环境记忆并注入新回合 step 0。
-3. **无中心 RMS 归一化 RND（`RNDModule`）**：
-   - 冻结随机目标网（`48 → 128 → 128 → 128`, LeakyReLU）与可训练预测网（`48 → 128 → 128 → 128`, GELU, `dropout = 0.0`, `lr = 3e-4`, 每轮随机更新 `25%` 样本）。
-   - 输入经在线 Welford 均值/方差标准化后截断至 `[-5, 5]`；预测误差经无中心二阶矩 EMA（`0.95 / 0.05`, 下限 `min_rms = 0.25`）归一并截断至 `[0, 5.0]`。
+3. **RND 与 NGU 长期调制（`RNDModule`，v4.4）**：
+   - 冻结随机目标网（`48 → 128 → 128 → 128`, LeakyReLU）与可训练预测网（`48 → 128 → 128 → 128`, GELU, `dropout = 0.0`, `lr = 3e-4`, 每轮随机更新 `25%` 样本，只在里程碑跃迁状态上训练）。
+   - 输入经在线均值/方差标准化后截断至 `[-5, 5]`。预测误差按带中心化的滑动均值/方差（`0.95 / 0.05`）换算成 NGU 长期调制因子：
+     $$\alpha(z) = \text{clip}\!\left(1 + \frac{\text{err}(z) - \mu_{\text{err}}}{\sigma_{\text{err}}},\; 1,\; L = 5\right)$$
+     $\alpha$ 只放大终身罕见状态的情景新颖度，不会像 v4.3 的 `err/rms` 那样，在 predictor 学会常见里程碑后把乘积压到接近 0。
 4. **合成内在奖励**：
-   $$r_t^{\text{int}} = \text{clip}\!\left(r_{\text{ep}}(z_{t+1}^{\text{term}}) \cdot r_{\text{RND}}(z_{t+1}^{\text{term}}) \cdot m_t,\; 0.0,\; 5.0\right)$$
+   $$r_t^{\text{int}} = \text{clip}\!\left(r_{\text{ep}}(z_{t+1}^{\text{term}}) \cdot \alpha(z_{t+1}^{\text{term}}) \cdot m_t,\; 0.0,\; 5.0\right)$$
+   内在 GAE 是非回合式的，最终按 PopArt 的 $\sigma_{\text{int}}$ 换算尺度（见 2.1）。
 
 ---
 
@@ -110,17 +121,17 @@ $$\text{ent\_coef} = \text{ent\_start} + (\text{ent\_end} - \text{ent\_start}) \
 
 实现于 [real_plr.py](../oc2_rl/real_native/real_plr.py)（`RealCampaignPLR`）。对当前活跃池内每个关卡 $s$：
 
-1. **优先度权重 $u(s)$**（默认掌握阈值 `mastered_ema = 120.0`）：
-   - **未访问关**（`visits == 0`）：$u(s) = 2.5$；
-   - **未掌握前沿关**（`EMA(s) < 120.0`）：
-     $$u(s) = 1.0 + \text{clip}\!\left(\frac{-\text{EMA}(s)}{150.0},\, 0,\, 1\right) + 0.35 \cdot \min(\text{LP}(s),\, 3.0)$$
-     其中学习潜力 $\text{LP}(s)$ 为该关轨迹平均外在/内在优势绝对值 $\overline{|A^{\text{ext}}|} + 0.5\,\overline{|A^{\text{int}}|}$ 的 EMA（衰减 `0.80 / 0.20`，截断 `[0.05, 10.0]`）；
-   - **已掌握复习关**（`EMA(s) >= 120.0`）：按指数压低至防遗忘底线：
-     $$u(s) = \max\!\left(0.08,\; \exp\!\left(-\frac{\text{EMA}(s) - 60.0}{150.0}\right)\right)$$
+1. **可学习性优先度 $u(s)$（v4.4）**：记 $p(s)$ 为成功率 EMA（有 ≥ 1 次出餐的回合占比，`ema_alpha = 0.15`，首个样本直接赋值）：
+   - **未访问关**：$u(s) = 2.0$；
+   - **已掌握复习关**（$p \ge 0.95$ 且得分 EMA $\ge$ `mastered_ema = 120`）：$u(s) = \max\!\left(0.08,\; e^{-(\text{EMA}(s) - 60)/150}\right)$；
+   - **其余关**：$u(s) = 0.3 + 4\,p(s)\,(1 - p(s))$。$p = 0.5$ 的"正在学"关卡优先级最高；$p \approx 0$ 的关卡保留 `unsolved_floor = 0.3` 的有界探索量，不会像 v4.3 那样按负分越低、优先级越高，把整批数据吞掉。
 2. **有界陈旧度混合**：
    $$P_{\text{pool}}(s) = (1 - \rho_{\text{stale}})\,\frac{u(s)}{\sum_{s'} u(s')} + \rho_{\text{stale}}\,\frac{\text{stale}(s)}{\sum_{s'} \text{stale}(s')}, \qquad \rho_{\text{stale}} = 0.12$$
-   其中 $\text{stale}(s) = \max(1,\; N_{\text{ep}} - \text{last\_visit}[s] + 1)$。该解耦混合保证 75–85% 以上算力持续聚焦瓶颈关，高分成熟关自动收缩至 ~8–12% 防遗忘复习。
-3. **跨层采样与自动晋级**：已解锁多层时，最终分布按 `0.75 * P(前沿层) + 0.25 * P(全已解锁池)` 混合并异步广播给全部 Actor 分片；当前沿层**全部关卡访问次数 `>= 10` 且层均 `EMA >= unlock_threshold`（默认 `40.0`）** 时自动解锁下一层。
+   其中 $\text{stale}(s) = \max(1,\; N_{\text{ep}} - \text{last\_visit}[s] + 1)$。
+3. **跨层采样与破冰解锁**：
+   - 已解锁多层时，最终分布按 `0.75 * P(前沿层) + 0.25 * P(全已解锁池)` 混合，并通过 `cur_probs_box` 异步广播给全部 Actor 分片。v4.0–v4.3 这里有闭包 bug，实际一直是均匀采样（B28）。
+   - 前沿层**至少 `unlock_frac = 80%` 的关卡出餐 EMA ≥ `unlock_min_deliv = 1.0` 且访问 ≥ 10 次**时，解锁下一层。v4.3 的"层均分 EMA ≥ 40"会被单关高分离群值推过线（B29）。
+   - 续训时可用 `reset_unlocked_on_resume: true` 重新锁回起始层，由新的出餐证据重新评估解锁。
 
 ### 4.2 全战役 43 关 4 层课程表
 

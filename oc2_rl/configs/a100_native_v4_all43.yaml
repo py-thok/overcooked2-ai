@@ -110,6 +110,12 @@ curiosity:
 
 plr:
   enabled: true
-  unlock_threshold: 40.0
+  unlock_threshold: 40.0        # informational only since v4.4 (score-mean unlock removed)
   ema_alpha: 0.15
   start_unlocked_tiers: 1
+  # v4.4 ice-breaking unlock: >= unlock_frac of frontier scenes need delivery EMA >= unlock_min_deliv
+  unlock_min_deliv: 1.0
+  unlock_frac: 0.8
+  unsolved_floor: 0.3           # learnability priority floor for p(success) ~= 0 scenes
+  frontier_mix: 0.75
+  reset_unlocked_on_resume: true  # re-lock to Tier 0 when resuming v4.3 checkpoints (premature T1 unlock)

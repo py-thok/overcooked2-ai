@@ -18,7 +18,7 @@ import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -63,7 +63,8 @@ def compute_gae_vec_exact(
     """Exact Gymnasium-compliant Semi-MDP GAE separating terminated vs truncated with pre-reset final_values.
 
     When `dt_used` is provided, uses exact continuous-time discounting `gamma_t = gamma ** (dt_used / dt_ref)`
-    so spamming short-duration actions (e.g. 0.40s RAW_MOVE) yields ZERO discounting advantage over full skills!
+    AND trace decay `lambda_t = lam ** (dt_used / dt_ref)` (v4.4) so the credit horizon is measured in game
+    seconds: a burst of 0.08s micro-steps (stall / fall) no longer decays lambda^k credit of a long skill.
     """
     T, E = rewards.shape
     adv = np.zeros((T, E), dtype=np.float32)
@@ -77,28 +78,40 @@ def compute_gae_vec_exact(
         if dt_used is not None:
             dt_t = np.clip(dt_used[t], 0.04, 2.0).astype(np.float32)
             g_t = np.power(np.float32(gamma), dt_t / np.float32(ref))
+            l_t = np.power(np.float32(lam), dt_t / np.float32(ref))
         else:
             g_t = np.float32(gamma)
+            l_t = np.float32(lam)
         # If terminated -> bootstrap 0.0; if truncated -> bootstrap final_values[t]; else -> next_val_roll!
         nxt_v = np.where(truncated[t], final_values[t], next_val_roll) * (1.0 - term_f)
         delta = rewards[t] + g_t * nxt_v - values[t]
-        last_gae = delta + g_t * lam * (1.0 - done_f) * last_gae
+        last_gae = delta + g_t * l_t * (1.0 - done_f) * last_gae
         adv[t] = last_gae
     ret = adv + values
     return adv, ret
 
 
-def combine_advantages_balanced(
+def combine_advantages_scaled(
     adv_ext: np.ndarray,       # (T, B)
     adv_int: np.ndarray,       # (T, B)
-    r_ext: np.ndarray,         # (T, B)
     traj_scenes: List[str],
     plr: Optional[RealCampaignPLR],
     int_coef_start: float,
     int_coef_end: float,
     fallback_int_coef: float,
+    ext_scale: float,
+    int_scale: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Per-scene EMA-gated exploration & trajectory-balanced advantage synthesis (v4.1)."""
+    """Return-scale combination of extrinsic + intrinsic advantages followed by ONE batch normalization (v4.4).
+
+    Hands-on Modern RL ch.10 (PPO math / GAE): normalize the GAE advantage once. v4.1-v4.3 zeroed A_ext on
+    every trajectory without an extrinsic reward (discarding the critic's TD bootstrap signal on 90% of
+    64-step slices), re-standardized negative-only trajectories with a 0.35 std floor, unit-scaled a nearly
+    pure-noise A_int, then divided each trajectory by its own RMS -- amplifying deterministic-timeout noise of
+    unsolved scenes up to 2.5x while shrinking the rare delivery trajectories. Here each stream is divided by
+    its PopArt return scale (so ext/int are commensurate and beta keeps its meaning), and the sum is
+    standardized once over the whole batch.
+    """
     T, B = adv_ext.shape
     betas = np.empty((B,), dtype=np.float32)
     for b in range(B):
@@ -107,44 +120,14 @@ def combine_advantages_balanced(
             betas[b] = plr.curiosity_coef(sc, int_coef_start, int_coef_end)
         else:
             betas[b] = float(fallback_int_coef)
-
-    pos_traj = np.any(r_ext > 1e-4, axis=0)
-    any_ext_traj = np.any(np.abs(r_ext) > 1e-6, axis=0)
-    adv_ext_n = np.zeros_like(adv_ext, dtype=np.float32)
-
-    if np.any(pos_traj):
-        pos_vals = adv_ext[:, pos_traj]
-        p_mean = float(pos_vals.mean())
-        p_std = float(pos_vals.std())
-        if p_std > 1e-5:
-            adv_ext_n[:, pos_traj] = np.clip((pos_vals - p_mean) / (p_std + 1e-8), -6.0, 6.0)
-
-    neg_only = (~pos_traj) & any_ext_traj
-    if np.any(neg_only):
-        for b in np.where(neg_only)[0]:
-            col = adv_ext[:, b]
-            c_std = float(col.std())
-            if c_std > 1e-5:
-                adv_ext_n[:, b] = np.clip((col - float(col.mean())) / max(c_std, 0.35), -2.0, 2.0)
-
-    int_std = float(adv_int.std())
-    adv_int_n = (adv_int - float(adv_int.mean())) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
-
-    adv_raw = adv_ext_n + betas[None, :] * adv_int_n
-    adv_bal = np.empty_like(adv_raw, dtype=np.float32)
-    for b in range(B):
-        col = adv_raw[:, b]
-        rms = float(np.sqrt(np.mean(col * col)))
-        if rms > 1e-6:
-            adv_bal[:, b] = col / float(np.clip(rms, 0.4, 2.5))
-        else:
-            adv_bal[:, b] = 0.0
-
-    comb_std = float(adv_bal.std())
-    if comb_std > 1e-6:
-        adv_comb = ((adv_bal - float(adv_bal.mean())) / (comb_std + 1e-8)).astype(np.float32)
+    a_e = adv_ext.astype(np.float32) / float(max(ext_scale, 1e-3))
+    a_i = adv_int.astype(np.float32) / float(max(int_scale, 1e-3))
+    adv_raw = a_e + betas[None, :] * a_i
+    std = float(adv_raw.std())
+    if std > 1e-6:
+        adv_comb = ((adv_raw - float(adv_raw.mean())) / (std + 1e-8)).astype(np.float32)
     else:
-        adv_comb = np.zeros_like(adv_bal, dtype=np.float32)
+        adv_comb = np.zeros_like(adv_raw, dtype=np.float32)
     return adv_comb, betas
 
 
@@ -156,19 +139,64 @@ def compute_guarded_ent_coef(
     recent_scores: Optional[List[float]] = None,
     ema_full_score: float = 150.0,
 ) -> float:
-    """Zero-Delivery Entropy Guard (v4.3): hold `ent_coef = ent_start` until the frontier breaks ice (>0 score)!
+    """Zero-Delivery Entropy Guard (v4.4): anneal entropy only as fast as the frontier tier actually delivers.
 
-    Prevents linear-schedule entropy collapse during the 0-delivery exploration phase while smoothly
-    annealing toward `ent_end` as frontier EMA climbs from 0 -> `ema_full_score`.
+    eff_prog = min(progress, frontier success rate), where the success rate is the mean per-scene fraction of
+    episodes with >= 1 delivery. v4.3 used the frontier MEAN SCORE EMA, which stays <= 0 forever once timeout
+    penalties are counted (8 unsolved Tier-1 scenes at -150), locking ent_coef at ent_start indefinitely.
     """
     if plr is not None:
-        frontier_tier = max(0, int(plr.unlocked_tiers) - 1)
-        frontier_ema = float(plr.tier_mean_ema(frontier_tier))
+        deliv_prog = float(np.clip(plr.frontier_success(), 0.0, 1.0))
     else:
         frontier_ema = float(np.mean(recent_scores[-50:])) if recent_scores else 0.0
-    deliv_prog = float(np.clip(frontier_ema / max(float(ema_full_score), 1.0), 0.0, 1.0))
+        deliv_prog = float(np.clip(frontier_ema / max(float(ema_full_score), 1.0), 0.0, 1.0))
     eff_prog = min(float(np.clip(progress, 0.0, 1.0)), deliv_prog)
     return float(ent_start) + (float(ent_end) - float(ent_start)) * eff_prog
+
+
+def make_plr_from_cfg(plr_cfg: Dict[str, Any], tiers: List[List[str]], seed: int) -> RealCampaignPLR:
+    return RealCampaignPLR(
+        tiers=tiers,
+        unlock_threshold=float(plr_cfg.get("unlock_threshold", 40.0)),
+        ema_alpha=float(plr_cfg.get("ema_alpha", 0.15)),
+        seed=seed,
+        start_unlocked_tiers=int(plr_cfg.get("start_unlocked_tiers", 1)),
+        unlock_min_deliv=float(plr_cfg.get("unlock_min_deliv", 1.0)),
+        unlock_frac=float(plr_cfg.get("unlock_frac", 0.8)),
+        unsolved_floor=float(plr_cfg.get("unsolved_floor", 0.3)),
+        frontier_mix=float(plr_cfg.get("frontier_mix", 0.75)),
+    )
+
+
+def resume_training_state(
+    cfg: Dict[str, Any],
+    plr_cfg: Dict[str, Any],
+    device: torch.device,
+    agent: nn.Module,
+    rnd: nn.Module,
+    plr: Optional[RealCampaignPLR],
+    tag: str,
+) -> Tuple[int, int]:
+    """Load model / RND / PLR state from `cfg['resume_ckpt']`; returns (start_upd, global_steps)."""
+    resume_ckpt = cfg.get("resume_ckpt")
+    start_upd, global_steps = 1, 0
+    if not (resume_ckpt and os.path.exists(resume_ckpt)):
+        return start_upd, global_steps
+    ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
+    agent.load_state_dict(ck["model"])
+    if "rnd" in ck and ck["rnd"] is not None:
+        # strict=False: pre-v4.4 checkpoints lack the NGU modulator error stats (initialized on first update).
+        missing, unexpected = rnd.load_state_dict(ck["rnd"], strict=False)
+        if missing or unexpected:
+            print(f"[{tag}] RND resume: missing={list(missing)} unexpected={list(unexpected)}", flush=True)
+    if plr is not None and "plr" in ck and ck["plr"] is not None:
+        plr.load_state_dict(ck["plr"], reset_unlocked=bool(plr_cfg.get("reset_unlocked_on_resume", False)))
+        print(f"[{tag}] PLR resumed: unlocked_tiers={plr.unlocked_tiers}", flush=True)
+    if bool(cfg.get("resume_keep_step", True)):
+        start_upd = int(ck.get("update", 0)) + 1
+        global_steps = int(ck.get("global_steps", 0))
+    print(f"[{tag}] Resumed from {resume_ckpt} (start_upd={start_upd}, global_steps={global_steps:,})", flush=True)
+    return start_upd, global_steps
 
 
 class NativeV4RolloutBuffer:
@@ -256,28 +284,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
             filtered_tiers = [t for t in filtered_tiers if t]
         if not filtered_tiers:
             filtered_tiers = [list(scenes)]
-        plr = RealCampaignPLR(
-            tiers=filtered_tiers,
-            unlock_threshold=float(plr_cfg.get("unlock_threshold", 40.0)),
-            ema_alpha=float(plr_cfg.get("ema_alpha", 0.15)),
-            seed=seed,
-            start_unlocked_tiers=int(plr_cfg.get("start_unlocked_tiers", 1)),
-        )
+        plr = make_plr_from_cfg(plr_cfg, filtered_tiers, seed)
 
+    start_upd, global_steps = resume_training_state(cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P")
     resume_ckpt = cfg.get("resume_ckpt")
-    start_upd = 1
-    global_steps = 0
-    if resume_ckpt and os.path.exists(resume_ckpt):
-        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
-        agent.load_state_dict(ck["model"])
-        if "rnd" in ck and ck["rnd"] is not None:
-            rnd.load_state_dict(ck["rnd"])
-        if plr is not None and "plr" in ck and ck["plr"] is not None:
-            plr.load_state_dict(ck["plr"])
-        if bool(cfg.get("resume_keep_step", True)):
-            start_upd = int(ck.get("update", 0)) + 1
-            global_steps = int(ck.get("global_steps", 0))
-        print(f"[NativeV4-2P] Resumed from {resume_ckpt} (start_upd={start_upd}, global_steps={global_steps:,})", flush=True)
 
     opt = torch.optim.Adam(
         [
@@ -441,7 +451,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 delta_cs = np.linalg.norm(term_cs - buf.curiosity_state[t], axis=-1)
                 chg_cs = (delta_cs > 1e-3).astype(np.float32)
                 with torch.no_grad():
-                    r_rnd = rnd.compute_intrinsic(torch.as_tensor(term_cs, device=device)).cpu().numpy()
+                    r_rnd = rnd.compute_modulator(torch.as_tensor(term_cs, device=device)).cpu().numpy()
                 r_ep = np.zeros(E, dtype=np.float32)
                 for idx_e in range(E):
                     if chg_cs[idx_e] > 0.5:
@@ -494,7 +504,9 @@ def train_native(cfg: Dict[str, Any]) -> str:
                             recent_scores.append(ep_sc)
                             recent_delivs.append(int(infos[idx_d].get("episode_deliveries", 0)))
                             if plr is not None and infos[idx_d].get("scene"):
-                                plr.record_episode(str(infos[idx_d]["scene"]), ep_sc)
+                                plr.record_episode(
+                                    str(infos[idx_d]["scene"]), ep_sc, float(infos[idx_d].get("episode_deliveries", 0))
+                                )
                 prev_done = done
 
             roll_sec = time.time() - t_r0
@@ -518,7 +530,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
             adv_int, ret_int = compute_gae_vec_exact(
-                buf.r_int, buf.v_int, last_vi_np, buf.terminated, buf.truncated, buf.final_v_int,
+                buf.r_int, buf.v_int, last_vi_np, np.zeros_like(buf.terminated), np.zeros_like(buf.truncated), buf.final_v_int,
                 gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
@@ -532,35 +544,20 @@ def train_native(cfg: Dict[str, Any]) -> str:
             ev_ext = _ev(buf.v_ext, ret_ext)
             ev_int = _ev(buf.v_int, ret_int)
 
-            has_pos_ext = bool(np.max(buf.r_ext) > 1e-4)
-            has_any_ext = bool(np.max(np.abs(buf.r_ext)) > 1e-6)
             ret_ext_t = torch.as_tensor(ret_ext, device=device)
             ret_int_t = torch.as_tensor(ret_int, device=device)
-            if has_any_ext:
-                agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
+            agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
             rnd_loss = rnd.update_predictor(
                 torch.as_tensor(buf.curiosity_state.reshape(-1, NATIVE_CURIOSITY_DIM), device=device),
                 update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
             )
 
-            # Combined advantage with:
-            #   (a) Negative-timeout bomb guard during 0-delivery exploration (denominator floor 0.25 when max r_ext <= 0)
-            #   (b) Full post-combination re-normalization so ent_coef never crushes PG!
-            ext_std = float(adv_ext.std())
-            if has_pos_ext and ext_std > 1e-5:
-                adv_ext_n = (adv_ext - adv_ext.mean()) / (ext_std + 1e-8)
-            elif has_any_ext and ext_std > 1e-5:
-                # Only timeout penalties occurred -> clamp variance amplification so a single timeout != -10 sigma!
-                adv_ext_n = np.clip((adv_ext - adv_ext.mean()) / max(ext_std, 0.25), -2.5, 2.5)
-            else:
-                adv_ext_n = np.zeros_like(adv_ext)
-
-            int_std = float(adv_int.std())
-            adv_int_n = (adv_int - adv_int.mean()) / (int_std + 1e-8) if int_std > 1e-6 else np.zeros_like(adv_int)
-            adv_raw = adv_ext_n + int_coef * adv_int_n
-            comb_std = float(adv_raw.std())
-            adv_comb = ((adv_raw - adv_raw.mean()) / (comb_std + 1e-8)).astype(np.float32) if comb_std > 1e-6 else np.zeros_like(adv_raw, dtype=np.float32)
+            adv_comb, _ = combine_advantages_scaled(
+                adv_ext, adv_int, [""] * E, None, int_coef, int_coef, int_coef,
+                ext_scale=float(agent.critic.v_ext_head.sigma.item()),
+                int_scale=float(agent.critic.v_int_head.sigma.item()),
+            )
 
             # Chunked Recurrent BPTT PPO update
             agent.train()
@@ -847,28 +844,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             tiers = [t for t in tiers if t]
             if not tiers:
                 tiers = [scenes]
-        plr = RealCampaignPLR(
-            tiers=tiers,
-            unlock_threshold=float(plr_cfg.get("unlock_threshold", 40.0)),
-            ema_alpha=float(plr_cfg.get("ema_alpha", 0.15)),
-            seed=seed,
-            start_unlocked_tiers=int(plr_cfg.get("start_unlocked_tiers", 1)),
-        )
+        plr = make_plr_from_cfg(plr_cfg, tiers, seed)
 
     resume_ckpt = cfg.get("resume_ckpt")
-    start_upd = 1
-    global_steps = 0
-    if resume_ckpt and os.path.exists(resume_ckpt):
-        ck = torch.load(resume_ckpt, map_location=device, weights_only=False)
-        agent.load_state_dict(ck["model"])
-        if "rnd" in ck and ck["rnd"] is not None:
-            rnd.load_state_dict(ck["rnd"])
-        if plr is not None and "plr" in ck and ck["plr"] is not None:
-            plr.load_state_dict(ck["plr"])
-        if bool(cfg.get("resume_keep_step", True)):
-            start_upd = int(ck.get("update", 0)) + 1
-            global_steps = int(ck.get("global_steps", 0))
-        print(f"[NativeV4-2P-ASYNC] Resumed from {resume_ckpt} (start_upd={start_upd}, global_steps={global_steps:,})", flush=True)
+    start_upd, global_steps = resume_training_state(cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P-ASYNC")
 
     opt = torch.optim.Adam(
         [
@@ -972,7 +951,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         if d is None:
             d = {"trajs": 0.0, "steps": 0.0, "cook_steps": 0.0, "done_pot_steps": 0.0,
                  "cpl_steps": 0.0, "pl2_steps": 0.0, "pl3_steps": 0.0, "plat_steps": 0.0,
-                 "stalled": 0.0, "moving": 0.0, "falls": 0.0, "dt_sum": 0.0,
+                 "stalled": 0.0, "moving": 0.0, "falls": 0.0, "incap": 0.0, "cdmask": 0.0, "dt_sum": 0.0,
                  "ep_cnt": 0.0, "deliv_sum": 0.0, "beta_sum": 0.0}
             scene_win[sc] = d
         d[key] += float(val)
@@ -1038,7 +1017,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                         _acc_scene(str(ep_sc_name), "ep_cnt", 1.0)
                         _acc_scene(str(ep_sc_name), "deliv_sum", float(ep_del))
                     if plr is not None and ep_sc_name:
-                        plr.record_episode(str(ep_sc_name), float(ep_sc))
+                        plr.record_episode(str(ep_sc_name), float(ep_sc), float(ep_del))
                 if lag > max_policy_lag:
                     stale_dropped += 1
                     # Keep episodic memory aligned on reset boundaries
@@ -1123,7 +1102,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             delta_cs = np.linalg.norm(term_cs_buf - buf.curiosity_state, axis=-1)
             changed_mask = (delta_cs > 1e-3).astype(np.float32)
             with torch.no_grad():
-                r_rnd_flat = rnd.compute_intrinsic(
+                r_rnd_flat = rnd.compute_modulator(
                     torch.as_tensor(term_cs_buf.reshape(-1, NATIVE_CURIOSITY_DIM), device=device)
                 ).cpu().numpy()
             r_rnd = r_rnd_flat.reshape(T, B_TRAJ)
@@ -1142,6 +1121,31 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                         nxt_cs = buf.curiosity_state[t + 1, b] if (t + 1 < T) else last_cs_buf[b]
                         ep_nov.score_and_add_one(gid, nxt_cs)
             buf.r_int = np.clip(r_ep * r_rnd * changed_mask, 0.0, 5.0)
+
+            # 3b. Re-evaluate V(s) with the CURRENT learner critic (async rollouts carry values from a critic up to
+            #     max_policy_lag versions old; last/final bootstrap values below already use the learner critic,
+            #     so GAE targets are now computed from one consistent value function).
+            agent.eval()
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
+                flat_n = T * B_TRAJ
+                ego_f = buf.ego_grid.reshape(flat_n, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+                ent_f = buf.entities.reshape(flat_n, 2, MAX_ENT, D_ENT)
+                em_f = buf.entity_mask.reshape(flat_n, 2, MAX_ENT)
+                g_f = buf.globals_vec.reshape(flat_n, 2, D_GLOB)
+                v_ext_new = np.empty((flat_n,), dtype=np.float32)
+                v_int_new = np.empty((flat_n,), dtype=np.float32)
+                for s0 in range(0, flat_n, 512):
+                    s1 = min(s0 + 512, flat_n)
+                    ve_c, vi_c = agent.critic_values(
+                        torch.as_tensor(ego_f[s0:s1], device=device),
+                        torch.as_tensor(ent_f[s0:s1], device=device),
+                        torch.as_tensor(em_f[s0:s1], device=device),
+                        torch.as_tensor(g_f[s0:s1], device=device),
+                    )
+                    v_ext_new[s0:s1] = ve_c.float().cpu().numpy()
+                    v_int_new[s0:s1] = vi_c.float().cpu().numpy()
+            buf.v_ext = v_ext_new.reshape(T, B_TRAJ)
+            buf.v_int = v_int_new.reshape(T, B_TRAJ)
 
             # 4. Exact Critic bootstrap values (last_obs + truncated final_obs)
             agent.eval()
@@ -1173,8 +1177,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 gamma=float(p_cfg.get("gamma", 0.995)), lam=float(p_cfg.get("gae_lambda", 0.95)),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
+            # Intrinsic stream is NON-episodic (Burda et al. 2018 RND): never cut at episode boundaries.
             adv_int, ret_int = compute_gae_vec_exact(
-                buf.r_int, buf.v_int, last_vi_np, buf.terminated, buf.truncated, buf.final_v_int,
+                buf.r_int, buf.v_int, last_vi_np, np.zeros_like(buf.terminated), np.zeros_like(buf.truncated), buf.final_v_int,
                 gamma=float(p_cfg.get("gamma_int", 0.99)), lam=float(p_cfg.get("gae_lambda", 0.95)),
                 dt_used=buf.dt_used, dt_ref=dt_ref,
             )
@@ -1188,12 +1193,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             ev_ext = _ev(buf.v_ext, ret_ext)
             ev_int = _ev(buf.v_int, ret_int)
 
-            has_pos_ext = bool(np.max(buf.r_ext) > 1e-4)
-            has_any_ext = bool(np.max(np.abs(buf.r_ext)) > 1e-6)
             ret_ext_t = torch.as_tensor(ret_ext, device=device)
             ret_int_t = torch.as_tensor(ret_int, device=device)
-            if has_any_ext:
-                agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
+            # PopArt statistics are updated on EVERY batch (skipping reward-free batches biased mu/sigma).
+            agent.critic.v_ext_head.update_stats(ret_ext_t.reshape(-1))
             agent.critic.v_int_head.update_stats(ret_int_t.reshape(-1))
             rnd_train_arr = term_cs_buf[changed_mask > 0.5]
             if rnd_train_arr.shape[0] < 32:
@@ -1206,16 +1209,21 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             traj_scenes = [str(it.get("scene", "")) for it in collected]
             int_c_start = float(c_cfg.get("int_coef_start", 0.35))
             int_c_end = float(c_cfg.get("int_coef_end", 0.04))
-            adv_comb, betas_b = combine_advantages_balanced(
+            adv_comb, betas_b = combine_advantages_scaled(
                 adv_ext=adv_ext,
                 adv_int=adv_int,
-                r_ext=buf.r_ext,
                 traj_scenes=traj_scenes,
                 plr=plr,
                 int_coef_start=int_c_start,
                 int_coef_end=int_c_end,
                 fallback_int_coef=int_coef,
+                ext_scale=float(agent.critic.v_ext_head.sigma.item()),
+                int_scale=float(agent.critic.v_int_head.sigma.item()),
             )
+            adv_abs_gt2 = float(np.mean(np.abs(adv_comb) > 2.0))
+            rint_nz = float(np.mean(buf.r_int > 1e-5))
+            int_dead_trajs = int(np.sum(buf.r_int.sum(axis=0) < 1e-5))
+            pos_ext_trajs = int(np.sum(np.any(buf.r_ext > 1e-4, axis=0)))
             for b, item in enumerate(collected):
                 sc_b = traj_scenes[b]
                 if not sc_b:
@@ -1235,6 +1243,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 _acc_scene(sc_b, "stalled", float(item.get("stalled", 0)))
                 _acc_scene(sc_b, "moving", float(item.get("moving", 0)))
                 _acc_scene(sc_b, "falls", float(item.get("falls", 0)))
+                _acc_scene(sc_b, "incap", float(item.get("incap", 0)))
+                _acc_scene(sc_b, "cdmask", float(item.get("cdmask", 0)))
                 _acc_scene(sc_b, "dt_sum", float(buf.dt_used[:, b].sum()))
                 _acc_scene(sc_b, "beta_sum", float(betas_b[b]))
 
@@ -1264,6 +1274,47 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
             clip_eps = float(p_cfg.get("clip_eps", 0.2))
             target_kl = float(p_cfg.get("target_kl", 0.025))
+
+            # Decoupled PPO (Hilton et al. 2022; Hands-on Modern RL async-training: bounded staleness + truncated
+            # importance correction): the trust region is centred on the CURRENT learner policy pi_prox (computed
+            # once, no-grad) instead of the stale behaviour policy, and each sample is re-weighted by
+            # min(1, pi_prox / pi_behav). Otherwise any lag >= 1 inflates the very first minibatch KL and clips
+            # the gradient of off-policy samples to zero.
+            c_prox_lp = torch.empty_like(c_old_lp)
+            kl_lag_num = 0.0
+            kl_lag_den = 0.0
+            dec_cnt = 0.0
+            agent.eval()
+            with torch.no_grad():
+                for p0 in range(0, N_chunks, batch_chunks):
+                    idx = torch.arange(p0, min(p0 + batch_chunks, N_chunks), device=device)
+                    Bp = int(idx.shape[0])
+                    with torch.amp.autocast("cuda", enabled=(use_amp and device.type == "cuda"), dtype=amp_dtype):
+                        lg_p, _, _ = agent.actor.forward_seq(
+                            c_ego[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ),
+                            c_ent[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT, D_ENT),
+                            c_em[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ENT),
+                            c_g[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, D_GLOB),
+                            c_h0[idx].reshape(1, Bp * 2, agent.hidden_dim),
+                            resets=c_rst[idx].unsqueeze(1).expand(Bp, 2, chunk_len).reshape(Bp * 2, chunk_len),
+                        )
+                    am_p = c_am[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ACTIONS).clone()
+                    empty_p = ~am_p.any(dim=-1)
+                    if empty_p.any():
+                        am_p[empty_p, MAX_ENT * 3] = True
+                    dist_p = torch.distributions.Categorical(logits=lg_p.float().masked_fill(~am_p, -1e9))
+                    lp_p = dist_p.log_prob(c_act[idx].transpose(1, 2).reshape(Bp * 2, chunk_len))
+                    c_prox_lp[idx] = lp_p.reshape(Bp, 2, chunk_len).transpose(1, 2)
+                    dm_p = (am_p.sum(dim=-1) > 1).float()
+                    old_p = c_old_lp[idx].transpose(1, 2).reshape(Bp * 2, chunk_len).float()
+                    lr_p = (lp_p - old_p).clamp(-20.0, 20.0)
+                    kl_lag_num += float((((torch.exp(lr_p) - 1.0) - lr_p) * dm_p).sum().item())
+                    kl_lag_den += float(dm_p.sum().item())
+                    dec_cnt += float(dm_p.numel())
+            kl_lag = kl_lag_num / max(kl_lag_den, 1.0)
+            dec_frac = kl_lag_den / max(dec_cnt, 1.0)
+            agent.train()
+            clip_m, gn_m, w_m = [], [], []
 
             pg_l, vf_l, ent_m, kl_m = [], [], [], []
             t_u0 = time.time()
@@ -1309,12 +1360,15 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     dec_denom = dec_mask.sum().clamp_min(1.0)
                     ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
 
-                    log_ratio = new_lp - mb_old_lp.float()
+                    mb_prox_lp = c_prox_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len).float()
+                    log_ratio = new_lp - mb_prox_lp
                     ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
+                    behav_w = torch.exp((mb_prox_lp - mb_old_lp.float()).clamp(-20.0, 20.0)).clamp(max=1.0)
                     approx_kl = (((ratio - 1.0) - log_ratio) * dec_mask).sum() / dec_denom
                     surr1 = ratio * mb_adv.float()
                     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_adv.float()
-                    pg_loss = -(torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
+                    pg_loss = -(behav_w * torch.min(surr1, surr2) * dec_mask).sum() / dec_denom
+                    clip_frac = ((((ratio - 1.0).abs() > clip_eps).float()) * dec_mask).sum() / dec_denom
 
                     ve_t = agent.critic.v_ext_head.normalize(c_ret_e[mb].reshape(BL).float())
                     vi_t = agent.critic.v_int_head.normalize(c_ret_i[mb].reshape(BL).float())
@@ -1326,7 +1380,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     opt.zero_grad(set_to_none=True)
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
-                    nn.utils.clip_grad_norm_(agent.parameters(), float(p_cfg.get("max_grad_norm", 0.5)))
+                    gnorm = nn.utils.clip_grad_norm_(agent.parameters(), float(p_cfg.get("max_grad_norm", 0.5)))
                     scaler.step(opt)
                     scaler.update()
 
@@ -1334,6 +1388,9 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     vf_l.append(float(vf_loss.item()))
                     ent_m.append(float(ent_val.item()))
                     kl_m.append(float(approx_kl.item()))
+                    clip_m.append(float(clip_frac.item()))
+                    gn_m.append(float(gnorm))
+                    w_m.append(float(((behav_w * dec_mask).sum() / dec_denom).item()))
                     if target_kl > 0 and float(approx_kl.item()) > 1.5 * target_kl:
                         early_stop = True
                         break
@@ -1399,6 +1456,20 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "rss_gb": round(rss_gb, 2),
                 "avg_lag": round(avg_lag, 2),
                 "stale_dropped": stale_dropped,
+                "kl_lag": round(float(kl_lag), 5),
+                "clip_frac": round(float(np.mean(clip_m)) if clip_m else 0.0, 4),
+                "grad_norm": round(float(np.mean(gn_m)) if gn_m else 0.0, 4),
+                "behav_w": round(float(np.mean(w_m)) if w_m else 1.0, 4),
+                "dec_frac": round(float(dec_frac), 4),
+                "adv_abs_gt2": round(adv_abs_gt2, 4),
+                "rint_nz": round(rint_nz, 4),
+                "int_dead_trajs": int_dead_trajs,
+                "pos_ext_trajs": pos_ext_trajs,
+                "stall_frac": round(float(sum(int(it.get("stalled", 0)) for it in collected)) / float(2 * T * B_TRAJ), 4),
+                "incap_frac": round(float(sum(int(it.get("incap", 0)) for it in collected)) / float(T * B_TRAJ), 4),
+                "cd_masked": round(float(sum(int(it.get("cdmask", 0)) for it in collected)) / float(T * B_TRAJ), 4),
+                "ext_sigma": round(float(agent.critic.v_ext_head.sigma.item()), 4),
+                "int_sigma": round(float(agent.critic.v_int_head.sigma.item()), 4),
                 "infer_batch": round(infer_b_mean, 1),
                 "q_ready": q_ready,
                 "score_50": round(float(np.mean(recent_scores[-50:])) if recent_scores else 0.0, 1),
@@ -1437,6 +1508,15 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     f"ev={ev_ext:.2f}/{ev_int:.2f} ent={rec['ent']:.2f}(ec={ent_coef:.3f}) kl={rec['kl']:.4f}{plr_str}",
                     flush=True,
                 )
+                print(
+                    f"    diag: kl_lag={kl_lag:.4f} clip={rec['clip_frac']:.3f} gn={rec['grad_norm']:.2f} w={rec['behav_w']:.3f} "
+                    f"dec={rec['dec_frac']:.2f} |A|>2={rec['adv_abs_gt2']:.3f} posExt={pos_ext_trajs}/{B_TRAJ} "
+                    f"intDead={int_dead_trajs}/{B_TRAJ} rintNZ={rint_nz:.3f} r_int={rec['r_int']:.4f} "
+                    f"stl={rec['stall_frac']:.3f} incap={rec['incap_frac']:.3f} cdMask={rec['cd_masked']:.3f} "
+                    f"sig_e/i={rec['ext_sigma']:.3f}/{rec['int_sigma']:.3f}"
+                    + (f" succT{int(plr.unlocked_tiers) - 1}={plr.frontier_success():.2f}" if plr is not None else ""),
+                    flush=True,
+                )
 
             if upd % int(cfg.get("save_every_updates", 20)) == 0:
                 tot_tr = sum(d["trajs"] for d in scene_win.values()) or 1.0
@@ -1447,13 +1527,16 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     tr_n = max(d["trajs"], 1.0)
                     ep_n = max(d["ep_cnt"], 1.0)
                     ema_v = plr.ema_score.get(sc_k, 0.0) if plr is not None else 0.0
+                    succ_v = plr.succ_ema.get(sc_k, 0.0) if plr is not None else 0.0
+                    dema_v = plr.deliv_ema.get(sc_k, 0.0) if plr is not None else 0.0
                     print(
-                        f"    {sc_k:20s} | samp={100.0*d['trajs']/tot_tr:4.1f}% ema={ema_v:6.1f} "
+                        f"    {sc_k:20s} | samp={100.0*d['trajs']/tot_tr:4.1f}% ema={ema_v:6.1f} succ={succ_v:4.2f} dEMA={dema_v:4.1f} "
                         f"del={d['deliv_sum']/ep_n:4.1f}({int(d['ep_cnt']):3d}ep) | "
                         f"hobPot={100.0*d['cook_steps']/st_n:4.1f}% ckd={100.0*d['done_pot_steps']/st_n:4.1f}% "
                         f"cPl={100.0*d['cpl_steps']/st_n:4.1f}% pl2={100.0*d['pl2_steps']/st_n:4.1f}% "
                         f"pl3={100.0*d['pl3_steps']/st_n:4.1f}% plat={100.0*d['plat_steps']/st_n:4.1f}% | "
-                        f"stl={100.0*d['stalled']/(2.0*st_n):4.1f}% fall={int(d['falls']):3d} "
+                        f"stl={100.0*d['stalled']/(2.0*st_n):4.1f}% fall={int(d['falls']):3d} incap={100.0*d['incap']/st_n:4.1f}% "
+                        f"cd={100.0*d['cdmask']/st_n:4.1f}% "
                         f"dt={d['dt_sum']/st_n:.2f}s b_int={d['beta_sum']/tr_n:.2f}",
                         flush=True,
                     )

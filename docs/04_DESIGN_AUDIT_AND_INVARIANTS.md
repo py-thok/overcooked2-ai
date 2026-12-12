@@ -1,7 +1,7 @@
 # 04 — 全 44 关机制覆盖、架构不变量与发版门禁
 
-> **当前门禁基准**：v4.3（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
-> **更新日期**：2026-12-11
+> **当前门禁基准**：v4.4（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
+> **更新日期**：2026-12-12
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)
 > **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B27`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
 
@@ -51,13 +51,29 @@
 11. **纯外部得分 & 零人工烹饪启发式**：外部奖励严格等于 $\Delta\text{score} / 20.0$，零菜谱掩码、零奖励塑形。
 12. **纯里程碑好奇心（零 Noisy-TV & 零翻转位）**：`curiosity_state` 严格 100% D4 不变、不含厨师坐标/时钟/得分/订单数；`[0..5]` 与 `[42]` 恒为 `0.0`；`cook_prog / mix_prog` 封顶 `1.0` 且剔除一切烧焦/着火厨具；未加热死锅为 `0`，已开煮半熟料倒锅保持不变；仅水槽内脏盘触发 `[40]`；平台位移粗量化至 `1.0m / 30°`。
 13. **离散里程碑门控 & 零回访 NGU**：仅当 `||z_term - z_cur|| > 1e-3` 时计内在分、写入 NGU 记忆与训练 RND；`EpisodicNoveltyTracker` 通过无界每回合 `_seen` 集合保证同回合任何重访恒返回精确 `0.0`；所有内在打分在 reset 之前的 `term_curiosity_state` 上计算。
-14. **连续时间 Semi-MDP GAE & 终局截断分离**：$\gamma_t = \gamma^{\text{clip}(\Delta t, 0.04, 2.0)/0.65}$ 配合 `max_steps = 2500`；`terminated` 严禁 bootstrap，`truncated` 必须使用 pre-reset `final_obs` bootstrap。
+14. **连续时间 Semi-MDP GAE & 终局截断分离**：
+    - 折扣与迹衰减都按游戏秒计：$\gamma_t = \gamma^{\text{clip}(\Delta t, 0.04, 2.0)/0.65}$，$\lambda_t = \lambda^{\text{clip}(\Delta t, 0.04, 2.0)/0.65}$；安全上限 `max_steps = 2500`。
+    - 外在流：`terminated` 严禁 bootstrap，`truncated` 必须用 pre-reset `final_obs` bootstrap。
+    - 内在流不在回合边界截断（非回合式）。
+    - 异步路径在 GAE 前用当前 learner critic 重估 $V$。
 15. **零 Dropout 独立双塔 & FP32 关键路径**：Actor 与 Critic 完全独立且全网 `dropout = 0.0`；注意力/动作 `-1e9` 掩码、`softmax`、`Categorical`、`log_prob`、`entropy`、KL 与 PopArt 损失严格在 FP32 执行。
-16. **零出餐熵守卫 & 分场景均衡 PLR**：前沿层 `EMA <= 0` 期间锁住 `ent_start`；未破冰场景保持满额 $\beta_{\text{start}}$，轨迹级 RMS 软均衡配合有界陈旧度 PLR（$\rho_{\text{stale}} = 0.12$）。
+16. **成功率熵守卫 & 可学习性 PLR**：
+    - `ent_coef` 的退火进度取 `min(progress, 前沿层成功率)`。
+    - PLR 优先级为 `0.3 + 4p(1-p)`；只有 ≥ 80% 前沿关破冰（出餐 EMA ≥ 1）才解锁下一层。
+    - **PLR 概率必须真实下发到 Actor 分片**（可变容器，禁止在闭包里重新绑定）。
+17. **单次优势标准化 & Decoupled PPO**：
+    - 优势为 $A^{\text{ext}}/\sigma_{\text{ext}} + \beta A^{\text{int}}/\sigma_{\text{int}}$，只做一次批级标准化；禁止清零无奖励片段，禁止逐轨迹 RMS 放大。
+    - 异步 PPO 的信赖域以 $\pi_{\text{prox}}$ 为中心，并乘以 $\min(1, \pi_{\text{prox}}/\pi_{\text{behav}})$。
+    - PopArt 统计每批都更新。
 
 ### 2.4 基础设施与沙箱不变量
 
 17. **Seccomp: 2 全链路免疫**：`GC_DONT_GC=1` + 回合间隙 RSS 换血（`max_rss_mb = 1150`）、C# 后台线程 45s 看门狗 + 动态端口池（`8810..9600`）、每 worker 独立目录/wapi/`RLIMIT_CORE=0`、`liboc2_cpucap.so`（`OC2_FAKE_NPROCS=2`）+ `pin_cores=false`、`/tmp` 文件映射 `mmap` 环形池、双卡独立 CUDA 上下文与 Stream。
+18. **不可行动厨师不得破坏队友宏步**：
+    - 坠落/重生中的厨师（`incap`）在 C# 中是不早停的被动 WAIT，在 Python 中掩码锁成只能 WAIT。
+    - 执行器报 `stalled` 的目标进入冷却掩码（3s 或移动 3m 后解除；INTERACT/WORK 共用可达性，THROW 单独计）。
+    - A\* 避让队友失败时必须不避让重规划一次。
+19. **同步指令一问一答**：每条同步指令使用独立的 `SyncRequest`；超时请求标记 `Abandoned`，不得执行；客户端不得把错误回复当作状态解析。
 
 ---
 
@@ -91,4 +107,5 @@
 - `s_sushi_1_4` 在 15 万步后 `hobPot% == 0%` 或 `ckd% == 0%` → 检查锅/灶掩码与承诺链路；
 - 零出餐阶段 `ent_coef` 异常下降或策略熵 `ent` 提前坍缩 → 检查零出餐熵守卫；
 - 多关训练中已掌握高分关（`EMA > 200`）采样占比 `samp% > 20%` → 检查异步分片 PLR 概率广播；
+- v4.4 `diag` 行：`kl_lag > 0.05` 持续 → 策略滞后过大（下调 `max_policy_lag`）；`incap > 0.1` 或单关 `incap% > 15%` → 检查悬崖护栏/动态地面；`stl > 0.25` 持续 → 检查 A\* 与可达性；`intDead > 16/32` → 检查 NGU 调制；`clip > 0.3` → 学习率偏高；
 - 容器 `rss_gb` 持续逼近或超过 `42 GiB / 64 GiB` → 下调 `max_rss_mb`。

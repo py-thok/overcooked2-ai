@@ -100,6 +100,9 @@ namespace OC2StateBridge
         private static int _cachedObstacleMask = ~0;
         private static int _cachedHazardMask = 0;
         private static string _cachedMaskScene = "";
+        // Lowest walkable reference height of the current scene (min station y), refreshed with the station cache.
+        // Used to detect chefs that fell into a chasm / are waiting for respawn far below the kitchen floor.
+        private static float _sceneMinFloorY = float.NaN;
         // Per-scene Collider InstanceID role cache: avoids repeated GetComponentInParent calls in ProbeCellFast!
         // bit0=isRespawn, bit1=ignoreAsFloor, bit2=ignoreAsObstacle, bit3=hasTravelator
         private static readonly System.Collections.Generic.Dictionary<int, byte> _colRoleCache =
@@ -129,6 +132,28 @@ namespace OC2StateBridge
             _colRoleCache.Clear();
             _colTravCache.Clear();
             _cachedHazardMask = 0;
+            _sceneMinFloorY = float.NaN;
+        }
+
+        /// <summary>
+        /// True while a chef is falling into a chasm / void or waiting far below the floor for the native
+        /// PlayerRespawnBehaviour to teleport it back. Such a chef cannot act: the SkillExecutor must treat it
+        /// as a passive WAIT (never early-stopping the shared 2-chef macro step) and Python masks it to WAIT.
+        /// </summary>
+        public static bool IsChefIncapacitated(GameObject pgo)
+        {
+            if (pgo == null) return false;
+            Vector3 p = pgo.transform.position;
+            if (!float.IsNaN(_sceneMinFloorY) && p.y < _sceneMinFloorY - 2.5f) return true;
+            Rigidbody rb = pgo.GetComponent<Rigidbody>();
+            if (rb != null && rb.velocity.y < -3.0f)
+            {
+                GroundCast gc = pgo.GetComponent<GroundCast>();
+                bool grounded = false;
+                try { grounded = (gc != null && gc.HasGroundContact()); } catch { }
+                if (!grounded) return true;
+            }
+            return false;
         }
 
         public static GameObject TryGetObjectById(int id)
@@ -1173,6 +1198,19 @@ namespace OC2StateBridge
             }
             catch { }
 
+            // Lowest station height = lowest kitchen floor reference (multi-floor levels like s_wizard_school_3_4 span ~2m).
+            float minY = float.PositiveInfinity;
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                if (_v4Stations[i].Go == null) continue;
+                float sy = _v4Stations[i].Go.transform.position.y;
+                if (sy < minY) minY = sy;
+            }
+            if (!float.IsInfinity(minY))
+            {
+                _sceneMinFloorY = float.IsNaN(_sceneMinFloorY) || newScene ? minY : Mathf.Min(_sceneMinFloorY, minY);
+            }
+
             // Scan PilotMovement / PilotRotation moving floor platforms once per scene (preserving InitPos/InitRotY!)
             if (_v4Platforms.Count == 0)
             {
@@ -1547,6 +1585,7 @@ namespace OC2StateBridge
                 w.Value(isInteracting);
                 w.Key("interacting_id"); w.Value(interactingId);
                 w.Key("is_piloting"); w.Value(isPiloting);
+                w.Key("incap"); w.Value(IsChefIncapacitated(go));
 
                 w.Key("held");
                 IPlayerCarrier carrier = (IPlayerCarrier)go.GetComponent(typeof(IPlayerCarrier));

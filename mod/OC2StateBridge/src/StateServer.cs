@@ -50,6 +50,9 @@ namespace OC2StateBridge
             public string Command;
             public string Response;
             public ManualResetEvent Done = new ManualResetEvent(false);
+            // Set by the TCP thread when it gave up waiting: the main thread must NOT start executing it
+            // (otherwise a stale STEP/STATUS would run later and its reply could be mistaken for the next one).
+            public volatile bool Abandoned;
         }
         private readonly Queue<SyncRequest> _pendingSync = new Queue<SyncRequest>();
 
@@ -96,6 +99,7 @@ namespace OC2StateBridge
                 while (_pendingSync.Count > 0)
                 {
                     SyncRequest req = _pendingSync.Dequeue();
+                    if (req.Abandoned) continue;
                     try { handle(req); }
                     catch (Exception e)
                     {
@@ -159,8 +163,6 @@ namespace OC2StateBridge
         private void HandleClient(TcpClient client)
         {
             Interlocked.Increment(ref _clientCount);
-            ManualResetEvent syncEvt = new ManualResetEvent(false);
-            SyncRequest reusableReq = new SyncRequest { Done = syncEvt };
             try
             {
                 client.NoDelay = true;
@@ -200,12 +202,14 @@ namespace OC2StateBridge
                                  || line.StartsWith("REC_START ") || line == "REC_FRAME" || line == "REC_STOP"
                                  || line.StartsWith("SCREENSHOT "))
                         {
-                            reusableReq.Command = line;
-                            reusableReq.Response = null;
-                            syncEvt.Reset();
-                            lock (_actionLock) { _pendingSync.Enqueue(reusableReq); }
-                            bool ok = syncEvt.WaitOne(15000);
-                            WriteLineFast(stream, enc, ok && reusableReq.Response != null ? reusableReq.Response : "{\"error\":\"timeout\"}", ref txBuf);
+                            // Fresh request object per command: a timed-out request can never complete into
+                            // (and desynchronize) the reply slot of the following command.
+                            SyncRequest req = new SyncRequest { Command = line };
+                            lock (_actionLock) { _pendingSync.Enqueue(req); }
+                            bool ok = req.Done.WaitOne(15000);
+                            string resp = ok ? req.Response : null;
+                            if (!ok) req.Abandoned = true;
+                            WriteLineFast(stream, enc, resp ?? "{\"error\":\"timeout\"}", ref txBuf);
                         }
                         else if (line.StartsWith("PAUSE ") || line.StartsWith("HEADLESS ") || line.StartsWith("CONFIG "))
                         {
@@ -261,7 +265,6 @@ namespace OC2StateBridge
             }
             finally
             {
-                try { syncEvt.Close(); } catch { }
                 Interlocked.Decrement(ref _clientCount);
             }
         }

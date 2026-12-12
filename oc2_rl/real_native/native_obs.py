@@ -1448,6 +1448,12 @@ class NativeObsBuilderV4:
                 if eids[exit_tok] != 0:
                     amask[exit_tok * NUM_ENTITY_SKILLS + 0] = True
 
+        # Incapacitated chef (falling into a chasm / waiting for native respawn, exported by C# `incap`):
+        # no physical action exists -> 1-hot WAIT (excluded from PPO decision steps via dec_mask).
+        if bool(p_self.get("incap", False)):
+            amask[:] = False
+            amask[MAX_ENT * NUM_ENTITY_SKILLS + 0] = True
+
         # =====================================================================
         # Global + RL^2 Vector (D_GLOB = 32)
         # =====================================================================

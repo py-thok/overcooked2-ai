@@ -38,7 +38,7 @@ from oc2_rl.real_native.native_obs import (
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
 from oc2_rl.real_native.train_native_real import (
-    combine_advantages_balanced,
+    combine_advantages_scaled,
     compute_gae_vec_exact,
     compute_guarded_ent_coef,
 )
@@ -526,29 +526,32 @@ def test_v41_plr_frontier_concentration_and_balanced_advantages():
     scs, probs = plr.sampling_distribution()
     pmap = dict(zip(scs, probs))
     assert pmap["s_sushi_1_1"] < 0.12, f"Mastered 1-1 still getting too much compute: {pmap}"
-    assert pmap["s_sushi_1_4"] + pmap["MovingPlatform2"] > 0.60, f"Frontier scenes under-sampled: {pmap}"
+    assert pmap["s_dynamic_Stage_01"] + pmap["s_sushi_1_4"] + pmap["MovingPlatform2"] > 0.85, f"Unsolved scenes under-sampled: {pmap}"
 
-    # Per-scene EMA-gated curiosity_coef
-    assert abs(plr.curiosity_coef("s_sushi_1_1", 0.35, 0.04) - 0.04) < 1e-6
+    # Per-scene success-gated curiosity_coef
+    assert abs(plr.curiosity_coef("s_sushi_1_1", 0.35, 0.04) - 0.04) < 1e-3
     assert abs(plr.curiosity_coef("s_sushi_1_4", 0.35, 0.04) - 0.35) < 1e-6
     assert abs(plr.curiosity_coef("MovingPlatform2", 0.35, 0.04) - 0.35) < 1e-6
 
-    # Balanced advantages: 1-1 scoring huge spikes must NOT crush 1-4 / MP2 gradient RMS!
+    # v4.4 advantage synthesis: each stream divided by its return scale, then ONE batch normalization.
+    # A delivery trajectory with a large ext advantage must DOMINATE a reward-free noise trajectory
+    # (v4.3 per-trajectory RMS balancing inflated the noise trajectory to unit scale).
     rng = np.random.default_rng(0)
     T, B = 64, 4
     adv_ext = np.zeros((T, B), dtype=np.float32)
-    r_ext = np.zeros((T, B), dtype=np.float32)
-    adv_ext[:, 0] = rng.normal(0, 10.0, size=T)
-    r_ext[10, 0] = 3.0
-    adv_int = rng.normal(0, 0.5, size=(T, B)).astype(np.float32)
-    adv_comb, betas = combine_advantages_balanced(
-        adv_ext, adv_int, r_ext,
+    adv_ext[:, 0] = rng.normal(0, 2.0, size=T)
+    adv_ext[:, 1] = rng.normal(0, 0.01, size=T)
+    adv_int = rng.normal(0, 0.05, size=(T, B)).astype(np.float32)
+    adv_comb, betas = combine_advantages_scaled(
+        adv_ext, adv_int,
         ["s_sushi_1_1", "s_sushi_1_4", "s_dynamic_Stage_01", "MovingPlatform2"],
-        plr, 0.35, 0.04, 0.2,
+        plr, 0.35, 0.04, 0.2, ext_scale=1.0, int_scale=1.0,
     )
     rms_0 = float(np.sqrt(np.mean(adv_comb[:, 0] ** 2)))
     rms_1 = float(np.sqrt(np.mean(adv_comb[:, 1] ** 2)))
-    assert rms_1 > 0.4 * rms_0, f"Frontier trajectory drowned out! rms_0={rms_0:.3f}, rms_1={rms_1:.3f}"
+    assert rms_0 > 5.0 * rms_1, f"Delivery signal drowned by noise: rms_0={rms_0:.3f}, rms_1={rms_1:.3f}"
+    assert abs(float(adv_comb.mean())) < 1e-4 and abs(float(adv_comb.std()) - 1.0) < 1e-3
+    assert betas[1] == np.float32(0.35) and betas[0] < 0.05
 
 
 def test_v42_per_chef_commitment_mask_and_exact_on_policy_act():
@@ -1061,3 +1064,93 @@ def test_v43_no_pot_to_pot_exploit_zero_revisit_ngu_and_sink_milestone():
 
 
 
+
+
+def test_v44_plr_unlock_requires_ice_breaking_not_mean_outlier():
+    """One ~350-point scene + frozen zeros must NOT unlock the next tier (v4.3 premature-unlock regression)."""
+    plr = RealCampaignPLR(start_unlocked_tiers=1, seed=3)
+    t0 = REAL_CAMPAIGN_TIERS[0]
+    for _ in range(20):
+        plr.record_episode(t0[0], 350.0, 13)          # 1-1 mastered
+        plr.record_episode(t0[1], 120.0, 2)           # 1-2 learning
+        for sc in t0[2:]:
+            plr.record_episode(sc, 0.0, 0)            # 4 scenes with zero deliveries
+    assert plr.tier_mean_ema(0) > 40.0, "precondition: mean score EMA exceeds old unlock threshold"
+    assert plr.unlocked_tiers == 1, "Mean-score outlier must not unlock Tier 1 anymore"
+    # Learnability: a 50%-success scene outranks both the 0%-success and the mastered scene.
+    for _ in range(30):
+        plr.record_episode(t0[2], 10.0 if _ % 2 == 0 else -40.0, 1 if _ % 2 == 0 else 0)
+    pmap = dict(zip(*plr.sampling_distribution()))
+    assert pmap[t0[2]] > pmap[t0[3]] > 0.0 and pmap[t0[2]] > pmap[t0[0]]
+    # >= 80% of the frontier broken ice -> unlock.
+    for _ in range(40):
+        for sc in t0:
+            plr.record_episode(sc, 30.0, 2)
+    assert plr.unlocked_tiers == 2
+    # Resume can re-lock to the start tier; old checkpoints without delivery stats stay locked.
+    st = plr.state_dict()
+    st_old = {k: v for k, v in st.items() if k not in ("deliv_ema", "succ_ema", "deliv_visits")}
+    p2 = RealCampaignPLR(start_unlocked_tiers=1, seed=3)
+    p2.load_state_dict(st_old, reset_unlocked=True)
+    assert p2.unlocked_tiers == 1
+    p3 = RealCampaignPLR(start_unlocked_tiers=1, seed=3)
+    p3.load_state_dict(st, reset_unlocked=True)
+    assert p3.unlocked_tiers == 2
+
+
+def test_v44_incap_chef_wait_only_and_stall_cooldown_mask():
+    from oc2_rl.real_native.native_env import apply_stall_cooldown_mask
+
+    li = {"scene": "s_mine_5_3", "time_limit": 210.0, "recipes": []}
+    st = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"pos": [15.5, -40.0, -9.3], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, -90.0, 0.0], "held": None, "incap": True},
+            {"pos": [8.0, 0.0, -6.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None, "incap": False},
+        ],
+        "stations": [
+            {"id": 31, "kind": "chopping_board", "pos": [7.2, 0.0, -4.8], "has_item": False, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+            {"id": 32, "kind": "counter", "pos": [9.6, 0.0, -4.8], "has_item": False, "p_int": 3, "p_wrk": 0, "p_thr": 3},
+        ],
+        "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o0, o1 = NativeObsBuilderV4(li).build_pair(st)
+    wait_idx = MAX_ENT * NUM_ENTITY_SKILLS + 0
+    assert int(o0.action_mask.sum()) == 1 and bool(o0.action_mask[wait_idx]), "Falling chef must be WAIT-only"
+    assert int(o1.action_mask.sum()) > 9, "Healthy chef keeps its full action set"
+
+    s31 = int(np.where(o1.entity_ids == 31)[0][0])
+    s32 = int(np.where(o1.entity_ids == 32)[0][0])
+    assert o1.action_mask[s31 * 3 + 0] and o1.action_mask[s32 * 3 + 0] and o1.action_mask[s32 * 3 + 2]
+    n = apply_stall_cooldown_mask(o1, {31: {OP_INTERACT}, 32: {OP_THROW_AT}})
+    assert n == 2
+    assert not o1.action_mask[s31 * 3 + 0], "Stalled INTERACT target must be masked"
+    assert o1.action_mask[s32 * 3 + 0] and not o1.action_mask[s32 * 3 + 2], "Only the stalled THROW is masked"
+    assert o1.action_mask[MAX_ENT * NUM_ENTITY_SKILLS:].all(), "Escape actions are never masked"
+
+
+def test_v44_ngu_modulator_and_lambda_dt_scaling():
+    from oc2_rl.algo.curiosity import RNDModule
+
+    torch.manual_seed(0)
+    rnd = RNDModule(in_dim=8, feat_dim=16)
+    z = torch.randn(256, 8)
+    rnd.warmup_stats(z)
+    for _ in range(50):
+        rnd.update_predictor(z, update_proportion=1.0)
+    alpha_seen = rnd.compute_modulator(z)
+    alpha_new = rnd.compute_modulator(torch.randn(64, 8) * 6.0 + 4.0)
+    assert float(alpha_seen.min()) >= 1.0 - 1e-6 and float(alpha_seen.max()) <= 5.0 + 1e-6
+    assert float(alpha_new.mean()) > float(alpha_seen.mean()), "Life-long novel states must be amplified"
+
+    # lambda^(dt/dt_ref): 10 x 0.065s micro-steps carry the same trace decay as one 0.65s step.
+    r = np.zeros((11, 1), dtype=np.float32)
+    r[10, 0] = 1.0
+    v = np.zeros_like(r)
+    term = np.zeros((11, 1), dtype=bool)
+    term[10, 0] = True
+    z0 = np.zeros_like(term)
+    fv = np.zeros_like(r)
+    dt = np.full((11, 1), 0.065, dtype=np.float32)
+    adv, _ = compute_gae_vec_exact(r, v, np.zeros(1, np.float32), term, z0, fv, gamma=1.0, lam=0.5, dt_used=dt, dt_ref=0.65)
+    assert abs(float(adv[0, 0]) - 0.5) < 1e-4, f"lambda not dt-scaled: {adv[0, 0]}"

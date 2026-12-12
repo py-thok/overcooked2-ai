@@ -15,7 +15,8 @@
 | **v4.0** | 真 2P 真机 + C# `12.5Hz/50Hz` 纯几何宏技能 + `9×9` Ego 地形 + 独立双塔 + 异步双卡 | 32 路聚合吞吐达 `288 macro/s`（`180×` 实时）；1 小时内 `s_sushi_1_1` 升至 `912` 分、`s_dynamic_Stage_01` 破冰至 `-24.5`；引入连续时间 Semi-MDP GAE 根治 `RAW_MOVE` 时间膨胀套利 | 44 关全量审计与实机运行暴露 10 类缺口：跨深渊跳崖至 `-1143m`；移动平台不可见且 0 好奇心；锅无 `on_cooker` 位且与灶台重复生成动作；45 个空台面稀释与 83 格传送带挤爆 Token；`SwitchStation` 按错键、`Teleportal` 进不去；`1-1` 高分梯度压制未破冰关且 PLR 退化均分 |
 | **v4.1** | 完整物理可观测 + 全 44 关悬崖护栏（含非操盘 `RAW_MOVE`）+ 4 级裁剪去重 + 48 维好奇心 + 分场景均衡 & 真 PLR + `max_steps=2500` | 一次性闭合 v4.0 的 10 类物理与 RL 缺口；彻底消灭 `max_steps` 截断躲超时套利；在全 44 关离线测试与真机 5 高风险关建立三道门禁 | `STEP_SKILL_2P` 任一厨师早停（`0.16s`）导致另一名长距走位/切菜厨师频繁被打断重采样；连续步进好奇心在高频短步下仍有步频膨胀与环表冲刷 |
 | **v4.2** | 逐厨师事件驱动 1-hot 技能承诺 + 离散里程碑好奇心门控（`||Δz|| > 1e-3`）+ `dec_mask` 真决策步更新 | 彻底阻断队友短动作对长距寻路与切菜的中断；好奇心严格步频不变；新增 `1-4` 单关验证配置与 `ckd / cPl / pl3` 细粒度漏斗审计 | 随后进一步审计暴露出深度探索作弊面与掩码精度缺口：可逆 `A↔B` 往返刷分（含半熟倒锅、拿放盘/灭火器、环表回绕复活）；过煮 `100%→200%`/烧焦/火势蔓延 Noisy-TV；Python 启发式掩码与 Unity 服务端真值存在边角偏差；0 出餐长跑线性退火易早坍缩；AMP 下 bf16/fp16 掩码数值漂移 |
-| **v4.3（当前）** | C# 原生服务端精确掩码（`p_int/p_wrk/p_thr`）+ 零翻转位/零烧焦/零火势里程碑指纹 + 严格零回访 NGU + 零出餐熵守卫 + FP32 关键路径 + 3D 距离与承诺防驱逐 | 掩码 100% 对齐 Unity 服务端真值；永久封死所有可逆往返与火势/烧焦 Noisy-TV；零出餐探索期熵不坍缩；支持本地有窗评测录屏 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
+| **v4.3** | C# 原生服务端精确掩码（`p_int/p_wrk/p_thr`）+ 零翻转位/零烧焦/零火势里程碑指纹 + 严格零回访 NGU + 零出餐熵守卫 + FP32 关键路径 + 3D 距离与承诺防驱逐 | 掩码 100% 对齐 Unity 服务端真值；永久封死所有可逆往返与火势/烧焦 Noisy-TV；零出餐探索期熵不坍缩；支持本地有窗评测录屏 | 全 43 关 370 万步长跑停滞：Tier-1 被均分 EMA 提前解锁、异步 PLR 概率从未下发（实际均匀采样）、优势管线把无奖励片段清零并放大噪声、坠落厨师引发 0.08s 微步风暴、`stalled` 25–40% |
+| **v4.4（当前）** | Bridge 坠落/重生被动化 + A\* 队友回退 + 同步请求防错位；破冰解锁 + 可学习性 PLR（修复异步概率下发）；回报尺度单次标准化优势 + Decoupled PPO + 当前 critic 重估值；NGU 放大式调制 + 非回合内在流；`λ^{Δt}` 与成功率熵守卫；stall 冷却掩码 | 对照《Hands-on Modern RL》ch.9/10/14 与工业附录逐项审计后的系统性修复 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
 
 ---
 
@@ -69,6 +70,33 @@
   - 技能承诺新增 `moving → working` 时长预算重置与同 ID 多槽合法匹配；`held_pct` 指标改由 `globals_vec[..., 29]` 统计；
   - `eval_native_real.py` 与 `OC2NativeRealEnv` 支持 `--windowed`（Windows 720p 有窗渲染，用于可视化评测与录屏）。
 
+### 2.5 v4.3 → v4.4（当前版本）
+
+触发原因：全 43 关从 `u1367` 续训到 `u1801`（368 万步）后，指标看起来"越训越差"。逐关审计 + 真机 probe + 对照《Hands-on Modern RL》（ch.9 critic/advantage、ch.10 PPO/GAE/长程规划、ch.14 内在动机/MARL/分层、工业附录 async-training/training-debugging/monitoring）得出以下根因与修复：
+
+- **Bridge（C# Mod）**：
+  - `StateExtractor.IsChefIncapacitated`：同时满足"无地面接触且竖直速度 `< -3 m/s`"，或者人已低于场景最低台面 `2.5m`，即判为坠落/等待重生，并在快照里导出 `players[i].incap`。`SkillExecutor` 对这样的厨师改为被动 WAIT（状态 `falling`），**不再触发早停**。旧逻辑下，下落厨师每帧都报 `stalled`，双人宏步被切成 0.08s：`s_mine_5_3` 有 40% 决策步花在别人下落上，审计里 `fall=3276` 就是这么来的。
+  - `NavigateToward`：避开队友的 A\* 失败时，改为不避让队友再规划一次，两次都失败才报 `stalled`。旧逻辑下，队友站在 1 格宽通道里会让目标被判"不可达"，开局 0.16s 就直接 stalled。
+  - `StateServer`：每条同步指令都用新的 `SyncRequest`；超时后标记 `Abandoned`，主线程跳过不执行。旧逻辑复用同一个请求对象，超时后迟到的回复会填进下一条指令的回复槽，造成请求和回复错位。Python 端 `step_skill_2p` 收到 `{"error":...}` 时改为抛异常，由 env 层按截断恢复；旧逻辑会被误判成 `round_active=False` 的终局，并产生 `-score` 的伪奖励。
+- **课程 / PLR**：
+  - **异步 PLR 概率从未生效**：`async_env._reader_loop` 里 `cur_probs = ...` 只创建了局部变量，Actor 端一直在已解锁关卡上**均匀**采样。现改为可变容器下发。
+  - 解锁条件由"前沿层平均分 EMA ≥ 40"改为"≥ 80% 的关卡出餐 EMA ≥ 1 且访问 ≥ 10 次"。旧条件下，`u271` 时一关 `1_1`（约 344 分）加上计时冻结关的 0 分，把均值推过了线。
+  - 优先级改为可学习性 `0.3 + 4p(1-p)`（`p` 是有出餐回合的比例 EMA），已掌握的关卡衰减到 0.08。
+  - 新增配置项 `reset_unlocked_on_resume`。
+- **PPO / 优势**：
+  - 删掉分组标准化、逐轨迹 RMS 均衡和无奖励片段清零，改为 `A = A_ext/σ_ext + β·A_int/σ_int`（σ 取自 PopArt），再做一次批级标准化。
+  - **Decoupled PPO**：信赖域以当前 learner 策略 `π_prox` 为中心，每个样本乘 `min(1, π_prox/π_behav)`，KL 早停也相对 `π_prox` 计算。
+  - GAE 前用当前 critic 重估 `V(s)`；PopArt 统计每批都更新。
+  - `λ_t = λ^{Δt/Δt_ref}`。
+- **内在动机**：
+  - RND 项由 `err/rms` 改为 NGU 调制 `α = clip(1 + (err-μ)/σ, 1, 5)`，只放大、不压低。
+  - 内在 GAE 改为非回合式（RND 原文做法）。
+- **熵守卫**：退火进度改为 `min(progress, 前沿层成功率)`。旧版用前沿层平均分 EMA，在计入超时扣分后永远 ≤ 0，`ent_coef` 被锁死在 0.012。
+- **Env**：
+  - 新增 stall 冷却掩码：某厨师对目标 X 报 `stalled` 后，在它移动 ≥ 1.5m 或经过 3s 游戏时间之前，屏蔽对 X 的同类技能；INTERACT/WORK 共用可达性，THROW 单独计。旧版在 `1-4` 上观察到连续 33 次 stall。
+  - fall 改为按"事件次数"计数；坠落厨师的掩码锁成只能 WAIT。
+- **监控**：新增 `kl_lag / clip_frac / grad_norm / behav_w / dec_frac / adv_abs_gt2 / rint_nz / int_dead_trajs / pos_ext_trajs / stall_frac / incap_frac / cd_masked / ext_sigma / int_sigma / tier*_succ`，并在 Scene Audit 中输出逐关的 `succ / dEMA / incap / cd`。
+
 ---
 
 ## 3. 历史性能与吞吐演进对照
@@ -121,6 +149,14 @@
 | **B25** | v4.2 | 失控火场挤爆 Token、火焰重复动作、幽灵物品与启发式掩码偏差 | 火焰未设 Token 上限且站/物重复开放灭火；未过滤预留盘/堆内盘；Python 离线规则难覆盖全部 Unity 交互边角（如已装料 `PreparationContainer` 抛掷、脏盘堆误置 `g[30]`、操盘多出口） | v4.3：C# 直查 Unity 服务端原生接口输出 `p_int / p_wrk / p_thr` + 幽灵过滤 + `MAX_FIRES = 8` 火焰独占 + 操盘单出口 |
 | **B26** | v4.2 | 0 出餐长跑过早熵坍缩 + AMP 下 `fp16` 溢出 / `bf16` log-prob 漂移 | `ent_coef` 按全局步数无条件线性衰减；`-1e9` 掩码与 `Categorical` 落在 autocast 内 | v4.3：零出餐熵守卫 `compute_guarded_ent_coef` + 掩码/`softmax`/`Categorical`/Loss 强制 FP32 |
 | **B27** | v4.2 | 多层关跨楼层误裁剪、承诺目标被驱逐、同 ID 多槽承诺失效 | 2D 距离未计楼层高度差；Tier-3/火焰排序未保活 `commit_tid`；燃烧站同 ID 双槽时只查 `matches[0]`；Tier-2 截断晚于 `item_host_ids` | v4.3：Floor-aware `_dist3` + `pinned_id` 全层级防驱逐 + 遍历所有同 ID 槽匹配合法动作 + Tier-2 先预算再建去重表 |
+| **B28** | v4.0–v4.3 | 异步训练 PLR 完全失效（实际按已解锁关均匀采样） | `_reader_loop` 内 `cur_probs = ...` 只创建了局部变量，`_sample_scene` 永远读到 `None` | v4.4：用可变容器 `cur_probs_box` 下发 |
+| **B29** | v4.3 | 370 万步停滞，65% 算力喂给 8 个 0 出餐关 | 解锁看平均分 EMA，一关高分离群值加计时冻结关的 0 分把均值推过线 | v4.4：≥ 80% 前沿关出餐 EMA ≥ 1 才解锁 + 可学习性 `4p(1-p)` 优先级 + 续训可重新锁层 |
+| **B30** | v4.1–v4.3 | 熵长期约 2.0，出餐轨迹的梯度被淹没 | 无奖励片段 `A_ext` 被清零；仅负分轨迹按 0.35 下限标准化；逐轨迹 RMS 把噪声放大到 2.5 倍；多次重复标准化 | v4.4：按回报尺度合成后只做一次批级标准化 |
+| **B31** | v4.1–v4.3 | `s_mine_5_3` 有 40% 决策步是 0.08s 微步，`fall=3276` | 下落厨师每帧报 `stalled` 并早停双人宏步，fall 又按步计数 | v4.4：`IsChefIncapacitated` 后改为被动 WAIT 且不早停，导出 `incap`，Python 侧锁成只能 WAIT，fall 按事件计数 |
+| **B32** | v4.1–v4.3 | 窄通道开局即 `stalled`；同一不可达目标被反复选择 | A\* 硬性避开队友所在格；策略看不到"不可达" | v4.4：避让失败后不避让队友重规划 + stall 冷却掩码 |
+| **B33** | v4.0–v4.3 | 极端卡顿后偶发请求/回复错位、伪终局与伪负奖励 | `StateServer` 复用同一个 `SyncRequest`，超时后迟到的回复填进下一条指令；Python 把 `{"error"}` 当成状态解析 | v4.4：每条指令新建请求 + `Abandoned` 标记 + 客户端遇错抛异常 |
+| **B34** | v4.0–v4.3 | 异步 PPO 首个 minibatch KL 就虚高并触发早停，旧样本梯度被裁成 0 | ratio 与 KL 以滞后的行为策略为基准；GAE 用旧 critic 的值 | v4.4：Decoupled PPO（`π_prox` + `min(1, π_prox/π_behav)`）+ 当前 critic 重估值 |
+| **B35** | v4.3 | `r_int ≈ 0.01`，每批 10–15 条轨迹没有任何内在信号 | `r_ep × err/rms`：predictor 学会常见里程碑后，乘积被压到接近 0 | v4.4：NGU 放大式调制 `α ∈ [1, 5]` + 非回合式内在 GAE |
 
 ---
 

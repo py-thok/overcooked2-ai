@@ -140,15 +140,17 @@ def _async_shard_main(
     slot_events = [threading.Event() for _ in range(local_n)]
     next_slots: List[int] = [-1] * local_n
 
-    # Live PLR scene weights updated asynchronously from parent
+    # Live PLR scene weights updated asynchronously from parent.
+    # NOTE: held in a mutable 1-element holder. v4.0-v4.3 rebound `cur_probs` inside `_reader_loop`, which only
+    # created a LOCAL variable -> actors never saw any PLR weights and sampled unlocked scenes UNIFORMLY.
     scene_lock = threading.Lock()
     cur_scenes: List[str] = list(env_kwargs["scenes"])
-    cur_probs: Optional[np.ndarray] = None
+    cur_probs_box: List[Optional[np.ndarray]] = [None]
 
     def _sample_scene(rng: random.Random) -> str:
         with scene_lock:
-            sc_list = cur_scenes
-            probs = cur_probs
+            sc_list = list(cur_scenes)
+            probs = cur_probs_box[0]
         if probs is None or len(probs) != len(sc_list):
             return rng.choice(sc_list)
         r = rng.random()
@@ -213,7 +215,7 @@ def _async_shard_main(
                 elif tag == "PROBS":
                     with scene_lock:
                         cur_scenes[:] = msg[1]
-                        cur_probs = np.asarray(msg[2], dtype=np.float64) if msg[2] is not None else None
+                        cur_probs_box[0] = np.asarray(msg[2], dtype=np.float64) if msg[2] is not None else None
                 elif tag == "STOP":
                     stop_evt.set()
                     for ev in infer_events:
@@ -285,6 +287,8 @@ def _async_shard_main(
             chunk_stalled = 0
             chunk_moving = 0
             chunk_falls = 0
+            chunk_incap = 0
+            chunk_cdmask = 0
             t_chunk0 = time.monotonic()
 
             for t in range(T):
@@ -326,6 +330,9 @@ def _async_shard_main(
                             chunk_moving += 1
                     if info.get("fell"):
                         chunk_falls += 1
+                    if any(info.get("incap") or ()):
+                        chunk_incap += 1
+                    chunk_cdmask += int(info.get("stall_masked", 0) > 0)
                     if ep_scene:
                         chunk_scene_counts[ep_scene] = chunk_scene_counts.get(ep_scene, 0) + 1
                     is_err = False
@@ -386,7 +393,7 @@ def _async_shard_main(
 
             # Deliver finished T-step trajectory to Learner and acquire next free slot!
             dom_scene = max(chunk_scene_counts.items(), key=lambda kv: kv[1])[0] if chunk_scene_counts else (env._current_scene or "")
-            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls))
+            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls), int(chunk_incap), int(chunk_cdmask))
             slot_events[loc_i].clear()
             with send_lock:
                 if stop_evt.is_set():
@@ -783,7 +790,9 @@ class AsyncNativeV4Pool:
                                 pending_infer.clear()
                         elif tag == "TRAJ_READY":
                             _, loc_i, g_i, slot_id, min_pv, max_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
-                            dom_scene, c_stl, c_mov, c_fall = chunk_diag
+                            dom_scene, c_stl, c_mov, c_fall = chunk_diag[:4]
+                            c_incap = int(chunk_diag[4]) if len(chunk_diag) > 4 else 0
+                            c_cdm = int(chunk_diag[5]) if len(chunk_diag) > 5 else 0
                             self._shard_rss_mb[s_idx] = float(shard_rss)
                             self.ready_trajs.put(
                                 {
@@ -797,6 +806,8 @@ class AsyncNativeV4Pool:
                                     "stalled": int(c_stl),
                                     "moving": int(c_mov),
                                     "falls": int(c_fall),
+                                    "incap": c_incap,
+                                    "cdmask": c_cdm,
                                 }
                             )
                             # Assign next free slot atomically if available, else queue backpressure request!

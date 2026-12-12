@@ -90,6 +90,35 @@ def apply_chef_commitment_mask(
     obs.action_mask[chosen_act] = True
     return True
 
+
+def apply_stall_cooldown_mask(obs: NativeObsV4, blocked: Dict[int, set]) -> int:
+    """Mask skills the executor just reported as physically unreachable (`stalled`) for this chef.
+
+    `blocked` maps entity id -> set of opcodes (OP_INTERACT/OP_WORK/OP_THROW_AT). INTERACT and WORK share
+    reachability (both need to walk next to the target) so blocking either blocks both; THROW_AT is only
+    blocked when the throw itself stalled (a target across a river usually stays throwable).
+    Escape actions (WAIT + RAW_MOVE) are never touched, so the mask can never become empty.
+    Returns the number of action bits cleared.
+    """
+    if not blocked:
+        return 0
+    cleared = 0
+    for tid, ops in blocked.items():
+        if tid == 0:
+            continue
+        offs: List[int] = []
+        if (OP_INTERACT in ops) or (OP_WORK in ops):
+            offs.extend((0, 1))
+        if OP_THROW_AT in ops:
+            offs.append(2)
+        for m_idx in np.where(obs.entity_ids == int(tid))[0]:
+            for off in offs:
+                a = int(m_idx) * NUM_ENTITY_SKILLS + off
+                if 0 <= a < MAX_ENT * NUM_ENTITY_SKILLS and obs.action_mask[a]:
+                    obs.action_mask[a] = False
+                    cleared += 1
+    return cleared
+
 ALL_44_REAL_SCENES: List[str] = [
     # Tier 0: World 1 (Sashimi, Sushi, Dynamic Earthquake, Balloon Pasta)
     "s_sushi_1_1", "s_sushi_1_2", "s_sushi_1_3", "s_sushi_1_4", "s_dynamic_Stage_01", "s_balloon_1_5",
@@ -277,6 +306,8 @@ class OC2NativeRealEnv:
         commit_skills: bool = True,
         max_commit_dt: float = 3.6,
         commit_stall_dt: float = 0.50,
+        stall_cooldown_sec: float = 3.0,
+        stall_cooldown_move: float = 3.0,  # 1.5m released too early on rafts/travelators carrying the chef
         seed: int = 0,
         windowed: bool = False,
     ):
@@ -299,6 +330,11 @@ class OC2NativeRealEnv:
         self.commit_skills = bool(commit_skills)
         self.max_commit_dt = float(max_commit_dt)
         self.commit_stall_dt = float(commit_stall_dt)
+        self.stall_cooldown_sec = float(stall_cooldown_sec)
+        self.stall_cooldown_move = float(stall_cooldown_move)
+        # Per-chef {target_id: [expire_game_t, anchor_x, anchor_z, {ops}]} of skills the executor reported stalled.
+        self._stall_cd: List[Dict[int, list]] = [{}, {}]
+        self._prev_incap: Tuple[bool, bool] = (False, False)
         self.rng = random.Random(seed)
         self.windowed = bool(windowed)
 
@@ -561,6 +597,8 @@ class OC2NativeRealEnv:
         self._commit_stall_dt = [0.0, 0.0]
         self._commit_was_working = [False, False]
         self._commit_anchor = [None, None]
+        self._stall_cd = [{}, {}]
+        self._prev_incap = (False, False)
         self._last_player_xz = [
             (float(pls0[ci]["pos"][0]), float(pls0[ci]["pos"][2]))
             if (ci < len(pls0) and pls0[ci].get("pos") and len(pls0[ci]["pos"]) >= 3) else None
@@ -647,6 +685,29 @@ class OC2NativeRealEnv:
         ]
         self._last_player_xz = now_xz
 
+        # Stall cooldown: an INTERACT/WORK/THROW the C# executor reported `stalled` (target across a river,
+        # behind the teammate in a 1-cell corridor, no safe path...) is masked for this chef until it moved
+        # >= stall_cooldown_move metres or stall_cooldown_sec game seconds passed. Without it the policy
+        # re-samples the same unreachable target dozens of times (33 consecutive stalls observed on 1-4).
+        n_cd_masked = 0
+        if not (terminated or truncated):
+            for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
+                cd = self._stall_cd[ci]
+                st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
+                if st_ci == "stalled" and tidi != 0 and opi in (OP_INTERACT, OP_WORK, OP_THROW_AT) and now_xz[ci] is not None:
+                    ent_cd = cd.get(int(tidi))
+                    ops = set(ent_cd[3]) if ent_cd else set()
+                    ops.add(int(opi))
+                    cd[int(tidi)] = [self._ep_game_dt + self.stall_cooldown_sec, now_xz[ci][0], now_xz[ci][1], ops]
+                if cd:
+                    for k_tid in list(cd.keys()):
+                        exp_t, ax, az, _ = cd[k_tid]
+                        moved = math.hypot(now_xz[ci][0] - ax, now_xz[ci][1] - az) if now_xz[ci] is not None else 0.0
+                        if self._ep_game_dt >= exp_t or moved >= self.stall_cooldown_move:
+                            del cd[k_tid]
+                    if cd:
+                        n_cd_masked += apply_stall_cooldown_mask(obs_pair[ci], {k: v[3] for k, v in cd.items()})
+
         # Per-Chef Event-Driven Commitment: keep busy chef locked onto its active target so
         # teammate's fast 0.16s interactions/stalls NEVER interrupt long cross-kitchen walks or chops!
         committed_flags = [False, False]
@@ -695,7 +756,18 @@ class OC2NativeRealEnv:
 
         self._last_obs = obs_pair
         min_y_now = min((float(p["pos"][1]) for p in pls_now if p.get("pos") and len(p["pos"]) >= 3), default=0.0)
-        fell_now = min_y_now < (getattr(self, "_init_min_y", 0.0) - 1.5)
+        incap_now = tuple(
+            bool(pls_now[ci].get("incap", False)) if ci < len(pls_now) else False for ci in range(2)
+        )
+        if not any(incap_now):
+            # Fallback for bridges without the `incap` field: deep below the initial floor.
+            incap_now = tuple(
+                bool(ci < len(pls_now) and pls_now[ci].get("pos") and float(pls_now[ci]["pos"][1]) < getattr(self, "_init_min_y", 0.0) - 1.5)
+                for ci in range(2)
+            )
+        # Count fall EVENTS (transition into incapacitated), not steps spent falling.
+        fell_now = any(incap_now[ci] and not self._prev_incap[ci] for ci in range(2))
+        self._prev_incap = (bool(incap_now[0]), bool(incap_now[1]))
         info = {
             "scene": self._current_scene or "",
             "score": score,
@@ -713,6 +785,8 @@ class OC2NativeRealEnv:
             "skill_statuses": skill_statuses,
             "committed": tuple(committed_flags),
             "fell": fell_now,
+            "incap": incap_now,
+            "stall_masked": n_cd_masked,
             "min_y": min_y_now,
         }
         return obs_pair, reward, terminated, truncated, info
