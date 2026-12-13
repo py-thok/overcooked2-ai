@@ -1568,13 +1568,24 @@ namespace OC2StateBridge
         {
             float nowT = Time.time;
             float dt = (!sceneChanged && _v4MotionPrevTime >= 0f) ? (nowT - _v4MotionPrevTime) : 0f;
-            _v4MotionPrevTime = nowT;
-            _v4StationDynNow.Clear();
-            _v4StationVel.Clear();
             if (sceneChanged)
             {
                 _v4StationPrevPos.Clear();
+                _v4StationVel.Clear();
+                _v4MotionPrevTime = nowT;
             }
+            bool updateVel = (!sceneChanged && dt > 1e-3f && dt < 5.0f);
+            if (updateVel)
+            {
+                _v4MotionPrevTime = nowT;
+                _v4StationVel.Clear();
+            }
+            else if (dt >= 5.0f || _v4MotionPrevTime < 0f)
+            {
+                _v4MotionPrevTime = nowT;
+                _v4StationVel.Clear();
+            }
+            _v4StationDynNow.Clear();
             for (int i = 0; i < _v4Stations.Count; i++)
             {
                 CachedStationInfo st = _v4Stations[i];
@@ -1589,7 +1600,7 @@ namespace OC2StateBridge
                     dynNow = true;
                 }
                 Vector3 ppos;
-                if (dt > 1e-3f && dt < 5.0f && _v4StationPrevPos.TryGetValue(st.Id, out ppos))
+                if (updateVel && _v4StationPrevPos.TryGetValue(st.Id, out ppos))
                 {
                     float vx = Mathf.Clamp((pos.x - ppos.x) / dt, -10f, 10f);
                     float vz = Mathf.Clamp((pos.z - ppos.z) / dt, -10f, 10f);
@@ -1602,11 +1613,18 @@ namespace OC2StateBridge
                         _v4StationVel[st.Id] = new Vector2(vx, vz);
                     }
                 }
+                else if (!updateVel && _v4StationVel.ContainsKey(st.Id))
+                {
+                    dynNow = true;
+                }
                 if (dynNow)
                 {
                     _v4StationDynNow.Add(st.Id);
                 }
-                _v4StationPrevPos[st.Id] = pos;
+                if (sceneChanged || updateVel || !_v4StationPrevPos.ContainsKey(st.Id))
+                {
+                    _v4StationPrevPos[st.Id] = pos;
+                }
             }
         }
 

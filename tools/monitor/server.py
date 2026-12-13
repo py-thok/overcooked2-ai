@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import threading
 
 ROOT = os.path.expanduser("~/overcooked-agent")
 MON = os.path.join(ROOT, "monitor")
@@ -256,6 +257,10 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
+        if path == "/__shutdown":
+            self._send_json({"ok": True})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
         if path == "/metrics.jsonl":
             path_ = newest_metrics()
             if not path_:
