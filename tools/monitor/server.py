@@ -41,14 +41,108 @@ FIELDS = {
 }
 
 
+RESUME_RE = re.compile(r"^\s*resume_ckpt:\s*['\"]?([^'\"#\n]+?)['\"]?\s*$")
+
+
 def newest_metrics():
     runs = glob.glob(os.path.join(ROOT, "runs", "*", "metrics.jsonl"))
     return max(runs, key=os.path.getmtime) if runs else None
 
 
+def metrics_chain(latest_path):
+    """Walk config.yaml `resume_ckpt` links backwards to stitch hot-resumed runs chronologically."""
+    chain = []
+    seen = set()
+    cur = os.path.abspath(latest_path)
+    for _ in range(16):
+        if cur in seen or not os.path.isfile(cur):
+            break
+        seen.add(cur)
+        chain.append(cur)
+        cfg_path = os.path.join(os.path.dirname(cur), "config.yaml")
+        if not os.path.isfile(cfg_path):
+            break
+        parent_ckpt = None
+        try:
+            with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    m = RESUME_RE.match(line)
+                    if m:
+                        val = m.group(1).strip()
+                        if val and val.lower() not in ("null", "none", "~"):
+                            parent_ckpt = val
+                        break
+        except OSError:
+            break
+        if not parent_ckpt:
+            break
+        if not os.path.isabs(parent_ckpt):
+            parent_ckpt = os.path.join(ROOT, parent_ckpt)
+        cur = os.path.abspath(os.path.join(os.path.dirname(parent_ckpt), "metrics.jsonl"))
+    chain.reverse()
+    return chain
+
+
+def load_stitched_metrics(latest_path):
+    chain = metrics_chain(latest_path)
+    if len(chain) == 1:
+        with open(latest_path, "rb") as f:
+            return f.read()
+    by_upd = {}
+    order = []
+    for p in chain:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    u = obj.get("update")
+                    if u is None:
+                        continue
+                    if u not in by_upd:
+                        order.append(u)
+                    by_upd[u] = s
+        except OSError:
+            continue
+    order.sort()
+    return ("\n".join(by_upd[u] for u in order) + "\n").encode("utf-8")
+
+
 def newest_log():
     logs = glob.glob(os.path.join(LOG_DIR, "*.log"))
     return max(logs, key=os.path.getmtime) if logs else None
+
+
+def stitched_audits(latest_metrics_path, max_audits=60):
+    """Merge [Scene Audit] blocks across all logs belonging to the current resume chain."""
+    chain = metrics_chain(latest_metrics_path) if latest_metrics_path else []
+    min_mtime = 0.0
+    if chain:
+        first_cfg = os.path.join(os.path.dirname(chain[0]), "config.yaml")
+        try:
+            min_mtime = os.path.getmtime(first_cfg) - 10.0
+        except OSError:
+            min_mtime = 0.0
+    logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")), key=os.path.getmtime)
+    if min_mtime > 0.0:
+        logs = [p for p in logs if os.path.getmtime(p) >= min_mtime]
+    elif logs:
+        logs = [logs[-1]]
+    by_upd = {}
+    for lp in logs:
+        try:
+            for a in parse_audits(lp, max_audits=200):
+                by_upd[a["upd"]] = a
+        except OSError:
+            continue
+    audits = [by_upd[u] for u in sorted(by_upd.keys())][-max_audits:]
+    latest_name = os.path.basename(logs[-1]) if logs else None
+    return latest_name, audits
 
 
 def tail_text(path, max_bytes=4_000_000):
@@ -121,8 +215,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(404, "no metrics.jsonl under runs/")
                 return
             try:
-                with open(path_, "rb") as f:
-                    data = f.read()
+                data = load_stitched_metrics(path_)
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
@@ -135,16 +228,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(data)
             return
         if path == "/scene_audit.json":
-            log = newest_log()
-            if not log:
-                self._send_json({"log": None, "audits": []})
-                return
+            mpath = newest_metrics()
             try:
-                audits = parse_audits(log)
+                log_name, audits = stitched_audits(mpath)
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
-            self._send_json({"log": os.path.basename(log), "audits": audits})
+            self._send_json({"log": log_name, "audits": audits})
             return
         super().do_GET()
 
