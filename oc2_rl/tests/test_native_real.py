@@ -1154,3 +1154,38 @@ def test_v44_ngu_modulator_and_lambda_dt_scaling():
     dt = np.full((11, 1), 0.065, dtype=np.float32)
     adv, _ = compute_gae_vec_exact(r, v, np.zeros(1, np.float32), term, z0, fv, gamma=1.0, lam=0.5, dt_used=dt, dt_ref=0.65)
     assert abs(float(adv[0, 0]) - 0.5) < 1e-4, f"lambda not dt-scaled: {adv[0, 0]}"
+
+
+def test_v45_raw_move_safety_mask_d4_and_plr_step_normalization():
+    """RAW_MOVE escape actions follow the C# world-frame `raw_ok` bits under every D4 symmetry;
+    piloting chefs keep all 8 directions; PLR divides episode probabilities by episode length."""
+    li = {"scene": "s_rapids_2_1", "time_limit": 140.0, "recipes": []}
+    # Only world East (+X, bit 2) and North (+Z, bit 0) are safe.
+    st = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 130.0},
+        "players": [
+            {"pos": [0.0, 0.0, 0.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None, "raw_ok": 0b00000101},
+            {"pos": [3.0, 0.0, 0.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None, "raw_ok": 0b00000101, "is_piloting": True},
+        ],
+        "stations": [], "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+    base = MAX_ENT * NUM_ENTITY_SKILLS
+    for sym in range(8):
+        o0, o1 = b.build_pair(st, sym_id=sym)
+        assert o0.action_mask[base + 0], "WAIT always legal"
+        legal_world = set()
+        for esc in range(1, 9):
+            if o0.action_mask[base + esc]:
+                op, _, wx, wz = decode_skill_action(base + esc, o0.entity_ids, sym)
+                assert op == OP_RAW_MOVE
+                legal_world.add((round(wx, 3), round(wz, 3)))
+        assert legal_world == {(0.0, 1.0), (1.0, 0.0)}, f"sym={sym}: {legal_world}"
+        assert o1.action_mask[base:].all(), "Piloting chef keeps all escape directions"
+
+    plr = RealCampaignPLR(tiers=[["a", "b"]], start_unlocked_tiers=1, seed=0)
+    for _ in range(20):
+        plr.record_episode("a", -100.0, 0, steps=600)   # stalling scene: 600 macro steps / episode
+        plr.record_episode("b", -100.0, 0, steps=300)
+    pmap = dict(zip(*plr.sampling_distribution()))
+    assert abs(pmap["a"] * 600 - pmap["b"] * 300) / (pmap["b"] * 300) < 0.15, f"step shares not equalized: {pmap}"

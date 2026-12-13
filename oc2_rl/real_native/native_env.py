@@ -335,6 +335,9 @@ class OC2NativeRealEnv:
         # Per-chef {target_id: [expire_game_t, anchor_x, anchor_z, {ops}]} of skills the executor reported stalled.
         self._stall_cd: List[Dict[int, list]] = [{}, {}]
         self._prev_incap: Tuple[bool, bool] = (False, False)
+        self._eps_since_spawn: int = 0
+        self._last_rss_mb: float = 0.0
+        self._spawn_time: float = time.time()
         self.rng = random.Random(seed)
         self.windowed = bool(windowed)
 
@@ -378,6 +381,8 @@ class OC2NativeRealEnv:
             raise RuntimeError("/tmp/oc2_stop_all detected — aborting spawn cleanly")
         self._rotate_port_if_stuck()
         self._closing = False
+        self._eps_since_spawn = 0
+        self._spawn_time = time.time()
         is_linux = platform.system() == "Linux"
         env = os.environ.copy()
         env["OC2BRIDGE_PORT"] = str(self.port)
@@ -454,8 +459,10 @@ class OC2NativeRealEnv:
         if self._proc is None or self._proc.poll() is not None or self._cli is None:
             self._spawn_process()
             return
-        if self.max_rss_mb > 0 and _read_rss_mb(self._proc.pid) > self.max_rss_mb:
-            self._spawn_process()
+        if self.max_rss_mb > 0:
+            self._last_rss_mb = _read_rss_mb(self._proc.pid)
+            if self._last_rss_mb > self.max_rss_mb:
+                self._spawn_process()
 
     def _load_or_reset_scene(self, scene: str, timeout: float = 22.0) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """Load/reset scene using ZERO-PhysX `GET_STATUS` polling until true `round_active == True` (2P Co-op)."""
@@ -570,13 +577,20 @@ class OC2NativeRealEnv:
                 st, li_json = self._load_or_reset_scene(target_scene)
                 break
             except Exception as e:
-                print(f"[NativeEnv v4 port={self.port}] reset attempt {attempt + 1} ({self._current_scene} -> {target_scene}) failed: {e}", flush=True)
+                rss_now = _read_rss_mb(self._proc.pid) if (self._proc is not None and self._proc.poll() is None) else -1.0
+                print(
+                    f"[NativeEnv v4 port={self.port}] reset attempt {attempt + 1} ({self._current_scene} -> {target_scene}) failed: {e} "
+                    f"[eps_since_spawn={self._eps_since_spawn} last_rss={self._last_rss_mb:.0f}MB rss_now={rss_now:.0f}MB "
+                    f"proc_age={time.time() - self._spawn_time:.0f}s]",
+                    flush=True,
+                )
                 if attempt == 6:
                     raise
                 time.sleep(0.35 * (attempt + 1))
                 self._spawn_process()
 
         self._obs_builder = NativeObsBuilderV4(li_json)
+        self._eps_since_spawn += 1
         self._sym_id = int(sym_id) if sym_id is not None else (self.rng.randint(0, 7) if self.d4_augment else 0)
         rnd = st.get("round") or {}
         self._prev_score = float(rnd.get("score", 0.0) or 0.0)
@@ -690,9 +704,11 @@ class OC2NativeRealEnv:
         # >= stall_cooldown_move metres or stall_cooldown_sec game seconds passed. Without it the policy
         # re-samples the same unreachable target dozens of times (33 consecutive stalls observed on 1-4).
         n_cd_masked = 0
+        cd_legal_before = 0
         if not (terminated or truncated):
             for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
                 cd = self._stall_cd[ci]
+                cd_legal_before += int(obs_pair[ci].action_mask[: MAX_ENT * NUM_ENTITY_SKILLS].sum())
                 st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
                 if st_ci == "stalled" and tidi != 0 and opi in (OP_INTERACT, OP_WORK, OP_THROW_AT) and now_xz[ci] is not None:
                     ent_cd = cd.get(int(tidi))
@@ -787,6 +803,9 @@ class OC2NativeRealEnv:
             "fell": fell_now,
             "incap": incap_now,
             "stall_masked": n_cd_masked,
+            # Fraction of physically legal entity actions removed by the stall cooldown this step (v4.5 metric;
+            # v4.4's `cd_masked` counted steps with >= 1 masked bit, which overstated the effect).
+            "stall_masked_frac": float(n_cd_masked) / float(max(cd_legal_before, 1)),
             "min_y": min_y_now,
         }
         return obs_pair, reward, terminated, truncated, info

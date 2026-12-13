@@ -165,6 +165,7 @@ def make_plr_from_cfg(plr_cfg: Dict[str, Any], tiers: List[List[str]], seed: int
         unlock_frac=float(plr_cfg.get("unlock_frac", 0.8)),
         unsolved_floor=float(plr_cfg.get("unsolved_floor", 0.3)),
         frontier_mix=float(plr_cfg.get("frontier_mix", 0.75)),
+        step_normalize=bool(plr_cfg.get("step_normalize", True)),
     )
 
 
@@ -1010,14 +1011,16 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 cur_pv = pool.policy_version
                 lag = max(0, cur_pv - int(item["min_pol_ver"]))
                 # Always record episode scores & PLR even if chunk is stale
-                for ep_sc_name, ep_sc, ep_del in item["ep_records"]:
+                for ep_rec in item["ep_records"]:
+                    ep_sc_name, ep_sc, ep_del = ep_rec[0], ep_rec[1], ep_rec[2]
+                    ep_steps = int(ep_rec[3]) if len(ep_rec) > 3 else None
                     recent_scores.append(float(ep_sc))
                     recent_delivs.append(int(ep_del))
                     if ep_sc_name:
                         _acc_scene(str(ep_sc_name), "ep_cnt", 1.0)
                         _acc_scene(str(ep_sc_name), "deliv_sum", float(ep_del))
                     if plr is not None and ep_sc_name:
-                        plr.record_episode(str(ep_sc_name), float(ep_sc), float(ep_del))
+                        plr.record_episode(str(ep_sc_name), float(ep_sc), float(ep_del), steps=ep_steps)
                 if lag > max_policy_lag:
                     stale_dropped += 1
                     # Keep episodic memory aligned on reset boundaries
@@ -1467,7 +1470,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 "pos_ext_trajs": pos_ext_trajs,
                 "stall_frac": round(float(sum(int(it.get("stalled", 0)) for it in collected)) / float(2 * T * B_TRAJ), 4),
                 "incap_frac": round(float(sum(int(it.get("incap", 0)) for it in collected)) / float(T * B_TRAJ), 4),
-                "cd_masked": round(float(sum(int(it.get("cdmask", 0)) for it in collected)) / float(T * B_TRAJ), 4),
+                "cd_masked": round(float(sum(float(it.get("cdmask", 0.0)) for it in collected)) / float(T * B_TRAJ), 4),
                 "ext_sigma": round(float(agent.critic.v_ext_head.sigma.item()), 4),
                 "int_sigma": round(float(agent.critic.v_int_head.sigma.item()), 4),
                 "infer_batch": round(infer_b_mean, 1),

@@ -112,6 +112,247 @@ namespace OC2StateBridge
 
         public static float LastCollectMs;
 
+        // ===================================================================================
+        // v4.5 per-chef PHYSICAL REACHABILITY (live PhysX floor flood-fill every snapshot)
+        // ===================================================================================
+        // Tier-1 kitchens split dynamically (rapids rafts drift apart, balloon baskets undock,
+        // mine floors crack). Unity's IHandlePickup/IHandlePlacement say an object is legal
+        // regardless of distance, so v4.3/v4.4 offered INTERACT/WORK on targets across the gap:
+        // the executor stalled, the stall-cooldown masked them, and 60-92% of Tier-1 steps ran
+        // under cooldown masks. Now INTERACT/WORK require a reachable stand cell next to the
+        // target and THROW_AT requires a reachable stand cell 1.2-4.4m away.
+        private const float REACH_CELL = 0.6f;
+        private const int REACH_MAX_CELLS = 3000;
+        private const float REACH_INTERACT_R = 1.45f;
+        private const float REACH_THROW_MIN = 1.2f;
+        private const float REACH_THROW_MAX = 4.4f;
+        private static bool _reachValid = false;
+        private static readonly System.Collections.Generic.Dictionary<long, float>[] _reachCells =
+            new System.Collections.Generic.Dictionary<long, float>[2]
+            {
+                new System.Collections.Generic.Dictionary<long, float>(1024),
+                new System.Collections.Generic.Dictionary<long, float>(1024),
+            };
+        private static readonly int[] _reachAlias = new int[2] { 0, 1 };
+        private static readonly System.Collections.Generic.Queue<long> _reachQ = new System.Collections.Generic.Queue<long>(1024);
+        private static readonly System.Collections.Generic.Dictionary<long, float> _probeCache = new System.Collections.Generic.Dictionary<long, float>(4096);
+        public static int LastReachCells0;
+        public static int LastReachCells1;
+        public static float LastReachMs;
+
+        private static long ReachKey(int gx, int gz)
+        {
+            return (((long)(gx + 1000000)) << 32) | (uint)(gz + 1000000);
+        }
+
+        private static bool ProbeReachCell(int gx, int gz, float refY, int lm, int om, out float floorY)
+        {
+            int yb = Mathf.RoundToInt(refY * 2f);
+            long ck = ReachKey(gx, gz) ^ ((long)(yb & 0xFF) << 56);
+            float cached;
+            if (_probeCache.TryGetValue(ck, out cached))
+            {
+                floorY = cached;
+                return !float.IsNaN(cached);
+            }
+            Vector2 tv;
+            byte fl = ProbeCellFast(new Vector3(gx * REACH_CELL, refY, gz * REACH_CELL), refY, lm, om, out floorY, out tv);
+            bool ok = (fl & 1) != 0;
+            _probeCache[ck] = ok ? floorY : float.NaN;
+            return ok;
+        }
+
+        private static void ReachFlood(System.Collections.Generic.Dictionary<long, float> cells, Vector3 seed, int lm, int om)
+        {
+            int sx = Mathf.RoundToInt(seed.x / REACH_CELL);
+            int sz = Mathf.RoundToInt(seed.z / REACH_CELL);
+            long sk = ReachKey(sx, sz);
+            if (cells.ContainsKey(sk)) return;
+            cells[sk] = seed.y;  // seed cell is always "reachable" (chef stands there, possibly overlapping a counter edge)
+            _reachQ.Clear();
+            _reachQ.Enqueue(sk);
+            while (_reachQ.Count > 0 && cells.Count < REACH_MAX_CELLS)
+            {
+                long k = _reachQ.Dequeue();
+                int gx = (int)((k >> 32) - 1000000);
+                int gz = (int)((k & 0xFFFFFFFFL) - 1000000);
+                float cy = cells[k];
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = gx + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                    int nz = gz + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                    long nk = ReachKey(nx, nz);
+                    if (cells.ContainsKey(nk)) continue;
+                    float fy;
+                    if (!ProbeReachCell(nx, nz, cy, lm, om, out fy)) continue;
+                    if (Mathf.Abs(fy - cy) > 0.65f) continue;  // PlayerControls step height
+                    cells[nk] = fy;
+                    _reachQ.Enqueue(nk);
+                }
+            }
+        }
+
+        private static bool CellsNear(System.Collections.Generic.Dictionary<long, float> cells, Vector3 p, float rMin, float rMax, float maxDy)
+        {
+            int r = Mathf.CeilToInt(rMax / REACH_CELL);
+            int gx = Mathf.RoundToInt(p.x / REACH_CELL);
+            int gz = Mathf.RoundToInt(p.z / REACH_CELL);
+            float rMin2 = rMin * rMin, rMax2 = rMax * rMax;
+            for (int dx = -r; dx <= r; dx++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    float fy;
+                    if (!cells.TryGetValue(ReachKey(gx + dx, gz + dz), out fy)) continue;
+                    float ex = (gx + dx) * REACH_CELL - p.x;
+                    float ez = (gz + dz) * REACH_CELL - p.z;
+                    float d2 = ex * ex + ez * ez;
+                    if (d2 < rMin2 || d2 > rMax2) continue;
+                    if (Mathf.Abs(fy - p.y) > maxDy) continue;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Flood-fill the walkable floor reachable by each chef (shared probe cache, player portals followed).</summary>
+        private static void ComputeReachability()
+        {
+            _reachValid = false;
+            if (_players == null || _players.Length < 1) return;
+            int lm, om;
+            GetPhysicsMasks(out lm, out om);
+            _probeCache.Clear();
+            for (int ci = 0; ci < 2; ci++)
+            {
+                _reachCells[ci].Clear();
+                _reachAlias[ci] = ci;
+                if (ci >= _players.Length || _players[ci] == null) continue;
+                Vector3 pp = _players[ci].transform.position;
+                if (ci == 1 && _reachCells[0].Count > 0 &&
+                    _reachCells[0].ContainsKey(ReachKey(Mathf.RoundToInt(pp.x / REACH_CELL), Mathf.RoundToInt(pp.z / REACH_CELL))))
+                {
+                    _reachAlias[1] = 0;  // same connected region: share the flood fill
+                    continue;
+                }
+                System.Collections.Generic.Dictionary<long, float> cells = _reachCells[ci];
+                ReachFlood(cells, pp, lm, om);
+                // Follow player teleportals (TeleportalPlayerSender) up to 4 hops.
+                for (int hop = 0; hop < 4; hop++)
+                {
+                    bool grew = false;
+                    for (int i = 0; i < _v4Stations.Count; i++)
+                    {
+                        CachedStationInfo st = _v4Stations[i];
+                        if (st.Portal == null || !st.AcceptsPlayer || st.Portal.m_exitPortal == null || st.Go == null || !st.Go.activeInHierarchy) continue;
+                        Vector3 entry = st.Portal.m_teleportPoint != null ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
+                        if (!CellsNear(cells, entry, 0f, 1.0f, 1.2f)) continue;
+                        Teleportal exitTp = st.Portal.m_exitPortal.GetComponent<Teleportal>();
+                        Vector3 exitPos = (exitTp != null && exitTp.m_teleportPoint != null) ? exitTp.m_teleportPoint.position : st.Portal.m_exitPortal.transform.position;
+                        long ek = ReachKey(Mathf.RoundToInt(exitPos.x / REACH_CELL), Mathf.RoundToInt(exitPos.z / REACH_CELL));
+                        if (cells.ContainsKey(ek)) continue;
+                        ReachFlood(cells, exitPos, lm, om);
+                        grew = true;
+                    }
+                    if (!grew) break;
+                }
+            }
+            LastReachCells0 = _reachCells[_reachAlias[0]].Count;
+            LastReachCells1 = _reachCells[_reachAlias[1]].Count;
+            _reachValid = true;
+        }
+
+        /// <summary>Chef `ci` can stand next to `p` (INTERACT / WORK range). True when reachability is unavailable.</summary>
+        public static bool IsReachableFor(int ci, Vector3 p)
+        {
+            if (!_reachValid || ci < 0 || ci > 1) return true;
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            if (cells.Count == 0) return true;
+            return CellsNear(cells, p, 0f, REACH_INTERACT_R, 1.3f);
+        }
+
+        /// <summary>Chef `ci` can reach a stand cell 1.2-4.4m from `p` (THROW_AT range).</summary>
+        public static bool IsThrowReachableFor(int ci, Vector3 p)
+        {
+            if (!_reachValid || ci < 0 || ci > 1) return true;
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            if (cells.Count == 0) return true;
+            return CellsNear(cells, p, REACH_THROW_MIN, REACH_THROW_MAX, 1.2f);
+        }
+
+        /// <summary>
+        /// Best throw stand point for chef `ci` among its reachable cells (last snapshot): 1.3-4.3m from the target,
+        /// clear throw line of sight, closest to the chef. Used by SkillExecutor THROW_AT navigation.
+        /// </summary>
+        public static bool TryFindThrowStand(int ci, Vector3 chefPos, Vector3 tgt, out Vector3 stand)
+        {
+            stand = tgt;
+            if (ci < 0 || ci > 1) return false;
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            if (cells.Count == 0) return false;
+            int lm, om;
+            GetPhysicsMasks(out lm, out om);
+            int r = Mathf.CeilToInt(4.3f / REACH_CELL);
+            int gx = Mathf.RoundToInt(tgt.x / REACH_CELL);
+            int gz = Mathf.RoundToInt(tgt.z / REACH_CELL);
+            System.Collections.Generic.List<KeyValuePairF> cands = new System.Collections.Generic.List<KeyValuePairF>(64);
+            for (int dx = -r; dx <= r; dx++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    float fy;
+                    if (!cells.TryGetValue(ReachKey(gx + dx, gz + dz), out fy)) continue;
+                    Vector3 c = new Vector3((gx + dx) * REACH_CELL, fy, (gz + dz) * REACH_CELL);
+                    float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
+                    if (dT < 1.3f || dT > 4.3f || Mathf.Abs(fy - tgt.y) > 1.2f) continue;
+                    float cost = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude + 0.25f * Mathf.Abs(dT - 2.5f);
+                    cands.Add(new KeyValuePairF(cost, c));
+                }
+            }
+            if (cands.Count == 0) return false;
+            cands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
+            int nCheck = Mathf.Min(cands.Count, 8);
+            for (int i = 0; i < nCheck; i++)
+            {
+                Vector3 c = cands[i].Pos;
+                Vector3 a = new Vector3(c.x, c.y + 1.45f, c.z);
+                Vector3 b = new Vector3(tgt.x, tgt.y + 1.45f, tgt.z);
+                Vector3 dvec = b - a;
+                float dist = dvec.magnitude;
+                if (dist < 0.9f || !Physics.Raycast(a, dvec / dist, Mathf.Max(dist - 0.85f, 0.01f), om, QueryTriggerInteraction.Ignore))
+                {
+                    stand = c;
+                    return true;
+                }
+            }
+            stand = cands[0].Pos;
+            return true;
+        }
+
+        private struct KeyValuePairF
+        {
+            public float Cost;
+            public Vector3 Pos;
+            public KeyValuePairF(float cost, Vector3 pos) { Cost = cost; Pos = pos; }
+        }
+
+        /// <summary>8-direction RAW_MOVE safety bitmask (bit i = world dir i+1: N, NE, E, SE, S, SW, W, NW). 0xFF while piloting.</summary>
+        private static int ComputeRawMoveOk(GameObject pgo, bool isPiloting)
+        {
+            if (pgo == null || isPiloting) return 0xFF;
+            int bits = 0;
+            Vector3 pos = pgo.transform.position;
+            for (int i = 0; i < 8; i++)
+            {
+                float ang = i * 45f * Mathf.Deg2Rad;
+                Vector3 dir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
+                bool ok = true;
+                try { ok = SkillExecutor.IsSafeStepDirection(pos, dir, true); } catch { ok = true; }
+                if (ok) bits |= (1 << i);
+            }
+            return bits;
+        }
+
         public static void InvalidateSceneCache()
         {
             _cachedScene = "";
@@ -333,6 +574,13 @@ namespace OC2StateBridge
             EnsureV4StationsCache(curScene, sceneChanged);
             RefreshItemHostMap();
             RefreshChefStatesAndFires();
+            if (roundActive)
+            {
+                float tR0 = Time.realtimeSinceStartup;
+                ComputeReachability();
+                LastReachMs = (Time.realtimeSinceStartup - tR0) * 1000f;
+            }
+            w.Key("reach_dbg"); w.BeginArray(); w.Value(LastReachCells0); w.Value(LastReachCells1); w.Value(_reachAlias[1]); w.Value(Mathf.Round(LastReachMs * 100f) / 100f); w.EndArray();
             WriteCookers(w, sceneChanged);
             WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
@@ -340,6 +588,7 @@ namespace OC2StateBridge
             WriteOrders(w, flow);
             WriteFires(w, sceneChanged);
             WriteLiveStationsV4(w, false);
+            _reachValid = false;
             WritePlatformsV4(w);
             if (roundActive)
             {
@@ -906,6 +1155,14 @@ namespace OC2StateBridge
                 }
                 catch { }
 
+                // v4.5 physical reachability gate (dynamic rafts / baskets / mine cracks / far-bank stations)
+                if (canInt || canWrk)
+                {
+                    Vector3 tp = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
+                    if (!IsReachableFor(pi, tp)) { canInt = false; canWrk = false; }
+                }
+                if (canThr && !IsThrowReachableFor(pi, st.Go.transform.position)) canThr = false;
+
                 if (canInt) pInt |= bit;
                 if (canWrk) pWrk |= bit;
                 if (canThr) pThr |= bit;
@@ -973,6 +1230,10 @@ namespace OC2StateBridge
                     }
                 }
                 catch { }
+
+                // v4.5 physical reachability gate (item on a far raft / undocked basket / across a mine crack)
+                if ((canInt || canWrk) && !IsReachableFor(pi, go.transform.position)) { canInt = false; canWrk = false; }
+                if (canThr && !IsThrowReachableFor(pi, go.transform.position)) canThr = false;
 
                 if (canInt) pInt |= bit;
                 if (canWrk) pWrk |= bit;
@@ -1586,6 +1847,7 @@ namespace OC2StateBridge
                 w.Key("interacting_id"); w.Value(interactingId);
                 w.Key("is_piloting"); w.Value(isPiloting);
                 w.Key("incap"); w.Value(IsChefIncapacitated(go));
+                w.Key("raw_ok"); w.Value(ComputeRawMoveOk(go, isPiloting));
 
                 w.Key("held");
                 IPlayerCarrier carrier = (IPlayerCarrier)go.GetComponent(typeof(IPlayerCarrier));

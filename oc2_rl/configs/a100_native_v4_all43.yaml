@@ -1,9 +1,9 @@
-exp_name: a100_native_v4_2p_all43
+exp_name: a100_native_v45_all43
 device: cuda:0
 infer_device: auto
 seed: 42
 runs_root: runs
-total_steps: 8000000
+total_steps: 12000000
 save_every_updates: 25
 archive_dir: runs/native_v4_archive
 archive_every_updates: 10
@@ -118,4 +118,5 @@ plr:
   unlock_frac: 0.8
   unsolved_floor: 0.3           # learnability priority floor for p(success) ~= 0 scenes
   frontier_mix: 0.75
-  reset_unlocked_on_resume: true  # re-lock to Tier 0 when resuming v4.3 checkpoints (premature T1 unlock)
+  step_normalize: true          # v4.5: PLR shares are compute (step) shares, not episode shares
+  reset_unlocked_on_resume: true  # re-lock to Tier 0 when resuming older checkpoints

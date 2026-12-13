@@ -1453,6 +1453,18 @@ class NativeObsBuilderV4:
         if bool(p_self.get("incap", False)):
             amask[:] = False
             amask[MAX_ENT * NUM_ENTITY_SKILLS + 0] = True
+        elif (p_self.get("raw_ok") is not None) and (not self_is_piloting):
+            # v4.5 RAW_MOVE physical legality: C# exports an 8-bit world-frame mask of directions whose next
+            # 0.5-1.5m is NOT an open chasm (same cliff guard the executor enforces -> such a move would only
+            # return `stalled`). Map each D4-frame escape action back to its world direction bit.
+            ok_bits = int(p_self.get("raw_ok") or 0)
+            base_esc = MAX_ENT * NUM_ENTITY_SKILLS
+            for esc in range(1, NUM_ESCAPE_ACTIONS):
+                dx_s, dz_s = RAW_MOVE_DIRS[esc]
+                wx, wz = invert_d4_vec(dx_s, dz_s, sym_id)
+                j = int(round(math.degrees(math.atan2(wx, wz)) / 45.0)) % 8
+                if not ((ok_bits >> j) & 1):
+                    amask[base_esc + esc] = False
 
         # =====================================================================
         # Global + RL^2 Vector (D_GLOB = 32)

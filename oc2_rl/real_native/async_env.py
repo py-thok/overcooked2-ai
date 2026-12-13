@@ -332,7 +332,7 @@ def _async_shard_main(
                         chunk_falls += 1
                     if any(info.get("incap") or ()):
                         chunk_incap += 1
-                    chunk_cdmask += int(info.get("stall_masked", 0) > 0)
+                    chunk_cdmask += float(info.get("stall_masked_frac", 0.0))
                     if ep_scene:
                         chunk_scene_counts[ep_scene] = chunk_scene_counts.get(ep_scene, 0) + 1
                     is_err = False
@@ -368,7 +368,7 @@ def _async_shard_main(
                             _write_final_obs(cur_slot, k, t, next_obs)
                             views["trunc_count"][cur_slot] = k + 1
                     if not is_err:
-                        ep_records.append((ep_scene, ep_sc, ep_del))
+                        ep_records.append((ep_scene, ep_sc, ep_del, int(env._step_count)))
                     if stop_evt.is_set():
                         return
                     try:
@@ -393,7 +393,7 @@ def _async_shard_main(
 
             # Deliver finished T-step trajectory to Learner and acquire next free slot!
             dom_scene = max(chunk_scene_counts.items(), key=lambda kv: kv[1])[0] if chunk_scene_counts else (env._current_scene or "")
-            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls), int(chunk_incap), int(chunk_cdmask))
+            chunk_diag = (dom_scene, int(chunk_stalled), int(chunk_moving), int(chunk_falls), int(chunk_incap), float(chunk_cdmask))
             slot_events[loc_i].clear()
             with send_lock:
                 if stop_evt.is_set():
@@ -792,7 +792,7 @@ class AsyncNativeV4Pool:
                             _, loc_i, g_i, slot_id, min_pv, max_pv, ep_recs, shard_rss, chunk_wall, chunk_diag = msg
                             dom_scene, c_stl, c_mov, c_fall = chunk_diag[:4]
                             c_incap = int(chunk_diag[4]) if len(chunk_diag) > 4 else 0
-                            c_cdm = int(chunk_diag[5]) if len(chunk_diag) > 5 else 0
+                            c_cdm = float(chunk_diag[5]) if len(chunk_diag) > 5 else 0.0
                             self._shard_rss_mb[s_idx] = float(shard_rss)
                             self.ready_trajs.put(
                                 {

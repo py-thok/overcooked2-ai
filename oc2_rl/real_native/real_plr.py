@@ -56,6 +56,7 @@ class RealCampaignPLR:
         unlock_frac: float = 0.8,
         unsolved_floor: float = 0.3,
         frontier_mix: float = 0.75,
+        step_normalize: bool = True,
     ):
         self.tiers = tiers or REAL_CAMPAIGN_TIERS
         self.unlock_threshold = float(unlock_threshold)  # kept for config/back-compat (score-based, informational)
@@ -66,6 +67,11 @@ class RealCampaignPLR:
         self.unlock_frac = float(unlock_frac)
         self.unsolved_floor = float(unsolved_floor)
         self.frontier_mix = float(frontier_mix)
+        # v4.5: PLR priorities are meant as shares of COMPUTE (env steps), but sampling picks EPISODES. Scenes where
+        # the agent stalls (dt ~0.36s) produce ~2x more macro steps per episode than healthy ones (dt ~0.75s), so in
+        # v4.4 stuck Tier-1 scenes silently got double weight. Divide by the per-scene episode-length EMA.
+        self.step_normalize = bool(step_normalize)
+        self.steps_ema: Dict[str, float] = {}
         self.rng = random.Random(seed)
         self.start_unlocked_tiers = max(1, min(int(start_unlocked_tiers), len(self.tiers)))
         self.unlocked_tiers = self.start_unlocked_tiers
@@ -115,9 +121,12 @@ class RealCampaignPLR:
             val = max(0.05, min(float(lp), 10.0))
             self.lp_ema[scene] = 0.80 * self.lp_ema[scene] + 0.20 * val
 
-    def record_episode(self, scene: str, score: float, deliveries: Optional[float] = None) -> None:
+    def record_episode(self, scene: str, score: float, deliveries: Optional[float] = None, steps: Optional[int] = None) -> None:
         if scene not in self.ema_score:
             return
+        if steps is not None and int(steps) > 0:
+            prev = self.steps_ema.get(scene)
+            self.steps_ema[scene] = float(steps) if prev is None else 0.9 * prev + 0.1 * float(steps)
         if deliveries is None:
             # Back-compat callers without delivery counts: positive score <=> at least one delivery.
             deliveries = 1.0 if float(score) > 0.0 else 0.0
@@ -167,6 +176,11 @@ class RealCampaignPLR:
         sum_st = sum(st_raw.values()) or 1.0
         rho = self.staleness_coef
         out = {s: (1.0 - rho) * (u_raw[s] / sum_u) + rho * (st_raw[s] / sum_st) for s in pool}
+        if self.step_normalize and self.steps_ema:
+            known = [self.steps_ema[s] for s in pool if s in self.steps_ema]
+            if known:
+                ref = sum(known) / len(known)
+                out = {s: p * (ref / max(self.steps_ema.get(s, ref), 1.0)) for s, p in out.items()}
         tot = sum(out.values()) or 1.0
         return {s: p / tot for s, p in out.items()}
 
@@ -205,6 +219,7 @@ class RealCampaignPLR:
             "deliv_ema": dict(self.deliv_ema),
             "succ_ema": dict(self.succ_ema),
             "deliv_visits": dict(self.deliv_visits),
+            "steps_ema": dict(self.steps_ema),
             "lp_ema": dict(self.lp_ema),
             "visits": dict(self.visits),
             "last_visit": dict(self.last_visit),
@@ -228,6 +243,9 @@ class RealCampaignPLR:
             for k, v in (st.get(name) or {}).items():
                 if k in tgt:
                     tgt[k] = cast(v)
+        for k, v in (st.get("steps_ema") or {}).items():
+            if k in self.ema_score:
+                self.steps_ema[k] = float(v)
         if reset_unlocked:
             # Re-lock to the configured start tier; deliveries-based unlock re-evaluates from fresh evidence
             # (pre-v4.4 checkpoints carry no delivery EMA, so their deliv_visits start at 0).

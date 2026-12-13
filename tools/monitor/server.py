@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Read-only training monitor.
+
+Serves the static dashboard from ~/overcooked-agent/monitor, maps
+/metrics.jsonl to the *newest* run directory, and parses the per-scene
+[Scene Audit] blocks out of the newest training log for /scene_audit.json.
+
+Bind is 127.0.0.1 only; reach it through an SSH tunnel:
+    ssh -L 8088:127.0.0.1:8088 a100
+    open http://127.0.0.1:8088/dashboard.html
+"""
+import glob
+import http.server
+import json
+import os
+import re
+import sys
+
+ROOT = os.path.expanduser("~/overcooked-agent")
+MON = os.path.join(ROOT, "monitor")
+LOG_DIR = os.path.join(ROOT, "logs")
+
+AUDIT_RE = re.compile(r"\[Scene Audit @ upd (\d+)")
+SCENE_RE = re.compile(
+    r"^\s+(\S+)\s*\|\s*samp=\s*([\d.]+)%\s+ema=\s*(-?[\d.]+)\s+"
+    r"(?:succ=\s*([\d.]+)\s+)?(?:dEMA=\s*(-?[\d.]+)\s+)?del=\s*([\d.]+)\(\s*(\d+)ep\)"
+)
+FIELDS = {
+    "hobPot": re.compile(r"hobPot=\s*([\d.]+)%"),
+    "ckd": re.compile(r"ckd=\s*([\d.]+)%"),
+    "cPl": re.compile(r"cPl=\s*([\d.]+)%"),
+    "pl2": re.compile(r"pl2=\s*([\d.]+)%"),
+    "pl3": re.compile(r"pl3=\s*([\d.]+)%"),
+    "plat": re.compile(r"plat=\s*([\d.]+)%"),
+    "stl": re.compile(r"stl=\s*([\d.]+)%"),
+    "fall": re.compile(r"fall=\s*(\d+)"),
+    "incap": re.compile(r"incap=\s*([\d.]+)%"),
+    "cd": re.compile(r"cd=\s*([\d.]+)%"),
+    "dt": re.compile(r"dt=\s*([\d.]+)s"),
+    "b_int": re.compile(r"b_int=\s*([\d.]+)"),
+}
+
+
+def newest_metrics():
+    runs = glob.glob(os.path.join(ROOT, "runs", "*", "metrics.jsonl"))
+    return max(runs, key=os.path.getmtime) if runs else None
+
+
+def newest_log():
+    logs = glob.glob(os.path.join(LOG_DIR, "*.log"))
+    return max(logs, key=os.path.getmtime) if logs else None
+
+
+def tail_text(path, max_bytes=4_000_000):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - max_bytes))
+        raw = f.read()
+    text = raw.decode("utf-8", errors="replace")
+    if size > max_bytes and "\n" in text:
+        text = text.split("\n", 1)[1]
+    return text
+
+
+def parse_audits(path, max_audits=40):
+    audits = []
+    cur = None
+    for line in tail_text(path).splitlines():
+        m = AUDIT_RE.search(line)
+        if m:
+            cur = {"upd": int(m.group(1)), "scenes": {}}
+            audits.append(cur)
+            continue
+        if cur is None:
+            continue
+        if line[:1] not in (" ", ""):
+            cur = None  # console line closes the block
+            continue
+        sm = SCENE_RE.match(line)
+        if not sm:
+            continue
+        d = {
+            "name": sm.group(1),
+            "samp": float(sm.group(2)),
+            "ema": float(sm.group(3)),
+            "succ": float(sm.group(4)) if sm.group(4) else None,
+            "dEMA": float(sm.group(5)) if sm.group(5) else None,
+            "deliv": float(sm.group(6)),
+            "eps": int(sm.group(7)),
+        }
+        for key, rx in FIELDS.items():
+            mm = rx.search(line)
+            if mm:
+                d[key] = float(mm.group(1))
+        cur["scenes"][d["name"]] = d
+    return audits[-max_audits:]
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=MON, **kwargs)
+
+    def log_message(self, fmt, *args):  # keep the console quiet
+        pass
+
+    def _send_json(self, payload):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        if path == "/metrics.jsonl":
+            path_ = newest_metrics()
+            if not path_:
+                self.send_error(404, "no metrics.jsonl under runs/")
+                return
+            try:
+                with open(path_, "rb") as f:
+                    data = f.read()
+            except OSError as exc:
+                self.send_error(500, str(exc))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(path_)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/scene_audit.json":
+            log = newest_log()
+            if not log:
+                self._send_json({"log": None, "audits": []})
+                return
+            try:
+                audits = parse_audits(log)
+            except OSError as exc:
+                self.send_error(500, str(exc))
+                return
+            self._send_json({"log": os.path.basename(log), "audits": audits})
+            return
+        super().do_GET()
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8088
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as srv:
+        print(f"serving {MON} on http://127.0.0.1:{port}", flush=True)
+        srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

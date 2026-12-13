@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OC2 v4 Training Monitor</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c2129;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --good: #3fb950;
+    --warn: #d29922;
+    --bad: #f85149;
+    --grid: rgba(139, 148, 158, .18);
+    --shadow: 0 1px 3px rgba(0,0,0,.4);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa;
+      --panel: #ffffff;
+      --panel-2: #f0f3f6;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --good: #1a7f37;
+      --warn: #9a6700;
+      --bad: #cf222e;
+      --grid: rgba(89, 99, 110, .18);
+      --shadow: 0 1px 3px rgba(0,0,0,.08);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif;
+    padding: 16px; overflow-x: hidden;
+  }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+  h1 { font-size: 18px; margin: 0; letter-spacing: .3px; }
+  #status { color: var(--muted); font-size: 12px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: middle; }
+  .dot.live { background: var(--good); box-shadow: 0 0 6px var(--good); }
+  .dot.stale { background: var(--bad); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
+  button, select {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  .progress { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin: 4px 0 14px; }
+  .progress > div { height: 100%; background: var(--accent); width: 0; transition: width .4s ease; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; box-shadow: var(--shadow); }
+  .kpi .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .5px; }
+  .kpi .value { font-size: 20px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  #alarms { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; min-height: 24px; }
+  .alarm { border: 1px solid var(--bad); color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); border-radius: 999px; padding: 2px 10px; font-size: 12px; }
+  .alarm.ok { border-color: var(--good); color: var(--good); background: color-mix(in srgb, var(--good) 10%, transparent); }
+  .alarm.warn { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px 6px; box-shadow: var(--shadow); min-width: 0; }
+  .card h2 { font-size: 12px; color: var(--muted); margin: 0 0 6px; font-weight: 600; letter-spacing: .4px; text-transform: uppercase; }
+  .chart-wrap { position: relative; height: 200px; }
+  .card.wide { grid-column: 1 / -1; }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { padding: 5px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  th:first-child, td:first-child { text-align: left; }
+  td.dim { color: var(--muted); }
+  td.zero { color: var(--bad); font-weight: 600; }
+  td.mid { color: var(--warn); }
+  .hint { color: var(--muted); font-size: 11px; margin-left: 8px; font-weight: 400; text-transform: none; letter-spacing: 0; }
+  footer { color: var(--muted); font-size: 11px; margin-top: 16px; }
+  @media (max-width: 480px) {
+    body { padding: 12px; }
+    .chart-wrap { height: 180px; }
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>OC2 v4 Training Monitor</h1>
+  <span id="status"><span class="dot" id="dot"></span><span id="status-text">连接中…</span></span>
+  <div class="toolbar">
+    <select id="window" title="显示窗口">
+      <option value="100">最近 100 轮</option>
+      <option value="300" selected>最近 300 轮</option>
+      <option value="1000">最近 1000 轮</option>
+      <option value="0">全部</option>
+    </select>
+    <button id="refresh">刷新</button>
+  </div>
+</header>
+<div class="progress"><div id="progress-bar"></div></div>
+<div class="kpis" id="kpis"></div>
+<div id="alarms"></div>
+<div class="grid" id="charts">
+  <div class="card"><h2>出餐 / 得分（近 50 局）</h2><div class="chart-wrap"><canvas id="c-deliv"></canvas></div></div>
+  <div class="card"><h2>Tier 出餐成功率</h2><div class="chart-wrap"><canvas id="c-tier"></canvas></div></div>
+  <div class="card"><h2>吞吐 / 等待</h2><div class="chart-wrap"><canvas id="c-speed"></canvas></div></div>
+  <div class="card"><h2>策略熵 / 熵系数</h2><div class="chart-wrap"><canvas id="c-ent"></canvas></div></div>
+  <div class="card"><h2>价值头尺度 / 解释方差</h2><div class="chart-wrap"><canvas id="c-value"></canvas></div></div>
+  <div class="card"><h2>稳定性（KL / clip / kl_lag）</h2><div class="chart-wrap"><canvas id="c-stab"></canvas></div></div>
+  <div class="card"><h2>掩码与卡顿</h2><div class="chart-wrap"><canvas id="c-mask"></canvas></div></div>
+  <div class="card"><h2>损失</h2><div class="chart-wrap"><canvas id="c-loss"></canvas></div></div>
+  <div class="card"><h2>内在奖励 / 零信号轨迹</h2><div class="chart-wrap"><canvas id="c-int"></canvas></div></div>
+  <div class="card wide"><h2>分关卡（最新 Scene Audit 窗口）<span class="hint" id="scene-hint"></span></h2><div class="table-wrap"><table id="scene-table"></table></div></div>
+  <div class="card"><h2>分关卡出餐 / 局（历史）</h2><div class="chart-wrap"><canvas id="c-scene-deliv"></canvas></div></div>
+  <div class="card"><h2>分关卡采样占比（历史）</h2><div class="chart-wrap"><canvas id="c-scene-samp"></canvas></div></div>
+</div>
+<footer>数据源：当前 run 的 <code>metrics.jsonl</code>（每轮）与训练日志的 <code>[Scene Audit]</code>（每 25 轮）。全局指标每 5 秒刷新，分关卡每 10 秒刷新。红线口径见 docs/04 Gate C。</footer>
+
+<script>
+(() => {
+  const TOTAL_STEPS = 8000000;
+  const PALETTE = ['#58a6ff', '#3fb950', '#d29922', '#f85149', '#bc8cff', '#39c5cf', '#ff7b72', '#8b949e'];
+  let rows = [];
+  let sceneAudits = [];
+  let charts = {};
+  let lastOk = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? '—' : Number(v).toFixed(d);
+
+  function chartDefaults() {
+    Chart.defaults.color = css('--muted');
+    Chart.defaults.borderColor = css('--grid');
+    Chart.defaults.font.family = '-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", sans-serif';
+    Chart.defaults.font.size = 11;
+  }
+
+  function buildChart(id, series, opts = {}) {
+    const el = $(id);
+    if (!el) return;
+    if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+    const datasets = series.map((s, i) => ({
+      label: s.label,
+      data: [],
+      borderColor: s.color || PALETTE[i % PALETTE.length],
+      backgroundColor: (s.color || PALETTE[i % PALETTE.length]) + '22',
+      borderWidth: 1.5,
+      pointRadius: 0,
+      pointHitRadius: 8,
+      tension: .25,
+      spanGaps: true,
+      yAxisID: s.axis || 'y',
+      fill: !!s.fill,
+    }));
+    charts[id] = new Chart(el.getContext('2d'), {
+      type: 'line',
+      data: { labels: [], datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { labels: { boxWidth: 10, boxHeight: 2, usePointStyle: false } },
+          tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${fmt(c.parsed.y, 3)}` } },
+        },
+        scales: {
+          x: { type: 'linear', grid: { color: css('--grid') }, ticks: { maxTicksLimit: 8 } },
+          y: { position: 'left', grid: { color: css('--grid') }, beginAtZero: !!opts.zero, suggestedMin: opts.min, suggestedMax: opts.max },
+          y1: { position: 'right', grid: { drawOnChartArea: false }, beginAtZero: !!opts.zero1, suggestedMin: opts.min1, suggestedMax: opts.max1 },
+        },
+      },
+    });
+  }
+
+  function windowed() {
+    const n = parseInt($('window').value, 10);
+    return n > 0 ? rows.slice(-n) : rows;
+  }
+
+  function updateCharts() {
+    const data = windowed();
+    const xs = data.map(r => r.update);
+    for (const [id, chart] of Object.entries(charts)) {
+      if (!chart.$keys) continue;  // scene charts rebuild their own datasets
+      chart.data.labels = xs;
+      chart.data.datasets.forEach((ds, i) => {
+        const key = chart.$keys[i];
+        ds.data = data.map(r => (r[key] === undefined ? null : r[key]));
+      });
+      chart.update('none');
+    }
+  }
+
+  function bindKeys() {
+    // series definitions are declared once; stash key order on the chart object
+    CHART_DEFS.forEach(([id, series]) => { if (charts[id]) charts[id].$keys = series.map(s => s.key); });
+  }
+
+  const CHART_DEFS = [
+    ['c-deliv', [
+      { key: 'deliv_50', label: '出餐/局', color: PALETTE[1] },
+      { key: 'score_50', label: '得分', color: PALETTE[0], axis: 'y1' },
+    ]],
+    ['c-tier', [
+      { key: 'tier0_succ', label: 'Tier 0', color: PALETTE[0] },
+      { key: 'tier1_succ', label: 'Tier 1', color: PALETTE[1] },
+      { key: 'tier2_succ', label: 'Tier 2', color: PALETTE[2] },
+      { key: 'tier3_succ', label: 'Tier 3', color: PALETTE[3] },
+    ]],
+    ['c-speed', [
+      { key: 'macro_tps', label: 'mstep/s', color: PALETTE[0] },
+      { key: 'wait_sec', label: 'wait (s)', color: PALETTE[2], axis: 'y1' },
+    ]],
+    ['c-ent', [
+      { key: 'ent', label: 'ent', color: PALETTE[4] },
+      { key: 'ent_coef', label: 'ent_coef', color: PALETTE[2], axis: 'y1' },
+    ]],
+    ['c-value', [
+      { key: 'ext_sigma', label: 'ext_sigma', color: PALETTE[0] },
+      { key: 'int_sigma', label: 'int_sigma', color: PALETTE[3] },
+      { key: 'ev_ext', label: 'ev_ext', color: PALETTE[1], axis: 'y1' },
+      { key: 'ev_int', label: 'ev_int', color: PALETTE[4], axis: 'y1' },
+    ]],
+    ['c-stab', [
+      { key: 'kl', label: 'kl', color: PALETTE[0] },
+      { key: 'kl_lag', label: 'kl_lag', color: PALETTE[3] },
+      { key: 'clip_frac', label: 'clip', color: PALETTE[2] },
+    ]],
+    ['c-mask', [
+      { key: 'cd_masked', label: 'cdMask', color: PALETTE[2] },
+      { key: 'stall_frac', label: 'stall', color: PALETTE[3] },
+      { key: 'incap_frac', label: 'incap', color: PALETTE[5] },
+    ]],
+    ['c-loss', [
+      { key: 'pg_loss', label: 'pg_loss', color: PALETTE[0] },
+      { key: 'vf_loss', label: 'vf_loss', color: PALETTE[1] },
+      { key: 'rnd_loss', label: 'rnd_loss', color: PALETTE[4] },
+    ]],
+    ['c-int', [
+      { key: 'r_int', label: 'r_int', color: PALETTE[4] },
+      { key: 'int_dead_trajs', label: 'intDead (/32)', color: PALETTE[3], axis: 'y1' },
+    ]],
+  ];
+
+  function buildAll() {
+    chartDefaults();
+    CHART_DEFS.forEach(([id, series]) => buildChart(id, series));
+    bindKeys();
+    updateCharts();
+  }
+
+  function kpis(r) {
+    const pct = Math.min(100, 100 * r.global_steps / TOTAL_STEPS);
+    $('progress-bar').style.width = pct.toFixed(1) + '%';
+    const recent = rows.slice(-20).map(x => x.macro_tps).filter(v => v > 1);
+    const tps = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
+    const remainH = tps > 0 ? (TOTAL_STEPS - r.global_steps) / 1e6 / tps : 0;
+    const eta = remainH > 0 ? `${remainH.toFixed(1)} h` : '—';
+    const items = [
+      ['进度', `${pct.toFixed(1)}%`, `u${r.update} · ${(r.global_steps/1e6).toFixed(2)}M/${(TOTAL_STEPS/1e6).toFixed(0)}M · ETA ${eta}`],
+      ['出餐/局', fmt(r.deliv_50, 2), '近 50 局'],
+      ['得分', fmt(r.score_50, 1), `最高 ${fmt(r.score_max, 0)}`],
+      ['Tier0 成功率', fmt(r.tier0_succ * 100, 1) + '%', `EMA ${fmt(r.tier0_ema, 1)}`],
+      ['吞吐', fmt(r.macro_tps, 0), 'mstep/s'],
+      ['cdMask', fmt(r.cd_masked * 100, 1) + '%', '被剪枝动作步占比'],
+      ['RSS', fmt(r.rss_gb, 1) + ' G', '限额 64 G'],
+    ];
+    $('kpis').innerHTML = items.map(([l, v, s]) =>
+      `<div class="kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join('');
+  }
+
+  function alarmChip(text, level) {
+    const cls = level === 'ok' ? 'alarm ok' : level === 'warn' ? 'alarm warn' : 'alarm';
+    return `<span class="${cls}">${text}</span>`;
+  }
+
+  function alarms(r) {
+    const out = [];
+    if (r.rss_gb > 42) out.push(alarmChip(`RSS ${fmt(r.rss_gb,1)}G 逼近 42/64G`));
+    if (r.kl_lag > 0.05) out.push(alarmChip(`kl_lag ${fmt(r.kl_lag,3)} > 0.05`));
+    if (r.clip_frac > 0.3) out.push(alarmChip(`clip ${fmt(r.clip_frac,2)} > 0.3`));
+    if (r.incap_frac > 0.1) out.push(alarmChip(`incap ${fmt(r.incap_frac,2)} > 0.1`));
+    if (r.stall_frac > 0.25) out.push(alarmChip(`stall ${fmt(r.stall_frac,2)} > 0.25`, 'warn'));
+    if (r.int_dead_trajs > 16) out.push(alarmChip(`intDead ${r.int_dead_trajs}/32 > 16`));
+    if (r.ent < 0.4) out.push(alarmChip(`熵 ${fmt(r.ent,2)} 疑似坍缩`));
+    if (r.ev_int < 0.3) out.push(alarmChip(`ev_int ${fmt(r.ev_int,2)} < 0.3`));
+    if (r.cd_masked > 0.5) out.push(alarmChip(`cdMask ${fmt(r.cd_masked*100,0)}% 超过一半`, 'warn'));
+    const old = rows.length > 100 ? rows[rows.length - 100] : null;
+    if (old && old.int_sigma > 0 && r.int_sigma / old.int_sigma > 1.3)
+      out.push(alarmChip(`int_sigma 100 轮涨 ${fmt((r.int_sigma/old.int_sigma-1)*100,0)}%`, 'warn'));
+    $('alarms').innerHTML = out.length ? out.join('') : alarmChip('无告警', 'ok');
+    return out.length;
+  }
+
+  const SHORT = (n) => String(n).replace(/^s_/, '');
+
+  function renderSceneTable() {
+    const table = $('scene-table');
+    const last = sceneAudits[sceneAudits.length - 1];
+    if (!last) {
+      table.innerHTML = '<tbody><tr><td class="dim">暂无 Scene Audit 数据（每 25 轮输出一次）</td></tr></tbody>';
+      $('scene-hint').textContent = '';
+      return;
+    }
+    $('scene-hint').textContent = `upd ${last.upd} · ${Object.keys(last.scenes).length} 关`;
+    const rows = Object.values(last.scenes).sort((a, b) => b.samp - a.samp);
+    const head = '<thead><tr><th>关卡</th><th>采样</th><th>分数 EMA</th><th>出餐/局</th><th>成功率</th><th>局数</th><th>stl</th><th>cdMask</th><th>dt</th></tr></thead>';
+    const body = rows.map(s => {
+      const cls = s.deliv < 0.05 ? 'zero' : s.deliv < 1 ? 'mid' : '';
+      const succ = (s.succ === null || s.succ === undefined) ? '—' : (s.succ * 100).toFixed(0) + '%';
+      const pct = (v) => (v === undefined ? '—' : v.toFixed(0) + '%');
+      return `<tr><td>${SHORT(s.name)}</td><td>${s.samp.toFixed(1)}%</td><td>${s.ema.toFixed(0)}</td>`
+        + `<td class="${cls}">${s.deliv.toFixed(2)}</td><td class="${cls}">${succ}</td><td>${s.eps}</td>`
+        + `<td>${pct(s.stl)}</td><td>${pct(s.cd)}</td><td>${s.dt === undefined ? '—' : s.dt.toFixed(2) + 's'}</td></tr>`;
+    }).join('');
+    table.innerHTML = head + '<tbody>' + body + '</tbody>';
+  }
+
+  function latestSceneList() {
+    const last = sceneAudits[sceneAudits.length - 1];
+    if (!last) return [];
+    return Object.values(last.scenes).sort((a, b) => b.samp - a.samp).slice(0, 10);
+  }
+
+  function buildSceneChart(id, scenes, key) {
+    const el = $(id);
+    if (!el) return;
+    if (charts[id]) { charts[id].destroy(); delete charts[id]; }
+    const xs = sceneAudits.map(a => a.upd);
+    const datasets = scenes.map((s, i) => ({
+      label: SHORT(s.name),
+      data: sceneAudits.map(a => (a.scenes[s.name] && a.scenes[s.name][key] !== undefined) ? a.scenes[s.name][key] : null),
+      borderColor: PALETTE[i % PALETTE.length],
+      backgroundColor: PALETTE[i % PALETTE.length] + '22',
+      borderWidth: 1.5, pointRadius: 0, pointHitRadius: 8, tension: .25, spanGaps: true,
+    }));
+    charts[id] = new Chart(el.getContext('2d'), {
+      type: 'line',
+      data: { labels: xs, datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { labels: { boxWidth: 10, boxHeight: 2 } },
+          tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${fmt(c.parsed.y, 2)}` } },
+        },
+        scales: {
+          x: { type: 'linear', grid: { color: css('--grid') }, ticks: { maxTicksLimit: 8 } },
+          y: { beginAtZero: key === 'samp', grid: { color: css('--grid') } },
+        },
+      },
+    });
+  }
+
+  function renderSceneCharts() {
+    const scenes = latestSceneList();
+    if (!scenes.length) return;
+    buildSceneChart('c-scene-deliv', scenes, 'deliv');
+    buildSceneChart('c-scene-samp', scenes, 'samp');
+  }
+
+  async function loadScenes() {
+    try {
+      const res = await fetch('scene_audit.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const j = await res.json();
+      sceneAudits = j.audits || [];
+      renderSceneTable();
+      renderSceneCharts();
+    } catch (e) { /* keep previous scene data */ }
+  }
+
+  function setStatus(kind, text) {
+    $('dot').className = 'dot ' + kind;
+    $('status-text').textContent = text;
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('metrics.jsonl?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const text = await res.text();
+      const lm = res.headers.get('Last-Modified');
+      const parsed = [];
+      for (const line of text.split('\n')) {
+        const s = line.trim();
+        if (!s) continue;
+        try { parsed.push(JSON.parse(s)); } catch (e) { /* skip torn line */ }
+      }
+      if (!parsed.length) throw new Error('empty');
+      rows = parsed;
+      lastOk = Date.now();
+      const r = rows[rows.length - 1];
+      const age = lm ? Math.max(0, (Date.now() - Date.parse(lm)) / 1000) : null;
+      setStatus('live', `u${r.update} 已加载 ${rows.length} 行` + (age !== null ? ` · 数据 ${age.toFixed(0)}s 前` : ''));
+      kpis(r);
+      alarms(r);
+      updateCharts();
+    } catch (e) {
+      setStatus('stale', `连接失败：${e.message}（保留上次数据，重试中）`);
+    }
+  }
+
+  function rebuild() { buildAll(); renderSceneCharts(); if (rows.length) { const r = rows[rows.length - 1]; kpis(r); alarms(r); updateCharts(); } }
+
+  $('refresh').addEventListener('click', load);
+  $('window').addEventListener('change', updateCharts);
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rebuild);
+
+  buildAll();
+  load();
+  loadScenes();
+  setInterval(load, 5000);
+  setInterval(loadScenes, 10000);
+})();
+</script>
+</body>
+</html>

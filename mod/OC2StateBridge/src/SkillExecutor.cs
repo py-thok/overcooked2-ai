@@ -575,8 +575,11 @@ namespace OC2StateBridge
                     InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, true, false);
                     return;
                 }
-                // Navigate toward an aligned throw bank cell
-                Vector3 throwStand = FindThrowStandPoint(pPos, tgtPos);
+                // Navigate toward an aligned throw bank cell: prefer a REACHABLE stand cell from the live flood fill
+                // (v4.5; the legacy 4-ray search often returned the unreachable target itself across a river/gap).
+                Vector3 throwStand;
+                if (!StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand))
+                    throwStand = FindThrowStandPoint(pPos, tgtPos);
                 NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false, false);
                 return;
             }
@@ -711,7 +714,7 @@ namespace OC2StateBridge
         /// Multi-point zero-radius pure-geometry cliff guard accounting for 6 m/s momentum & chef body radius!
         /// Checks centerline (0.50m, 0.85m, plus 1.25m for fast nav) + lateral shoulders (+-0.32m at 0.60m & 0.95m).
         /// </summary>
-        private static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav)
+        internal static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav)
         {
             if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return true;
             int lm, om;

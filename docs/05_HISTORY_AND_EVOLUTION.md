@@ -97,6 +97,25 @@
   - fall 改为按"事件次数"计数；坠落厨师的掩码锁成只能 WAIT。
 - **监控**：新增 `kl_lag / clip_frac / grad_norm / behav_w / dec_frac / adv_abs_gt2 / rint_nz / int_dead_trajs / pos_ext_trajs / stall_frac / incap_frac / cd_masked / ext_sigma / int_sigma / tier*_succ`，并在 Scene Audit 中输出逐关的 `succ / dEMA / incap / cd`。
 
+### 2.6 v4.4 → v4.5（当前版本）
+
+触发原因：v4.4 在 `u2376`（4.86M）解锁 Tier 1 后，又跑了 3.1M 步：`rapids_2_1 / balloon_2_2 / balloon_2_3` 的成功率始终是 0，Tier 1 逐关 `cd=36–92%`、`stl=12–32%`，RAW_MOVE 占比 17–24%。
+
+- **根因 1：动态分割地形下，掩码不管"人能不能走到"**。Tier 1 的厨房会分开：rapids 的筏子会漂走，balloon 的吊篮会脱离，mine 的地面会裂开。Unity 的 `CanHandlePickup/Placement` 不考虑距离，这些对岸目标仍然被标成可交互，结果是执行器 stall，接着冷却掩码代替策略做了探索。
+  - **修复**：C# 每次快照都从每个厨师出发，在实时 PhysX 地面上做 0.6m 网格泛洪填充（共享探测缓存，跟随玩家传送门，实测平均 1–2ms，p95 ≤ 5ms），然后用结果门控：
+    - `p_int / p_wrk`：目标 1.45m 内必须有可达的站位格；
+    - `p_thr`：目标 1.2–4.4m 内必须有可达的站位格。
+  - `THROW_AT` 的站位改为在可达格中挑选。旧的 4 射线搜索常常直接返回对岸的目标本身。
+  - 实测（同一个 v4.4 策略，只换新 DLL）：`rapids_2_1` stall 31.5% → 3.9%，`balloon_2_2` 27.3% → 4.3%。
+- **根因 2：RAW_MOVE 朝悬崖方向也是"合法"的**。C# 新增导出 `players[i].raw_ok`（8 个世界方向的安全位，判定与执行器护栏一致），Python 按 D4 变换反解映射到各个兵底动作。操盘时不屏蔽，WAIT 始终合法。
+- **根因 3：PLR 按回合采样，算力却按步数消耗**。常 stall 的关卡 `dt` 只有约 0.36s，每回合的步数是健康关卡的 2 倍，卡死的关卡因此占了双倍算力。修复：采样概率除以每关的回合步数 EMA（`step_normalize`）。
+- **指标口径修正**：`cd_masked` / Scene Audit 的 `cd` 改为"被冷却掩码移除的合法实体动作占比"。v4.4 统计的是"至少屏蔽了 1 个动作的步数占比"，夸大了影响。重置失败日志新增 `eps_since_spawn / last_rss / proc_age`，用于定位 rc=-11 崩溃。
+- **仍属于策略学习问题、而非物理 bug 的部分**（probe 证据）：
+  - `balloon_2_3`：策略已经能做出完整的 Marinara（虾 + 鱼 + 意面），手持满盘 42 步，其中 10 步出餐口可达且合法，但一次出餐都没尝试。
+  - `rapids_2_1`：另一个岛上的厨师没有任何可做的物理动作，这是关卡设计如此。
+  - 这两类需要的是探索与信用分配上的改进。
+- **训练**：从零重训（不续训），`total_steps = 12M`。
+
 ---
 
 ## 3. 历史性能与吞吐演进对照
@@ -157,6 +176,9 @@
 | **B33** | v4.0–v4.3 | 极端卡顿后偶发请求/回复错位、伪终局与伪负奖励 | `StateServer` 复用同一个 `SyncRequest`，超时后迟到的回复填进下一条指令；Python 把 `{"error"}` 当成状态解析 | v4.4：每条指令新建请求 + `Abandoned` 标记 + 客户端遇错抛异常 |
 | **B34** | v4.0–v4.3 | 异步 PPO 首个 minibatch KL 就虚高并触发早停，旧样本梯度被裁成 0 | ratio 与 KL 以滞后的行为策略为基准；GAE 用旧 critic 的值 | v4.4：Decoupled PPO（`π_prox` + `min(1, π_prox/π_behav)`）+ 当前 critic 重估值 |
 | **B35** | v4.3 | `r_int ≈ 0.01`，每批 10–15 条轨迹没有任何内在信号 | `r_ep × err/rms`：predictor 学会常见里程碑后，乘积被压到接近 0 | v4.4：NGU 放大式调制 `α ∈ [1, 5]` + 非回合式内在 GAE |
+| **B36** | v4.0–v4.4 | Tier 1 分割地形关 `cd=36–92%`、`stl` 最高 32%，3 关成功率始终为 0 | Unity 交互接口不考虑可达性；对岸目标也被标成可交互；抛掷站位搜索会返回不可达的点 | v4.5：每次快照做逐厨师 PhysX 泛洪可达性，门控 `p_int/p_wrk/p_thr`，抛掷站位从可达格中选 |
+| **B37** | v4.0–v4.4 | RAW_MOVE 占比 17–24%，大量朝悬崖方向的即时 stall | 兵底动作永远全部合法 | v4.5：导出 `raw_ok` 8 方向安全位，并做 D4 反解映射 |
+| **B38** | v4.4 | 常 stall 的关卡拿到约 2 倍算力 | PLR 按回合采样，而低 `dt` 关卡每回合的步数翻倍 | v4.5：`step_normalize`，采样概率除以回合步数 EMA |
 
 ---
 
