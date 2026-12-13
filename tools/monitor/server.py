@@ -83,33 +83,43 @@ def metrics_chain(latest_path):
     return chain
 
 
+def _read_metrics_by_upd(path):
+    by_upd = {}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except Exception:
+                    continue
+                u = obj.get("update")
+                if u is None:
+                    continue
+                by_upd[int(u)] = s
+    except OSError:
+        pass
+    return by_upd
+
+
 def load_stitched_metrics(latest_path):
     chain = metrics_chain(latest_path)
     if len(chain) == 1:
         with open(latest_path, "rb") as f:
             return f.read()
     by_upd = {}
-    order = []
     for p in chain:
-        try:
-            with open(p, "r", encoding="utf-8", errors="replace") as f:
-                for raw in f:
-                    s = raw.strip()
-                    if not s:
-                        continue
-                    try:
-                        obj = json.loads(s)
-                    except Exception:
-                        continue
-                    u = obj.get("update")
-                    if u is None:
-                        continue
-                    if u not in by_upd:
-                        order.append(u)
-                    by_upd[u] = s
-        except OSError:
+        seg = _read_metrics_by_upd(p)
+        if not seg:
             continue
-    order.sort()
+        first_u = min(seg.keys())
+        # Prune any abandoned future updates from a parent run when branching back from a mid-run ckpt.
+        for u in [k for k in by_upd if k >= first_u]:
+            del by_upd[u]
+        by_upd.update(seg)
+    order = sorted(by_upd.keys())
     return ("\n".join(by_upd[u] for u in order) + "\n").encode("utf-8")
 
 
@@ -128,18 +138,39 @@ def stitched_audits(latest_metrics_path, max_audits=60):
             min_mtime = os.path.getmtime(first_cfg) - 10.0
         except OSError:
             min_mtime = 0.0
+    latest_first_u = None
+    latest_max_u = None
+    if latest_metrics_path and os.path.isfile(latest_metrics_path):
+        latest_seg = _read_metrics_by_upd(latest_metrics_path)
+        if latest_seg:
+            latest_first_u = min(latest_seg.keys())
+            latest_max_u = max(latest_seg.keys())
     logs = sorted(glob.glob(os.path.join(LOG_DIR, "*.log")), key=os.path.getmtime)
     if min_mtime > 0.0:
         logs = [p for p in logs if os.path.getmtime(p) >= min_mtime]
     elif logs:
         logs = [logs[-1]]
     by_upd = {}
-    for lp in logs:
+    last_idx = len(logs) - 1
+    for idx, lp in enumerate(logs):
         try:
-            for a in parse_audits(lp, max_audits=200):
-                by_upd[a["upd"]] = a
+            auds = parse_audits(lp, max_audits=200)
         except OSError:
             continue
+        if not auds:
+            continue
+        if idx < last_idx and latest_first_u is not None:
+            auds = [a for a in auds if a["upd"] < latest_first_u]
+            if not auds:
+                continue
+        first_au = min(a["upd"] for a in auds)
+        for u in [k for k in by_upd if k >= first_au]:
+            del by_upd[u]
+        for a in auds:
+            by_upd[a["upd"]] = a
+    if latest_max_u is not None:
+        for u in [k for k in by_upd if k > latest_max_u]:
+            del by_upd[u]
     audits = [by_upd[u] for u in sorted(by_upd.keys())][-max_audits:]
     latest_name = os.path.basename(logs[-1]) if logs else None
     return latest_name, audits
