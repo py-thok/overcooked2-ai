@@ -530,7 +530,9 @@ class OC2NativeRealEnv:
                 continue
 
             cur_sc = st_stat.get("scene")
-            if cur_sc == "StartScreen" and (time.time() - last_retry) > 4.0:
+            # C# EnvControl already defers and retries LOADLEVEL automatically while FrontendFlow boots;
+            # retrying at 4s collided with in-flight level loads and double-spawned pl=4 / flow=False scenes!
+            if cur_sc == "StartScreen" and (time.time() - last_retry) > 22.0:
                 last_retry = time.time()
                 try:
                     self._cli.engage()
