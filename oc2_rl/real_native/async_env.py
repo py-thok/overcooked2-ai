@@ -121,6 +121,7 @@ def _async_shard_main(
     init_slots: List[int],
     init_scenes: List[str],
     env_kwargs: Dict[str, Any],
+    global_boot_sem: Any = None,
 ) -> None:
     """OS process hosting `local_n = s1 - s0` COMPLETELY INDEPENDENT Unity env threads (ZERO cross-env barrier!)."""
     nbytes, layout = async_traj_shm_layout(n_slots, T, hidden_dim)
@@ -132,7 +133,7 @@ def _async_shard_main(
     port_pool = DynamicPortPool(port_min=env_kwargs["port_min"], port_max=env_kwargs["port_max"])
     send_lock = threading.Lock()
     stop_evt = threading.Event()
-    boot_sem = threading.Semaphore(2)  # gentle local cold-boot pacing
+    boot_sem = global_boot_sem if global_boot_sem is not None else threading.Semaphore(2)
 
     # Per-local-env response mailboxes (each thread wakes independently as soon as GPU replies!)
     infer_events = [threading.Event() for _ in range(local_n)]
@@ -255,18 +256,32 @@ def _async_shard_main(
         )
         envs[loc_i] = env
 
-        # Staggered cold boot so 32 Unity processes don't stampede disk/Mono at t=0
+        # Global cross-shard paced cold boot: never stampede >12 simultaneous Unity cold boots!
+        acquired = False
         try:
-            with boot_sem:
-                if stop_evt.is_set():
-                    return
-                time.sleep(0.16 * (shard_idx % 8) + 0.14 * loc_i)
-                if stop_evt.is_set():
-                    return
-                obs_pair = env.reset(scene=init_scenes[loc_i])
+            while not stop_evt.is_set():
+                if boot_sem.acquire(timeout=0.5):
+                    acquired = True
+                    break
+            if stop_evt.is_set():
+                return
+            time.sleep(0.08 * (shard_idx % 8) + 0.08 * loc_i)
+            if stop_evt.is_set():
+                return
+            obs_pair = env.reset(scene=init_scenes[loc_i])
         except Exception as e:
             print(f"[AsyncShard {shard_idx} env={g_i}] initial boot failed: {e}", flush=True)
+            try:
+                env.close()
+            except Exception:
+                pass
             return
+        finally:
+            if acquired:
+                try:
+                    boot_sem.release()
+                except Exception:
+                    pass
 
         if env._proc is not None:
             env_rss_mb[loc_i] = _read_rss_mb(env._proc.pid)
@@ -536,8 +551,9 @@ class AsyncNativeV4Pool:
         self._stop_evt = threading.Event()
         self._closed = False
 
-        # Spawn shard processes
+        # Spawn shard processes with a shared cross-shard cold-boot semaphore (max 12 concurrent cold boots)
         ctx = mp.get_context("spawn")
+        self._boot_sem = ctx.Semaphore(12)
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []
@@ -591,6 +607,7 @@ class AsyncNativeV4Pool:
                     list(range(s0, s1)),
                     init_sc_full[s0:s1],
                     env_kw,
+                    self._boot_sem,
                 ),
                 daemon=False,
             )

@@ -474,7 +474,7 @@ class OC2NativeRealEnv:
         st_stat = self._cli.get_status()
         t_boot = time.time()
         from_cold_boot = False
-        while st_stat.get("scene") in ("Boot", "Ident", "", None) and time.time() - t_boot < 28.0:
+        while st_stat.get("scene") in ("Boot", "Ident", "", None) and time.time() - t_boot < 50.0:
             from_cold_boot = True
             time.sleep(0.45)
             st_stat = self._cli.get_status()
@@ -556,6 +556,9 @@ class OC2NativeRealEnv:
                 f"cur={cur_sc} active={round_active} flow={st_stat.get('flow_in_round')} "
                 f"mp={st_stat.get('main_paused')} pl={n_pl} u={n_users} t_el={t_el:.2f} sc={score:.0f} saw={saw_reload}"
             )
+            # Fail fast if scene loaded into broken unengaged state (pl>=4, flow=False, active=False) after 18s
+            if cur_sc == scene and not round_active and not st_stat.get("flow_in_round") and n_pl >= 4 and (time.time() - t0) > 18.0:
+                raise RuntimeError(f"Broken unengaged load of {scene} on port {self.port} ({last_dbg})")
             if saw_reload and cur_sc == scene and round_active and n_pl >= 2 and t_el < 12.0 and score == 0.0:
                 self._cli.set_paused(True)
                 self._cli.set_headless(not self.windowed)
