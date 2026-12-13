@@ -153,6 +153,23 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
         return False
 
 
+def _port_busy(port: int, host: str = "127.0.0.1") -> bool:
+    """True iff `port` is bound in the kernel (catches dead-accept-queue LISTEN zombies in <0.1ms!)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        s.bind((host, int(port)))
+        return False
+    except OSError:
+        return True
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def _read_rss_mb(pid: int) -> float:
     if platform.system() == "Linux":
         try:
@@ -185,7 +202,7 @@ class DynamicPortPool:
                 preferred is not None
                 and self.port_min <= preferred <= self.port_max
                 and preferred not in self._in_use
-                and not _port_open(preferred)
+                and not _port_busy(preferred)
             ):
                 self._in_use.add(preferred)
                 return preferred
@@ -194,7 +211,7 @@ class DynamicPortPool:
             for _ in range(span):
                 p = self._cursor
                 self._cursor = self.port_min + ((self._cursor - self.port_min + 1) % span)
-                if p not in self._in_use and not _port_open(p):
+                if p not in self._in_use and not _port_busy(p):
                     self._in_use.add(p)
                     return p
             raise RuntimeError(f"No free TCP port in [{self.port_min}, {self.port_max}]")
@@ -359,6 +376,7 @@ class OC2NativeRealEnv:
         self._episode_count: int = 0
         self._is_stagger_ep: bool = False
         self._closing: bool = False
+        self._force_rotate_port: bool = False
         self._commit_op: List[int] = [0, 0]
         self._commit_tid: List[int] = [0, 0]
         self._commit_dt: List[float] = [0.0, 0.0]
@@ -370,12 +388,17 @@ class OC2NativeRealEnv:
     def _rotate_port_if_stuck(self) -> None:
         if self._port_pool is None:
             return
-        if _port_open(self.port):
+        forced = self._force_rotate_port
+        self._force_rotate_port = False
+        busy = _port_busy(self.port)
+        if busy or forced:
             old_port = self.port
             new_port = self._port_pool.acquire(preferred=None)
-            print(f"[NativeEnv v4] Port {old_port} stuck/occupied (zombie) -> rotating cleanly to port {new_port}", flush=True)
+            reason = "occupied/zombie" if busy else "boot-failure"
+            print(f"[NativeEnv v4] Port {old_port} stuck ({reason}) -> rotating cleanly to port {new_port}", flush=True)
             self.port = new_port
-            # Keep old_port reserved? Release only if closed, else leave marked in-use so no other slot hits it!
+            if not busy:
+                self._port_pool.release(old_port)
 
     def _spawn_process(self) -> None:
         self.close(release_port=False)
@@ -435,7 +458,7 @@ class OC2NativeRealEnv:
             **popen_kwargs,
         )
         t0 = time.time()
-        while time.time() - t0 < 90.0:
+        while time.time() - t0 < 45.0:
             if _port_open(self.port):
                 break
             if self._proc.poll() is not None:
@@ -485,11 +508,26 @@ class OC2NativeRealEnv:
 
         if st_stat.get("scene") == "StartScreen":
             from_cold_boot = True
-            time.sleep(1.2)
+            time.sleep(0.45)
             self._cli.engage()
-            time.sleep(2.2)
+            t_eng = time.time()
+            while time.time() - t_eng < 2.4:
+                time.sleep(0.25)
+                try:
+                    st_stat = self._cli.get_status()
+                except Exception:
+                    break
+                if int(st_stat.get("user_count", 0)) >= 1 and (time.time() - t_eng) >= 0.70:
+                    break
             self._cli.setup_2p()
-            time.sleep(0.3)
+            t_2p = time.time()
+            while time.time() - t_2p < 0.8:
+                time.sleep(0.15)
+                try:
+                    if int(self._cli.get_status().get("user_count", 0)) >= 2:
+                        break
+                except Exception:
+                    break
             self._current_scene = None
         elif int(st_stat.get("user_count", 0)) < 2:
             self._cli.setup_2p()
@@ -612,6 +650,14 @@ class OC2NativeRealEnv:
                 )
                 if attempt == 6 or self._closing:
                     raise
+                err_s = str(e)
+                if (
+                    "Timeout waiting for OC2StateBridge" in err_s
+                    or "PING failed" in err_s
+                    or "EOF from bridge" in err_s
+                    or "exited early" in err_s
+                ):
+                    self._force_rotate_port = True
                 self.close(release_port=False)
                 self._closing = False
                 time.sleep(0.35 * (attempt + 1))
@@ -878,7 +924,7 @@ class OC2NativeRealEnv:
             except OSError:
                 pass
             time.sleep(0.15)
-        if release_port and self._port_pool is not None and not _port_open(self.port):
+        if release_port and self._port_pool is not None and not _port_busy(self.port):
             self._port_pool.release(self.port)
 
 

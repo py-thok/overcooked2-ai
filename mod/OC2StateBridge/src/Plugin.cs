@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
 using BepInEx;
 using BepInEx.Logging;
@@ -26,6 +27,27 @@ namespace OC2StateBridge
         private Texture2D _recTex;
         private int _recW;
         private int _recH;
+
+        [DllImport("libc", EntryPoint = "_exit")]
+        private static extern void LibcExit(int status);
+
+        /// <summary>
+        /// Instant kernel-level process exit that cannot deadlock inside Mono thread/finalizer teardown
+        /// and works cleanly under Linux Seccomp:2 (where external kill() is blocked).
+        /// </summary>
+        internal static void HardExit(int code)
+        {
+            try
+            {
+                int p = (int)Environment.OSVersion.Platform;
+                if (p == 4 || p == 6 || p == 128)
+                {
+                    LibcExit(code);
+                }
+            }
+            catch { }
+            try { Environment.Exit(code); } catch { }
+        }
 
         private void Awake()
         {
@@ -81,9 +103,9 @@ namespace OC2StateBridge
                     double stallSec = (now - Interlocked.Read(ref _lastMainTickTicks)) / 10000000.0;
                     if (stallSec > _watchdogSec)
                     {
-                        try { Logger.LogError("[OC2Bridge v4] WATCHDOG: Unity main thread stalled " + stallSec.ToString("F1") + "s -> Environment.Exit(0)"); } catch { }
+                        try { Logger.LogError("[OC2Bridge v4] WATCHDOG: Unity main thread stalled " + stallSec.ToString("F1") + "s -> HardExit(0)"); } catch { }
                         try { if (_server != null) _server.Stop(); } catch { }
-                        Environment.Exit(0);
+                        HardExit(0);
                     }
                 }
 
@@ -93,9 +115,9 @@ namespace OC2StateBridge
                     double idleCmdSec = (now - _server.LastCommandTicks) / 10000000.0;
                     if (idleCmdSec > _maxIdleSec)
                     {
-                        try { Logger.LogInfo("[OC2Bridge v4] WATCHDOG: no commands for " + idleCmdSec.ToString("F1") + "s -> Environment.Exit(0)"); } catch { }
+                        try { Logger.LogInfo("[OC2Bridge v4] WATCHDOG: no commands for " + idleCmdSec.ToString("F1") + "s -> HardExit(0)"); } catch { }
                         try { if (_server != null) _server.Stop(); } catch { }
-                        Environment.Exit(0);
+                        HardExit(0);
                     }
                 }
             }
@@ -128,15 +150,15 @@ namespace OC2StateBridge
                 _lastWorkRealTime = Time.realtimeSinceStartup;
             }
 
-            float idleSec = Time.realtimeSinceStartup - _lastWorkRealTime;
+            // Event-driven ~0%-CPU pause wait: blocks up to 100ms (still 450x faster than 45s watchdog)
+            // and wakes in <0.05ms as soon as Python sends the next TCP command!
             if (EnvControl.IsPaused && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
             {
-                if (idleSec > 0.10f) Thread.Sleep(5);
-                else if (idleSec > 0.025f) Thread.Sleep(1);
+                _server.WaitForWork(100);
             }
             else if (!_server.HasClient && !EnvControl.IsStepping && !EnvControl.AutoSkipIntro && !_server.HasPendingWork)
             {
-                Thread.Sleep(15);
+                _server.WaitForWork(100);
             }
         }
 
@@ -148,8 +170,8 @@ namespace OC2StateBridge
             try { Application.Quit(); } catch { }
             Thread t = new Thread(delegate ()
             {
-                Thread.Sleep(200);
-                Environment.Exit(0);
+                Thread.Sleep(150);
+                HardExit(0);
             });
             t.IsBackground = true;
             t.Start();

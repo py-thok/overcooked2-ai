@@ -1472,5 +1472,26 @@ def test_per_scene_confidence_gated_ent_coef():
     assert abs(ec_solved - 0.0048) < 1e-6, f"Consistently solved scene failed to anneal: {ec_solved}"
 
 
+def test_dynamic_port_pool_skips_bound_zombie_port():
+    """DynamicPortPool must detect kernel-bound ports via bind() (even with unaccepted/dead queues) and rotate."""
+    import socket
+    from oc2_rl.real_native.native_env import DynamicPortPool, _port_busy
+
+    # Bind an ephemeral port without calling accept() (simulates a dead-queue zombie LISTEN socket!)
+    zombie = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    zombie.bind(("127.0.0.1", 0))
+    zombie.listen(1)
+    zport = zombie.getsockname()[1]
+    try:
+        assert _port_busy(zport) is True
+        pool = DynamicPortPool(port_min=zport, port_max=zport + 10)
+        got = pool.acquire(preferred=zport)
+        assert got != zport, f"DynamicPortPool handed out bound zombie port {zport}!"
+        assert _port_busy(got) is False
+    finally:
+        zombie.close()
+
+
+
 
 

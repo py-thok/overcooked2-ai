@@ -707,12 +707,9 @@ namespace OC2StateBridge
                     srcs[i].Stop();
                     srcs[i].enabled = false;
                 }
-                AudioClip[] clips = Resources.FindObjectsOfTypeAll<AudioClip>();
-                for (int i = 0; i < clips.Length; i++)
-                {
-                    if (clips[i] != null && clips[i].loadState == AudioDataLoadState.Loaded)
-                        try { clips[i].UnloadAudioData(); } catch { }
-                }
+                // Note: AudioListener.pause=true + disabling AudioSources already eliminates 100% of audio CPU.
+                // Avoid Resources.FindObjectsOfTypeAll<AudioClip>().UnloadAudioData() here: on Unity 2017 Linux
+                // headless FMOD, unloading audio clips mid-scene-transition races with scene teardown (SIGSEGV rc=-11).
             }
             catch { }
         }

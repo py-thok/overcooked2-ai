@@ -44,6 +44,25 @@ namespace OC2StateBridge
 
         private readonly object _actionLock = new object();
         private readonly Queue<string> _pendingActions = new Queue<string>();
+        private readonly AutoResetEvent _workEvent = new AutoResetEvent(false);
+
+        public void WaitForWork(int timeoutMs)
+        {
+            if (!_running || HasPendingWork) return;
+            try { _workEvent.WaitOne(timeoutMs); } catch { }
+        }
+
+        private void EnqueueAction(string cmd)
+        {
+            lock (_actionLock) { _pendingActions.Enqueue(cmd); }
+            try { _workEvent.Set(); } catch { }
+        }
+
+        private void EnqueueSync(SyncRequest req)
+        {
+            lock (_actionLock) { _pendingSync.Enqueue(req); }
+            try { _workEvent.Set(); } catch { }
+        }
 
         public class SyncRequest
         {
@@ -74,6 +93,7 @@ namespace OC2StateBridge
         public void Stop()
         {
             _running = false;
+            try { _workEvent.Set(); } catch { }
             try { if (_listener != null) _listener.Stop(); } catch { }
         }
 
@@ -133,7 +153,8 @@ namespace OC2StateBridge
             }
             catch (Exception e)
             {
-                _log.LogError("[OC2Bridge] failed to bind port " + _port + ": " + e.Message);
+                _log.LogError("[OC2Bridge] failed to bind port " + _port + ": " + e.Message + " -> HardExit(2)");
+                Plugin.HardExit(2);
                 return;
             }
             _log.LogInfo("[OC2Bridge] listening on 127.0.0.1:" + _port);
@@ -205,7 +226,7 @@ namespace OC2StateBridge
                             // Fresh request object per command: a timed-out request can never complete into
                             // (and desynchronize) the reply slot of the following command.
                             SyncRequest req = new SyncRequest { Command = line };
-                            lock (_actionLock) { _pendingSync.Enqueue(req); }
+                            EnqueueSync(req);
                             bool ok = req.Done.WaitOne(15000);
                             string resp = ok ? req.Response : null;
                             if (!ok) req.Abandoned = true;
@@ -213,23 +234,23 @@ namespace OC2StateBridge
                         }
                         else if (line.StartsWith("PAUSE ") || line.StartsWith("HEADLESS ") || line.StartsWith("CONFIG "))
                         {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
+                            EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line.StartsWith("ACTION "))
                         {
-                            lock (_actionLock) { _pendingActions.Enqueue(line.Substring(7)); }
+                            EnqueueAction(line.Substring(7));
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line == "RESET" || line == "ENGAGE" || line == "SETUP_2P")
                         {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
+                            EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line.StartsWith("TIMESCALE ") || line.StartsWith("LOADLEVEL ")
                                  || line.StartsWith("SETPOS ") || line.StartsWith("MODE "))
                         {
-                            lock (_actionLock) { _pendingActions.Enqueue("@" + line); }
+                            EnqueueAction("@" + line);
                             WriteLineFast(stream, enc, "OK", ref txBuf);
                         }
                         else if (line == "PING")
@@ -248,8 +269,16 @@ namespace OC2StateBridge
                         }
                         else if (line == "QUIT")
                         {
-                            lock (_actionLock) { _pendingActions.Enqueue("@QUIT"); }
+                            EnqueueAction("@QUIT");
                             WriteLineFast(stream, enc, "OK", ref txBuf);
+                            // Hard-exit safety net in case Unity's main thread is deadlocked during QUIT!
+                            Thread qt = new Thread(delegate ()
+                            {
+                                Thread.Sleep(450);
+                                Plugin.HardExit(0);
+                            });
+                            qt.IsBackground = true;
+                            qt.Start();
                             break;
                         }
                         else
