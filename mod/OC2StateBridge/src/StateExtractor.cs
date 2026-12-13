@@ -73,6 +73,7 @@ namespace OC2StateBridge
             public bool IsFlammable;
             public bool AcceptsPlayer;
             public bool AcceptsItem;
+            public bool IsDyn;
         }
         private struct CachedPlatformInfo
         {
@@ -84,6 +85,7 @@ namespace OC2StateBridge
             public float InitRotY;
         }
         private static readonly System.Collections.Generic.List<CachedStationInfo> _v4Stations = new System.Collections.Generic.List<CachedStationInfo>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationInitPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
         private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
         private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
@@ -98,6 +100,7 @@ namespace OC2StateBridge
         private static readonly Collider[] _overlapCols = new Collider[16];
         private static int _cachedLandscapeMask = ~0;
         private static int _cachedObstacleMask = ~0;
+        private static int _cachedThrowObstacleMask = ~0;
         private static int _cachedHazardMask = 0;
         private static string _cachedMaskScene = "";
         // Lowest walkable reference height of the current scene (min station y), refreshed with the station cache.
@@ -121,11 +124,14 @@ namespace OC2StateBridge
         // the executor stalled, the stall-cooldown masked them, and 60-92% of Tier-1 steps ran
         // under cooldown masks. Now INTERACT/WORK require a reachable stand cell next to the
         // target and THROW_AT requires a reachable stand cell 1.2-4.4m away.
+        // v4.6 physical reachability bounds (aligned with Overcooked! 2 native physics):
+        //   - REACH_INTERACT_R = 1.95f: GetFacingGridOccupant allows 1.64m docked-shuttle interaction (s_balloon_2_2) + 0.6m cell quantization (hypot(0.6,1.8)=1.90m, still < 2.4m across any 1.2m counter/chasm)
+        //   - REACH_THROW_MAX  = 7.60f: real throw parabola (v=18m/s, 12 deg) lands at ~6.8m counter / ~7.4m floor (s_rapids_2_1)
         private const float REACH_CELL = 0.6f;
         private const int REACH_MAX_CELLS = 3000;
-        private const float REACH_INTERACT_R = 1.45f;
+        private const float REACH_INTERACT_R = 1.95f;
         private const float REACH_THROW_MIN = 1.2f;
-        private const float REACH_THROW_MAX = 4.4f;
+        private const float REACH_THROW_MAX = 7.6f;
         private static bool _reachValid = false;
         private static readonly System.Collections.Generic.Dictionary<long, float>[] _reachCells =
             new System.Collections.Generic.Dictionary<long, float>[2]
@@ -136,6 +142,8 @@ namespace OC2StateBridge
         private static readonly int[] _reachAlias = new int[2] { 0, 1 };
         private static readonly System.Collections.Generic.Queue<long> _reachQ = new System.Collections.Generic.Queue<long>(1024);
         private static readonly System.Collections.Generic.Dictionary<long, float> _probeCache = new System.Collections.Generic.Dictionary<long, float>(4096);
+        private static readonly System.Collections.Generic.Dictionary<long, long> _reachParent = new System.Collections.Generic.Dictionary<long, long>(1024);
+        private static readonly System.Collections.Generic.List<Vector3> _reachPathTmp = new System.Collections.Generic.List<Vector3>(128);
         public static int LastReachCells0;
         public static int LastReachCells1;
         public static float LastReachMs;
@@ -195,9 +203,24 @@ namespace OC2StateBridge
         private static bool CellsNear(System.Collections.Generic.Dictionary<long, float> cells, Vector3 p, float rMin, float rMax, float maxDy)
         {
             int r = Mathf.CeilToInt(rMax / REACH_CELL);
+            float rMin2 = rMin * rMin, rMax2 = rMax * rMax;
+            int boxArea = (2 * r + 1) * (2 * r + 1);
+            if (boxArea > cells.Count)
+            {
+                foreach (var kv in cells)
+                {
+                    if (Mathf.Abs(kv.Value - p.y) > maxDy) continue;
+                    int cgx = (int)((kv.Key >> 32) - 1000000);
+                    int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                    float ex = cgx * REACH_CELL - p.x;
+                    float ez = cgz * REACH_CELL - p.z;
+                    float d2 = ex * ex + ez * ez;
+                    if (d2 >= rMin2 && d2 <= rMax2) return true;
+                }
+                return false;
+            }
             int gx = Mathf.RoundToInt(p.x / REACH_CELL);
             int gz = Mathf.RoundToInt(p.z / REACH_CELL);
-            float rMin2 = rMin * rMin, rMax2 = rMax * rMax;
             for (int dx = -r; dx <= r; dx++)
             {
                 for (int dz = -r; dz <= r; dz++)
@@ -281,8 +304,9 @@ namespace OC2StateBridge
         }
 
         /// <summary>
-        /// Best throw stand point for chef `ci` among its reachable cells (last snapshot): 1.3-4.3m from the target,
-        /// clear throw line of sight, closest to the chef. Used by SkillExecutor THROW_AT navigation.
+        /// Best throw stand point for chef `ci` among its reachable cells (last snapshot): 1.3-7.5m from the target,
+        /// clear throw line of sight, strongly preferring bank cells within reliable parabola landing range (<=5.8m).
+        /// Used by SkillExecutor THROW_AT navigation.
         /// </summary>
         public static bool TryFindThrowStand(int ci, Vector3 chefPos, Vector3 tgt, out Vector3 stand)
         {
@@ -290,28 +314,26 @@ namespace OC2StateBridge
             if (ci < 0 || ci > 1) return false;
             System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
             if (cells.Count == 0) return false;
-            int lm, om;
-            GetPhysicsMasks(out lm, out om);
-            int r = Mathf.CeilToInt(4.3f / REACH_CELL);
-            int gx = Mathf.RoundToInt(tgt.x / REACH_CELL);
-            int gz = Mathf.RoundToInt(tgt.z / REACH_CELL);
+            int tom = GetThrowObstacleMask();
             System.Collections.Generic.List<KeyValuePairF> cands = new System.Collections.Generic.List<KeyValuePairF>(64);
-            for (int dx = -r; dx <= r; dx++)
+            foreach (var kv in cells)
             {
-                for (int dz = -r; dz <= r; dz++)
-                {
-                    float fy;
-                    if (!cells.TryGetValue(ReachKey(gx + dx, gz + dz), out fy)) continue;
-                    Vector3 c = new Vector3((gx + dx) * REACH_CELL, fy, (gz + dz) * REACH_CELL);
-                    float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
-                    if (dT < 1.3f || dT > 4.3f || Mathf.Abs(fy - tgt.y) > 1.2f) continue;
-                    float cost = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude + 0.25f * Mathf.Abs(dT - 2.5f);
-                    cands.Add(new KeyValuePairF(cost, c));
-                }
+                float fy = kv.Value;
+                if (Mathf.Abs(fy - tgt.y) > 1.2f) continue;
+                int cgx = (int)((kv.Key >> 32) - 1000000);
+                int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                Vector3 c = new Vector3(cgx * REACH_CELL, fy, cgz * REACH_CELL);
+                float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
+                if (dT < 1.3f || dT > REACH_THROW_MAX) continue;
+                float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
+                // Prefer reliable landing distance (<=5.8m) so cross-river chefs walk to the bank before throwing!
+                float rangePen = (dT > 5.8f) ? (1.0f + 1.8f * (dT - 5.8f)) : (0.25f * Mathf.Abs(dT - 3.0f));
+                float cost = 0.55f * dChef + rangePen;
+                cands.Add(new KeyValuePairF(cost, c));
             }
             if (cands.Count == 0) return false;
             cands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
-            int nCheck = Mathf.Min(cands.Count, 8);
+            int nCheck = Mathf.Min(cands.Count, 12);
             for (int i = 0; i < nCheck; i++)
             {
                 Vector3 c = cands[i].Pos;
@@ -319,7 +341,7 @@ namespace OC2StateBridge
                 Vector3 b = new Vector3(tgt.x, tgt.y + 1.45f, tgt.z);
                 Vector3 dvec = b - a;
                 float dist = dvec.magnitude;
-                if (dist < 0.9f || !Physics.Raycast(a, dvec / dist, Mathf.Max(dist - 0.85f, 0.01f), om, QueryTriggerInteraction.Ignore))
+                if (dist < 0.9f || !Physics.Raycast(a, dvec / dist, Mathf.Max(dist - 0.85f, 0.01f), tom, QueryTriggerInteraction.Ignore))
                 {
                     stand = c;
                     return true;
@@ -327,6 +349,122 @@ namespace OC2StateBridge
             }
             stand = cands[0].Pos;
             return true;
+        }
+
+        /// <summary>
+        /// Zero-PhysX global BFS fallback over the last snapshot's `_reachCells` graph for long detours
+        /// (e.g. s_balloon_1_5's 9.6m central counter bar that exceeds SkillExecutor's local 15x15 A* window).
+        /// </summary>
+        public static bool TryPlanReachPath(int ci, Vector3 startPos, Vector3 goalPos, bool walkOntoGoal, Vector3[] outWaypoints, out int outCount)
+        {
+            outCount = 0;
+            if (ci < 0 || ci > 1 || outWaypoints == null || outWaypoints.Length == 0) return false;
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            if (cells.Count == 0) return false;
+
+            long startKey = ReachKey(Mathf.RoundToInt(startPos.x / REACH_CELL), Mathf.RoundToInt(startPos.z / REACH_CELL));
+            if (!cells.ContainsKey(startKey))
+            {
+                float bestS = 1e9f;
+                bool foundS = false;
+                foreach (var kv in cells)
+                {
+                    if (Mathf.Abs(kv.Value - startPos.y) > 1.2f) continue;
+                    int cgx = (int)((kv.Key >> 32) - 1000000);
+                    int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                    float d2 = (cgx * REACH_CELL - startPos.x) * (cgx * REACH_CELL - startPos.x)
+                             + (cgz * REACH_CELL - startPos.z) * (cgz * REACH_CELL - startPos.z);
+                    if (d2 < bestS) { bestS = d2; startKey = kv.Key; foundS = true; }
+                }
+                if (!foundS || bestS > 2.25f) return false;
+            }
+
+            _reachParent.Clear();
+            _reachQ.Clear();
+            _reachParent[startKey] = -1L;
+            _reachQ.Enqueue(startKey);
+
+            float tightR = walkOntoGoal ? 0.70f : 1.35f;
+            float maxR = walkOntoGoal ? 1.15f : REACH_INTERACT_R;
+            long bestGoal = -1L;
+            float bestGoalDist = 1e9f;
+            bool foundTight = false;
+
+            while (_reachQ.Count > 0)
+            {
+                long k = _reachQ.Dequeue();
+                int gx = (int)((k >> 32) - 1000000);
+                int gz = (int)((k & 0xFFFFFFFFL) - 1000000);
+                float cy = cells[k];
+                float wx = gx * REACH_CELL;
+                float wz = gz * REACH_CELL;
+                float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
+                if (Mathf.Abs(cy - goalPos.y) <= 1.3f && dG <= maxR)
+                {
+                    if (dG <= tightR)
+                    {
+                        bestGoal = k;
+                        foundTight = true;
+                        break; // BFS guarantees shortest hop count to first tight goal cell!
+                    }
+                    if (!foundTight && dG < bestGoalDist)
+                    {
+                        bestGoalDist = dG;
+                        bestGoal = k;
+                    }
+                }
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = gx + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                    int nz = gz + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                    long nk = ReachKey(nx, nz);
+                    float nfy;
+                    if (_reachParent.ContainsKey(nk) || !cells.TryGetValue(nk, out nfy)) continue;
+                    if (Mathf.Abs(nfy - cy) > 0.65f) continue;
+                    _reachParent[nk] = k;
+                    _reachQ.Enqueue(nk);
+                }
+            }
+
+            if (bestGoal == -1L || bestGoal == startKey) return false;
+
+            _reachPathTmp.Clear();
+            long trace = bestGoal;
+            int guard = 0;
+            while (trace != -1L && trace != startKey && guard++ < 512)
+            {
+                int tx = (int)((trace >> 32) - 1000000);
+                int tz = (int)((trace & 0xFFFFFFFFL) - 1000000);
+                float ty = cells[trace];
+                _reachPathTmp.Add(new Vector3(tx * REACH_CELL, ty, tz * REACH_CELL));
+                long par;
+                if (!_reachParent.TryGetValue(trace, out par)) break;
+                trace = par;
+            }
+            if (_reachPathTmp.Count == 0) return false;
+            _reachPathTmp.Reverse();
+
+            // Downsample stride if path > outWaypoints.Length (32 waypoints @ 1.2m covers 38m+)
+            int stride = (_reachPathTmp.Count > outWaypoints.Length)
+                ? ((_reachPathTmp.Count + outWaypoints.Length - 1) / outWaypoints.Length)
+                : 1;
+            int nOut = 0;
+            for (int i = stride - 1; i < _reachPathTmp.Count && nOut < outWaypoints.Length; i += stride)
+            {
+                outWaypoints[nOut++] = _reachPathTmp[i];
+            }
+            if (nOut > 0 && nOut < outWaypoints.Length)
+            {
+                Vector3 lastPt = _reachPathTmp[_reachPathTmp.Count - 1];
+                if ((outWaypoints[nOut - 1] - lastPt).sqrMagnitude > 0.01f)
+                    outWaypoints[nOut++] = lastPt;
+            }
+            else if (nOut == outWaypoints.Length)
+            {
+                outWaypoints[nOut - 1] = _reachPathTmp[_reachPathTmp.Count - 1];
+            }
+            outCount = nOut;
+            return nOut > 0;
         }
 
         private struct KeyValuePairF
@@ -365,6 +503,7 @@ namespace OC2StateBridge
             _nextSinkScan = 0f;
             _nextItemScan = 0f;
             _v4Stations.Clear();
+            _v4StationInitPos.Clear();
             _v4Platforms.Clear();
             _itemHostIdx.Clear();
             _objById.Clear();
@@ -580,6 +719,28 @@ namespace OC2StateBridge
                 ComputeReachability();
                 LastReachMs = (Time.realtimeSinceStartup - tR0) * 1000f;
             }
+            // v4.6 teammate throw legality: chef `ci` holding a throwable item can THROW_AT teammate `1-ci`
+            // when teammate is throw-reachable (1.2-7.6m), not incapacitated, and either empty-handed (catch)
+            // or on a separate island (_reachAlias[1] != 0, lands at teammate's feet across the gap).
+            int mateThr0 = 0, mateThr1 = 0;
+            if (roundActive && _players != null && _players.Length >= 2)
+            {
+                bool separateIslands = (_reachAlias[1] != 0);
+                for (int ci = 0; ci < 2; ci++)
+                {
+                    int mate = 1 - ci;
+                    GameObject mgo = _players[mate];
+                    if (mgo != null && _chefHeldObjs[ci] != null && _chefCanThrow[ci]
+                        && !IsChefIncapacitated(mgo)
+                        && (_chefHeldObjs[mate] == null || separateIslands)
+                        && IsThrowReachableFor(ci, mgo.transform.position))
+                    {
+                        if (ci == 0) mateThr0 = 1;
+                        else mateThr1 = 1;
+                    }
+                }
+            }
+            w.Key("mate_thr"); w.BeginArray(); w.Value(mateThr0); w.Value(mateThr1); w.EndArray();
             w.Key("reach_dbg"); w.BeginArray(); w.Value(LastReachCells0); w.Value(LastReachCells1); w.Value(_reachAlias[1]); w.Value(Mathf.Round(LastReachMs * 100f) / 100f); w.EndArray();
             WriteCookers(w, sceneChanged);
             WriteMixers(w, sceneChanged);
@@ -617,6 +778,7 @@ namespace OC2StateBridge
             _colTravCache.Clear();
             _cachedLandscapeMask = ~0;
             _cachedObstacleMask = ~0;
+            _cachedThrowObstacleMask = ~0;
             _cachedHazardMask = 0;
             try
             {
@@ -627,6 +789,7 @@ namespace OC2StateBridge
                 }
             }
             catch { }
+            int playerLayer = -1;
             if (_players != null && _players.Length > 0 && _players[0] != null)
             {
                 GroundCast gc = _players[0].GetComponent<GroundCast>();
@@ -635,7 +798,7 @@ namespace OC2StateBridge
                     object lm = GetField(gc, "m_landscapeMask");
                     if (lm is LayerMask) _cachedLandscapeMask = ((LayerMask)lm).value;
                 }
-                int playerLayer = _players[0].layer;
+                playerLayer = _players[0].layer;
                 int mask = 0;
                 for (int l = 0; l < 32; l++)
                 {
@@ -644,6 +807,21 @@ namespace OC2StateBridge
                 }
                 if (mask != 0) _cachedObstacleMask = mask;
             }
+            // v4.6 Throw LOS obstacle mask from Unity's own collision matrix for Layer "Attachments" (Layer 14):
+            // ignores player-only invisible raft/chasm/table containment walls (TableBlock, Water, PlateStationBlock, etc.)
+            // that thrown items fly right over, while blocking on real solid walls (Walls, Default, Ground).
+            int attachLayer = LayerMask.NameToLayer("Attachments");
+            int heldLayer = LayerMask.NameToLayer("HeldAttachments");
+            int tmask = 0;
+            if (attachLayer >= 0)
+            {
+                for (int l = 0; l < 32; l++)
+                {
+                    if (l == attachLayer || l == heldLayer || l == playerLayer) continue;
+                    if (!Physics.GetIgnoreLayerCollision(attachLayer, l)) tmask |= (1 << l);
+                }
+            }
+            _cachedThrowObstacleMask = (tmask != 0) ? tmask : _cachedObstacleMask;
         }
 
         private static byte GetColliderRole(Collider col, out Travelator trav)
@@ -694,6 +872,12 @@ namespace OC2StateBridge
             obstacleMask = _cachedObstacleMask;
         }
 
+        public static int GetThrowObstacleMask()
+        {
+            EnsurePhysicsMasks(SceneManager.GetActiveScene().name);
+            return _cachedThrowObstacleMask;
+        }
+
         /// <summary>Zero-GC, cached-role single-cell physical probe used by both Ego Grid & SkillExecutor local A*.</summary>
         public static byte ProbeCellFast(Vector3 cellXZ, float refY, int landscapeMask, int obstacleMask,
             out float floorY, out Vector2 travVel)
@@ -702,7 +886,7 @@ namespace OC2StateBridge
             floorY = refY;
             travVel = Vector2.zero;
             Vector3 origin = new Vector3(cellXZ.x, refY + 1.35f, cellXZ.z);
-            int nHits = Physics.SphereCastNonAlloc(origin, 0.16f, Vector3.down, _rayHits, 2.7f, landscapeMask, QueryTriggerInteraction.Ignore);
+            int nHits = Physics.SphereCastNonAlloc(origin, 0.24f, Vector3.down, _rayHits, 2.7f, landscapeMask, QueryTriggerInteraction.Ignore);
             bool foundFloor = false;
             float bestDiff = 999f;
             Collider floorCol = null;
@@ -794,18 +978,12 @@ namespace OC2StateBridge
             return flags;
         }
 
-        /// <summary>
-        /// Zero-GC, zero-radius exact cliff/chasm check (immune to 0.16m SphereCast edge overhang
-        /// AND immune to 0.28m counter-corner false-positive guarding!).
-        /// Returns true iff `pt` is an open chasm or RespawnCollider hazard with no solid floor
-        /// and no tight (<=0.08m) physical wall/counter barrier right at `pt`.
-        /// </summary>
-        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
+        private static bool HasExactFloorPoint(Vector3 pt, float refY, int landscapeMask, out float fy)
         {
             Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
             int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.25f, landscapeMask, QueryTriggerInteraction.Ignore);
-            bool hasExactFloor = false;
-            float fy = refY;
+            bool hasFloor = false;
+            fy = refY;
             float bestDiff = 999f;
             for (int i = 0; i < nHits; i++)
             {
@@ -820,9 +998,59 @@ namespace OC2StateBridge
                 {
                     bestDiff = dy;
                     fy = h.point.y;
-                    hasExactFloor = true;
+                    hasFloor = true;
                 }
             }
+            return hasFloor;
+        }
+
+        private static bool IsBridgedNarrowSeam(Vector3 pt, float refY, int landscapeMask)
+        {
+            // Scan both X and Z axes with 4 asymmetric steps {0.18, 0.36, 0.54, 0.72}m on each side.
+            // Max bridged gap <= 0.90m (< 1.20m minimum 1-tile chasm); requires coplanar solid floor on BOTH sides.
+            for (int axis = 0; axis < 2; axis++)
+            {
+                float dNeg = -1f, fyNeg = 0f;
+                for (int s = 1; s <= 4; s++)
+                {
+                    float d = s * 0.18f;
+                    Vector3 q = (axis == 0) ? new Vector3(pt.x - d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z - d);
+                    float fy;
+                    if (HasExactFloorPoint(q, refY, landscapeMask, out fy))
+                    {
+                        dNeg = d;
+                        fyNeg = fy;
+                        break;
+                    }
+                }
+                if (dNeg < 0f) continue;
+
+                float maxPos = 0.90f - dNeg + 0.01f;
+                for (int s = 1; s <= 4; s++)
+                {
+                    float d = s * 0.18f;
+                    if (d > maxPos) break;
+                    Vector3 q = (axis == 0) ? new Vector3(pt.x + d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z + d);
+                    float fy;
+                    if (HasExactFloorPoint(q, refY, landscapeMask, out fy) && Mathf.Abs(fyNeg - fy) <= 0.65f)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-GC exact cliff/chasm check with narrow-seam tolerance (v4.6).
+        /// Preserves 0.00m sharp cliff detection on true ledges (no SphereCast overhang), while recognizing
+        /// narrow coplanar collider seams (<=0.35m each side, < chef 0.80m capsule diameter) between docked
+        /// platforms (e.g. s_balloon_1_5 at x~15.8) so they never become invisible walls!
+        /// </summary>
+        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
+        {
+            float fy;
+            bool hasExactFloor = HasExactFloorPoint(pt, refY, landscapeMask, out fy);
 
             float baseY = hasExactFloor ? fy : refY;
             if (_cachedHazardMask != 0)
@@ -838,6 +1066,14 @@ namespace OC2StateBridge
             }
 
             if (hasExactFloor) return false;
+
+            // v4.6 Asymmetric bracketed narrow-seam check: handles both off-center probe points inside a seam
+            // AND gently swaying docked platforms (e.g. s_balloon_1_5 at x~15.6). Finds nearest exact solid floor
+            // on BOTH opposite sides (axis X or Z) within {0.18, 0.36, 0.54, 0.72}m; bridged ONLY if BOTH sides
+            // have coplanar floor (|fyA - fyB| <= 0.65f) with total span dN + dP <= 0.90f (< 1.20m minimum 1-tile
+            // chasm in Overcooked! 2). Real cliff edges lack floor on the chasm side (>= 1.20m), so 0% false positives.
+            if (IsBridgedNarrowSeam(pt, refY, landscapeMask))
+                return false;
 
             // No floor underneath: safe ONLY if a solid barrier (wall/counter) tightly occupies `pt` itself (<=0.08m)!
             int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.08f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
@@ -1247,7 +1483,11 @@ namespace OC2StateBridge
             _v4StationScene = curScene;
             _nextV4StationScan = Time.realtimeSinceStartup + 2.0f;
             _v4Stations.Clear();
-            if (newScene) _v4Platforms.Clear();
+            if (newScene)
+            {
+                _v4StationInitPos.Clear();
+                _v4Platforms.Clear();
+            }
 
             System.Collections.Generic.HashSet<int> dryingIds = new System.Collections.Generic.HashSet<int>();
             try
@@ -1460,12 +1700,30 @@ namespace OC2StateBridge
             catch { }
 
             // Lowest station height = lowest kitchen floor reference (multi-floor levels like s_wizard_school_3_4 span ~2m).
+            // Also tag stations mounted on secondary/moving GridManagers or Animators/PilotMovement (`IsDyn`) and cache InitPos.
+            bool multiGrid = (GridManager.GetActiveCount() > 1);
             float minY = float.PositiveInfinity;
             for (int i = 0; i < _v4Stations.Count; i++)
             {
-                if (_v4Stations[i].Go == null) continue;
-                float sy = _v4Stations[i].Go.transform.position.y;
-                if (sy < minY) minY = sy;
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null) continue;
+                Vector3 sp = st.Go.transform.position;
+                if (sp.y < minY) minY = sp.y;
+                if (!_v4StationInitPos.ContainsKey(st.Id)) _v4StationInitPos[st.Id] = sp;
+                bool isDyn = false;
+                try
+                {
+                    if (multiGrid)
+                    {
+                        GridManager gm = st.Go.GetComponentInParent<GridManager>();
+                        if (gm != null && !string.Equals(gm.gameObject.name, "GridManager", StringComparison.Ordinal))
+                            isDyn = true;
+                    }
+                    if (!isDyn && st.Go.GetComponentInParent<PilotMovement>() != null) isDyn = true;
+                }
+                catch { }
+                st.IsDyn = isDyn;
+                _v4Stations[i] = st;
             }
             if (!float.IsInfinity(minY))
             {
@@ -1526,6 +1784,14 @@ namespace OC2StateBridge
             }
 
             _objById.Clear();
+            if (_players != null)
+            {
+                for (int i = 0; i < _players.Length; i++)
+                {
+                    if (_players[i] != null)
+                        _objById[_players[i].GetInstanceID()] = _players[i];
+                }
+            }
             if (_items != null)
             {
                 for (int i = 0; i < _items.Length; i++)
@@ -1565,6 +1831,14 @@ namespace OC2StateBridge
                 w.Key("p_int"); w.Value(pInt);
                 w.Key("p_wrk"); w.Value(pWrk);
                 w.Key("p_thr"); w.Value(pThr);
+                bool dynNow = st.IsDyn;
+                if (!dynNow)
+                {
+                    Vector3 ipos;
+                    if (_v4StationInitPos.TryGetValue(st.Id, out ipos) && (pos - ipos).sqrMagnitude > 0.04f)
+                        dynNow = true;
+                }
+                if (dynNow) { w.Key("is_dyn"); w.Value(true); }
                 if (st.AttachStation != null) { w.Key("has_attach"); w.Value(true); }
                 if (!string.IsNullOrEmpty(st.Spawns)) { w.Key("spawns"); w.Value(st.Spawns); }
                 if (st.Choppable) { w.Key("choppable"); w.Value(true); }
@@ -1775,6 +2049,7 @@ namespace OC2StateBridge
                 if (go == null) continue;
                 w.BeginObject();
                 w.Key("i"); w.Value(i);
+                w.Key("id"); w.Value(go.GetInstanceID());
                 w.Key("name"); w.Value(go.name);
 
                 Vector3 pos = go.transform.position;

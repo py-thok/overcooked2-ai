@@ -1,9 +1,9 @@
 # 04 — 全 44 关机制覆盖、架构不变量与发版门禁
 
-> **当前门禁基准**：v4.4（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
-> **更新日期**：2026-12-12
+> **当前门禁基准**：v4.6（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
+> **更新日期**：2026-12-13
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)
-> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B27`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
+> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B42`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
 
 ---
 
@@ -21,7 +21,7 @@
 | **6** | **两阶段复合厨具（`Mixer → Oven/Steamer/Pan`）** | `s_balloon_6_4`, `s_space_6_2`, `s_sushi_5_1`, `s_wizard_school_3_4`, `s_city_h1~h8`（12 关） | `utensil_mixer_01` 同时具备 `mix_time` 与 `cook_time` | `StateExtractor` 精确区分 `mixing_station` 与各 `CookingStation` 类型，严格比对 `m_stationType == GetRequiredStationType()`；订单 Token `[44..51]` 用负号无损编码两阶段工序；`curiosity[33..34]` 分别按 `0.25` 步长量化并封顶 `1.0` |
 | **7** | **动态地震裂地形关** | `s_dynamic_Stage_01/02/03`（3 关） | 回合中途街道裂开、台面移动、`02` 含 5 个 `GridManager` | 零静态网格架构：实时 `9×9 ego_grid` + 动态 `stations[]` + 零半径悬崖探针，原生无补丁兼容 |
 | **8** | **传送带自动刷料机（`auto_spawners`）** | `s_sushi_4_1`, `s_sushi_5_1`, `s_city_h8`（3 关） | `h8` 无传统料箱，5 个 `TriggerAttachedSpawn` 在传送带刷料 | 所有活体生料作为 Tier 2 动态物品优先装入（不受 Tier 3 空传送带裁剪影响），完整可见、可抓取 |
-| **9** | **薄墙阻断 & 多高度层** | `s_space_6_5_GTG`（12 处薄墙）, `s_city_h3`（8 处）, `s_wizard_school_3_4`（5 处）等（8 关） | 高低台与窄栏杆挡人但可隔空抛 | `ProbeCellFast` 按真实 PhysX 障碍物探测 + `dy` 高度通道；`HasClearThrowLOS` 按 `1.45m` 抛物线射线越过低台面与栏杆；Python 全程使用 `_dist3 = hypot(dx, dz) + 3|dy|` 避免跨楼层误排序 |
+| **9** | **薄墙阻断 & 多高度层** | `s_space_6_5_GTG`（12 处薄墙）, `s_city_h3`（8 处）, `s_wizard_school_3_4`（5 处）等（8 关） | 高低台与窄栏杆挡人但可隔空抛 | `ProbeCellFast`（半径 `0.24m`，v4.6）按真实 PhysX 障碍物探测 + `dy` 高度通道；`HasClearThrowLOS` 使用 Unity `Attachments` 层遮挡掩码（越过低台面与栏杆，忽略只挡玩家的隐形围栏）；Python 全程使用 `_dist3 = hypot(dx, dz) + 3|dy|` 避免跨楼层误排序 |
 | **10** | **出餐口对齐、火灾与洗碗闭环** | 全部 44 关（37 关含洗碗，全 44 关可着火） | 2 格宽出餐口斜向接近易误放；失控火场可达 20+ 火点 | `ClientPlateStation` 禁用 `fallbackClose` 且持物严格匹配原生 `m_iHandlePlacement`；火点 Token 限流 `MAX_FIRES = 8` 且由 Tier-0 `fire` 独占 `OP_WORK` 灭火（燃烧站/物品掩码全禁）；脏盘入水槽才触发 `curiosity[40]`，火势不计好奇心 |
 
 ---
@@ -74,10 +74,13 @@
     - 执行器报 `stalled` 的目标进入冷却掩码（3s 或移动 3m 后解除；INTERACT/WORK 共用可达性，THROW 单独计）。
     - A\* 避让队友失败时必须不避让重规划一次。
 19. **同步指令一问一答**：每条同步指令使用独立的 `SyncRequest`；超时请求标记 `Abandoned`，不得执行；客户端不得把错误回复当作状态解析。
-20. **物理可达性是合法性的一部分（v4.5）**：
-    - `p_int / p_wrk` 要求目标 1.45m 内有该厨师可达的站位格；`p_thr` 要求目标 1.2–4.4m 内有可达站位格。可达性由 C# 每次快照对 PhysX 地面做泛洪填充得出（跟随玩家传送门）。
+20. **物理可达性是合法性的一部分（v4.5，v4.6 校准）**：
+    - `p_int / p_wrk` 要求目标 **1.95m** 内有该厨师可达的站位格（执行器近场闭环 `1.85m`）；`p_thr` 要求目标 **1.2–7.6m** 内有可达站位格，并优先 `≤ 5.8m` 的可靠落点。可达性由 C# 每次快照对 PhysX 地面做泛洪填充得出（跟随玩家传送门）。
+    - **单一真值源（v4.6）**：可达性探针（`ProbeCellFast`，半径 `0.24m`）与防坠崖探针（`IsPointOpenChasm`，零半径 + 窄缝桥接）必须对同一块地板给出一致结论；窄缝判据为"双侧共面、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m`"。
+    - 本地 `15×15` A\* 失败时允许回退到 `TryPlanReachPath` 全局 BFS（长吧台 / U 形房间，最长 32 个路径点）。
     - `RAW_MOVE` 按 C# 导出的 `raw_ok` 8 方向安全位做掩码，并做 D4 反解映射；操盘时不屏蔽，WAIT 永远合法。
     - stall 冷却只作为残余兜底（处理移动中的目标、队友碰撞），不得承担主要的合法性判定。
+21. **执行器与掩码同源（v4.6）**：`mask(a) = true` 必须蕴含执行器在有限时间内成功；若执行器判定不可达，必须立即返回 `invalid`，而不是先跑 `0.42s` 再报 `stalled`。任何"掩码放行但执行器 stall"的组合都视为回归缺陷，必须由真机回放测试拦截，不得靠调常数掩盖。
 
 ---
 
@@ -87,20 +90,23 @@
 
 ### Gate A：离线全 44 关单元回归门禁（`python -m pytest oc2_rl/tests -q`）
 
-当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，20 项测试）覆盖全部核心不变量：
+当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，25 项测试）覆盖全部核心不变量：
 
 1. **D4 精确等变与全 44 关零冲突/零截断**：验证 8 种 D4 变换向量与 `ego_grid`（含传送带速度）精确等变；遍历 `data/levels/*` 全 44 关断言 0 食材槽碰撞、0 核心功能站截断、`entity_mask.sum() <= 96`、空台面与空传送带严格受限。
 2. **精确物理掩码审计**：验证 25 火点限流至 `MAX_FIRES = 8` 且 Tier-0 火焰独占 `OP_WORK`；验证 C# `p_int / p_wrk / p_thr` 直通；验证空盘不可上菜/不可丢垃圾桶、空灶拒收非厨具、地板鱼不触发切菜、已装料 `PreparationContainer` 不可抛掷、脏盘堆不置位 `g[30]`、操盘模式仅保留 1 退出控制台 + 9 兜底、3D 跨楼层排序、承诺目标 `pinned_id` 防驱逐与远端空台面 `throw_only`。
 3. **好奇心反作弊与零回访 NGU**：验证坐标/得分/倒计时/新订单/拿放物品/灭火器/生料乱丢/操盘微抖/火势蔓延/过煮 `100%→195%`/烧焦锅均产生精确 `0` 变化；验证生面团正常计切菜、半熟倒锅产生 `0` 变化而未加热死锅严格为 `0`、回盘口脏盘为 `0` 而装入水槽触发 `[40]`、平台 `1.0m+` 位移严格 D4 不变；验证 `EpisodicNoveltyTracker` 在 `A ↔ B` 循环与环表回绕后仍严格返回 `0.0`。
 4. **逐厨师承诺与网络/RL 数学**：验证 1-hot 承诺锁定（含同 ID 多槽匹配）与精确 `logp == 0`；验证零 Dropout、Critic 对 Actor 零梯度泄漏、Chunked BPTT 与逐步推理等价、AMP `bfloat16` 下精确 FP32 `logp`；验证 `terminated` vs `truncated` 精确 GAE、连续时间 Semi-MDP 无时间膨胀套利、零出餐熵守卫、分场景门控探索、轨迹均衡与真 PLR 算力聚焦、SHM / 异步环形池 8 字节对齐零重叠。
+5. **v4.6 可达性与投掷契约**：验证 `mate_thr` 门控的队友 `THROW_AT`（`INTERACT / WORK` 恒假、Token 携带真实 Unity `id`）、动态摆渡台面在 8 个更近的静态台面下仍被保留、跨岛仅抛掷台面（`p_thr = 1, p_int = 0`，`d = 9m`）进入 Token 且只开放 `THROW_AT`、空台面总数严格 `≤ MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS`。
 
-### Gate B：A100 真机 5 大高风险关卡机械验收（每次重编 `OC2StateBridge.dll` 后必测）
+### Gate B：A100 真机 7 大高风险关卡机械验收（每次重编 `OC2StateBridge.dll` 后必测）
 
 1. **`MovingPlatform2`（深渊防跳崖 + 浮桥可观测）**：点击对岸中线台面均报 `stalled` 且 `min(y) > -0.5m`（0 跳崖）；进控制台 + `RAW_MOVE` 滑动浮桥后 `platforms[]` 位移 `> 1.5m` 且 `curiosity[46..47]` 非零变化。
 2. **`s_sushi_1_4`（长链煮饭合盘 + 上菜对齐 + `on_cooker`）**：2P 端到端煮米 + 切鱼 + 海苔 + 合盘 + 出餐稳定拿到 `score >= 60, deliveries == 1`；校验灶上锅 `on_cooker == True`、普通台面锅 `on_cooker == False`。
 3. **`s_sushi_4_5`（83 格传送带零溢出 + 方向开关 `SwitchStation`）**：`OP_INTERACT(SwitchStation)` 成功翻转传送带流向；`entity_mask.sum() <= 96` 且全部核心功能站完整。
 4. **`s_wizard_3_3`（玩家传送门走入）**：`OP_INTERACT(Teleportal)` 引导厨师走入传送点，单步瞬移 `> 3.0m` 且报 `done`。
 5. **`s_balloon_6_4`（两阶段 `Mixer → Oven`）**：搅拌碗在搅拌机上导出 `host_kind = "mixing_station", on_cooker = True`，普通台面为 `False`，入烤炉后导出 `host_kind = "cooker_oven", on_cooker = True`。
+6. **`s_balloon_2_2`（摆渡台面停靠交互）**：双厨师走到南侧栏杆极限（`z ≈ 6.44m`）时，对停靠中的 `Server_Balloon` 执行 `OP_INTERACT` 必须成功（`p_int` 不再整局为 0），且 `TryFindThrowStand` 能在 `≤ 7.6m` 内找到可达站位。
+7. **`s_rapids_2_1`（跨河投掷）**：`P0` 站在下筏北沿对 `P1` 或对岸台面 `OP_THROW_AT` 必须命中（真实射程 `≥ 6.8m`）且无 `stalled`；分岛且队友空手时 `mate_thr = 1`。
 
 ### Gate C：开训早检跳闸红线（对照 `[Scene Audit]` 日志）
 

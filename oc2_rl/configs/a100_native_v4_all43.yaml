@@ -1,9 +1,9 @@
-exp_name: a100_native_v45_all43
+exp_name: a100_native_v46_all43
 device: cuda:0
 infer_device: auto
 seed: 42
 runs_root: runs
-total_steps: 12000000
+total_steps: 20000000
 save_every_updates: 25
 archive_dir: runs/native_v4_archive
 archive_every_updates: 10

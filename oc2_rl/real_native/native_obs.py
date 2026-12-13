@@ -863,14 +863,19 @@ class NativeObsBuilderV4:
         # =====================================================================
         # TIER 0: Self, Teammate, Active Orders (<=6), Live Fires (<=MAX_FIRES)
         # =====================================================================
+        mate_thr_arr = state.get("mate_thr")
         for pi, kname in ((self_idx, "self"), (mate_idx, "teammate")):
             if pi < 0 or pi >= len(players):
                 continue
             pl = players[pi]
-            i = add_tok(0)
+            uid = int(pl.get("id") or 0) if kname == "teammate" else 0
+            i = add_tok(uid)
             if i < 0:
                 break
             ent[i, ENT_KIND_TO_IDX[kname]] = 1.0
+            if kname == "teammate" and uid != 0 and isinstance(mate_thr_arr, list) and self_idx < len(mate_thr_arr):
+                if bool(mate_thr_arr[self_idx]):
+                    set_skill_mask(i, can_interact=False, can_work=False, can_throw=True)
             rx, rz = apply_d4_vec(float(pl["pos"][0]) - sx, float(pl["pos"][2]) - sz, sym_id)
             ent[i, 16] = _clip(rx / SCALE, -2.5, 2.5)
             ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
@@ -1383,8 +1388,9 @@ class NativeObsBuilderV4:
 
         # =====================================================================
         # TIER 3: Floor-Aware Nearest-K Empty Plain Counters & Empty Conveyors
-        # (with commitment pinning + throw-only mid-range counters!)
+        # (with commitment pinning, dynamic shuttle preservation, & cross-gap throw counters!)
         # =====================================================================
+        self_bit = 1 << self_idx
         empty_counters.sort(key=lambda x: x[0])
         chosen_counters: List[Dict[str, Any]] = []
         chosen_ids: set[int] = set()
@@ -1395,28 +1401,56 @@ class NativeObsBuilderV4:
                     chosen_counters.append(c)
                     chosen_ids.add(cid)
                     break
+        # v4.6: Reserve up to 2 slots for moving/secondary-GridManager counters that are currently
+        # interact-reachable (e.g. s_balloon_2_2 Server_Balloon shuttle counters), so stationary counters
+        # around the hobs can never evict the docked shuttle!
+        dyn_added = 0
         for _, _, c in empty_counters:
-            if len(chosen_counters) >= MAX_EMPTY_COUNTERS:
+            if len(chosen_counters) >= MAX_EMPTY_COUNTERS or dyn_added >= 2:
                 break
             cid = int(c.get("id") or 0)
-            if cid not in chosen_ids:
+            if cid not in chosen_ids and c.get("is_dyn") and (
+                ("p_int" not in c) or bool(int(c["p_int"]) & self_bit)
+            ):
+                chosen_counters.append(c)
+                chosen_ids.add(cid)
+                dyn_added += 1
+        # Fill remaining slots preferring interact-reachable counters before unreachable cross-island ones.
+        for only_reachable in (True, False):
+            for _, _, c in empty_counters:
+                if len(chosen_counters) >= MAX_EMPTY_COUNTERS:
+                    break
+                cid = int(c.get("id") or 0)
+                if cid in chosen_ids:
+                    continue
+                if only_reachable and ("p_int" in c) and not (int(c["p_int"]) & self_bit):
+                    continue
                 chosen_counters.append(c)
                 chosen_ids.add(cid)
         for st in chosen_counters:
             _emit_station(st, throw_only=False)
 
         if self_holding_throwable and len(empty_counters) > len(chosen_counters):
-            # Expose up to 2 mid-range same-floor empty counters (2.0..4.6m) as THROW-ONLY targets (no cross-chasm walk stalls!)
-            added_thr = 0
+            # v4.6: Expose up to MAX_THROW_COUNTERS throw-reachable empty counters as THROW-ONLY targets.
+            # When live C# `p_thr` masks are present, trust exact bank-to-target reachability (up to 7.6m,
+            # NOT chef's current d2_c <= 4.6m!) and prioritize cross-island (p_int == 0) landing counters.
+            thr_cands: List[Tuple[int, float, Dict[str, Any]]] = []
             for _, d2_c, c in empty_counters:
                 cid = int(c.get("id") or 0)
-                cy = float(c["pos"][1])
-                if cid not in chosen_ids and 2.0 <= d2_c <= 4.6 and abs(cy - sy) < 1.5:
-                    _emit_station(c, throw_only=True)
-                    chosen_ids.add(cid)
-                    added_thr += 1
-                    if added_thr >= MAX_THROW_COUNTERS:
-                        break
+                if cid in chosen_ids:
+                    continue
+                if "p_thr" in c:
+                    if int(c["p_thr"]) & self_bit:
+                        is_cross = 0 if not (int(c.get("p_int", 0)) & self_bit) else 1
+                        thr_cands.append((is_cross, d2_c, c))
+                else:
+                    cy = float(c["pos"][1])
+                    if 2.0 <= d2_c <= 7.6 and abs(cy - sy) < 1.5:
+                        thr_cands.append((0, d2_c, c))
+            thr_cands.sort(key=lambda x: (x[0], x[1]))
+            for _, _, c in thr_cands[:MAX_THROW_COUNTERS]:
+                _emit_station(c, throw_only=True)
+                chosen_ids.add(int(c.get("id") or 0))
 
         empty_conveyors.sort(key=lambda x: x[0])
         chosen_conv: List[Dict[str, Any]] = []

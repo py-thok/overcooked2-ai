@@ -1,18 +1,18 @@
-# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4 生产主线）
+# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.6 生产主线）
 
-> **最后更新**：2026-12-11（全仓已精简为纯 v4 原生真机架构；所有历史模拟器、窗口桥接与旧版 UTD/脚本代码均已移除）
+> **最后更新**：2026-12-13（全仓已精简为纯 v4 原生真机架构；所有历史模拟器、窗口桥接与旧版 UTD/脚本代码均已移除）
 
 ---
 
 ## 1. 权威文档索引（先读文档，再动代码）
 
-项目文档分为 **4 份纯最新架构文档（v4.3）+ 1 份独立历史演进文档**，严格按分层查阅：
+项目文档分为 **4 份纯最新架构文档（v4.6）+ 1 份独立历史演进文档**，严格按分层查阅：
 
 1. **[docs/01_SYSTEM_ARCHITECTURE.md](./docs/01_SYSTEM_ARCHITECTURE.md)** — 当前端到端系统架构、观测/动作空间（4 级裁剪、3D 距离、服务端精确掩码与去重）、逐厨师技能承诺与零 Dropout 独立双塔网络（含 FP32 关键路径保护）。
 2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](./docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、分场景 EMA 门控探索与轨迹均衡、零出餐熵守卫、48 维纯里程碑好奇心（离散门控 + 零回访 NGU）与 43 关 PLR 课程。
 3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](./docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod 协议与模块契约、Linux A100 部署、Seccomp 沙箱六条约束与运维/评测命令。
 4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](./docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — 全 44 关 10 大极限机制覆盖矩阵、不可违背的架构不变量清单与三级发版门禁。
-5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.3）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B27`）与已废弃设计记录。
+5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.6）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B42`）与已废弃设计记录。
 
 *(本地 `docs/hands-on-modern-rl/` 与 `work/decomp/` 为离线参考书与反编译参考目录，已在 `.gitignore` 忽略不入库。)*
 

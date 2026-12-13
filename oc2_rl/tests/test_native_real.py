@@ -1189,3 +1189,62 @@ def test_v45_raw_move_safety_mask_d4_and_plr_step_normalization():
         plr.record_episode("b", -100.0, 0, steps=300)
     pmap = dict(zip(*plr.sampling_distribution()))
     assert abs(pmap["a"] * 600 - pmap["b"] * 300) / (pmap["b"] * 300) < 0.15, f"step shares not equalized: {pmap}"
+
+
+def test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters():
+    """Verify v4.6 obs invariants:
+      1. Teammate exposes real Unity id and THROW_AT legality gated by C# `mate_thr` (never INT/WRK).
+      2. Dynamic docked shuttle counters (`is_dyn=True`, `p_int` set) survive Tier-3 eviction by nearby static counters.
+      3. Cross-island throwable counters (`p_thr` set, `p_int=0`) >4.6m from chef's current pos appear as THROW-ONLY.
+    """
+    li = {"scene": "s_rapids_2_1", "time_limit": 140.0, "recipes": []}
+    # 8 nearby static empty counters (d=1..3m) + 2 far dynamic docked shuttle counters (d=10m)
+    # + 2 cross-river throw-only counters (d=9m, p_int=0, p_thr=1).
+    stations = [
+        {"id": 100 + k, "kind": "counter", "pos": [1.0 + 0.3 * k, 0.0, 0.0], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 1}
+        for k in range(8)
+    ] + [
+        {"id": 201, "kind": "counter", "pos": [0.0, 0.0, -10.0], "has_item": False, "is_dyn": True, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        {"id": 202, "kind": "counter", "pos": [1.2, 0.0, -10.0], "has_item": False, "is_dyn": True, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        {"id": 301, "kind": "counter", "pos": [0.0, 0.0, 9.0], "has_item": False, "p_int": 0, "p_wrk": 0, "p_thr": 1},
+        {"id": 302, "kind": "counter", "pos": [1.2, 0.0, 9.0], "has_item": False, "p_int": 0, "p_wrk": 0, "p_thr": 1},
+    ]
+    st = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 130.0},
+        "mate_thr": [1, 0],
+        "players": [
+            {
+                "id": 9001, "pos": [0.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0],
+                "held": {"id": 501, "name": "NuggetChicken", "kind": "carryable", "is_throwable": True},
+            },
+            {
+                "id": 9002, "pos": [0.0, 0.0, 8.5], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0],
+                "held": None,
+            },
+        ],
+        "stations": stations, "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o0, o1 = NativeObsBuilderV4(li).build_pair(st)
+
+    # 1. Teammate THROW_AT legality
+    assert o0.entity_ids[0] == 0, "self token must stay uid=0"
+    assert o0.entity_ids[1] == 9002, "teammate token must carry real Unity id"
+    assert not o0.action_mask[1 * 3 + 0] and not o0.action_mask[1 * 3 + 1]
+    assert o0.action_mask[1 * 3 + 2], "mate_thr[0]=1 must enable THROW_AT(teammate)"
+    assert decode_skill_action(1 * 3 + 2, o0.entity_ids, 0) == (OP_THROW_AT, 9002, 0.0, 0.0)
+    assert not o1.action_mask[1 * 3 + 2], "mate_thr[1]=0 must keep THROW_AT(teammate) masked"
+
+    # 2. Dynamic shuttle counters (201, 202) preserved despite 8 closer static counters!
+    emitted_ids = set(int(x) for x in o0.entity_ids[o0.entity_mask] if x != 0)
+    assert 201 in emitted_ids and 202 in emitted_ids, f"Dynamic shuttle counters evicted: {emitted_ids}"
+    t201 = int(np.where(o0.entity_ids == 201)[0][0])
+    assert o0.action_mask[t201 * 3 + 0], "Docked dynamic shuttle counter must have INTERACT legal"
+
+    # 3. Cross-river throw-only counters (301, 302) at d=9.0m emitted as THROW-ONLY!
+    assert 301 in emitted_ids and 302 in emitted_ids, f"Cross-river throw counters missing: {emitted_ids}"
+    t301 = int(np.where(o0.entity_ids == 301)[0][0])
+    assert not o0.action_mask[t301 * 3 + 0] and not o0.action_mask[t301 * 3 + 1] and o0.action_mask[t301 * 3 + 2]
+    # Total empty counters strictly respects MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS!
+    n_cnt = int(np.sum(o0.entities[o0.entity_mask, ENT_KIND_TO_IDX["counter"]] > 0.5))
+    assert n_cnt <= MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS
+

@@ -1,7 +1,7 @@
 # 03 — C# Mod 协议、Linux A100 部署与运维
 
-> **当前基础设施版本**：v4.4（实时对齐当前生产代码）
-> **更新日期**：2026-12-11
+> **当前基础设施版本**：v4.6（实时对齐当前生产代码）
+> **更新日期**：2026-12-13
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) · **历史演进**：[05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)
 
 ---
@@ -21,8 +21,8 @@
 | [StateServer.cs](../mod/OC2StateBridge/src/StateServer.cs) | 回环 TCP 文本协议服务：`TCP_NODELAY`、单次 syscall `WriteLineFast`、复用 `ManualResetEvent`（零分配低延迟，实测 RTT `~0.1 ms`）、记录原子指令活跃时间戳供后台看门狗检测 |
 | [EnvControl.cs](../mod/OC2StateBridge/src/EnvControl.cs) | `SETUP_2P` 真实双人本地会话（`ServerUserSystem.SplitUser` / `SplitPadGuest` + `UsersChanged` + `BuildGameInputConfig`）；`IsRoundActive` 真回合判定；`TickIntroSkip` 自动跳过教学弹窗与 Ready/Go（含 `_introTargetScene` / `_introSawUnload` 状态机）；`SkipFirstOrderTimerFreeze` 在开局释放 `ServerCampaignMode` 的 `recipes_before_timer_starts` Suppressor（否则首单前倒计时与订单超时永久冻结，形成“不出餐 = 0 分优于出餐 = -30/单”的奖励倒挂，且单局硬跑满 `max_steps`）；`captureFramerate = 25, SkillTimeScale = 2.0` → **`12.5Hz Update`（`dt = 0.08s`）+ `50Hz 精确 PhysX`（`fixedDeltaTime = 0.02s`）** |
 | [InputInjector.cs](../mod/OC2StateBridge/src/InputInjector.cs) | 零盲区输入钩子（切关或 scheme 失配瞬间自动 `ForceRehook`）；`ApplyWorldMove` 自动适配各关 `XAxisAllignment / YAxisAllignment` 相机轴反转，在操盘状态（`!pc.enabled`）下直通 `(wx, -wz)` 适配 `ServerPilotMovement` 原生坐标系 |
-| [StateExtractor.cs](../mod/OC2StateBridge/src/StateExtractor.cs) | 1. 零 PhysX / 零全场景扫描的 `GET_STATUS`（切关轮询安全）与 `GET_LEVELINFO_FRESH`；<br>2. `CollectStepV4()` 输出动态 `stations[]`、`items[]`、`platforms[]`（`PilotMovement / PilotRotation` 含 `init_pos / init_rot_y`）、`fires[]`（含 `id / intensity / spread_radius`）与 `9×9 ego_grids`；<br>3. **原生服务端精确动作掩码**（`ComputeStationMasks` / `ComputeItemMasks` 直查 `IHandlePickup` / `IHandlePlacement` / `ClientInteractable` / `IHandleCatch` / `CanHandleThrow`，输出逐厨师位掩码 `p_int / p_wrk / p_thr`）；<br>4. **精确物理宿主与火源传播**：导出每件物品的 `host_id`、`host_kind`、`on_cooker`（严格校验 `m_stationType == GetRequiredStationType()` 或 `IsMixingStation`）、`on_fire`、`host_on_fire`、`is_flying`、`is_throwable`、`work_progress`（含 `m_subProgress`）及丰富手持物品元数据；<br>5. **幽灵/堆叠物品过滤**（`IsGhostOrStackedItem` 剔除 `IsReserved` 盘、盘堆内部子盘、垃圾桶/传送门转交态，并透出 `CleanPlateStack` 顶盘 `contents`）；<br>6. 零 GC 角色缓存探针 `ProbeCellFast` 与零半径悬崖探针 `IsPointOpenChasm` |
-| [SkillExecutor.cs](../mod/OC2StateBridge/src/SkillExecutor.cs) | 单 RTT 双厨并发纯几何技能执行器（`WAIT / INTERACT / WORK / THROW_AT / RAW_MOVE`）：<br>1. 每帧同步 `ClientTime.m_fLocalRunningTime` 保证加速下拾取冷却时间精确；<br>2. 零 GC `15×15`（`0.85m` 格距、上限 140 扩展）动态 PhysX A\* + Pure-Pursuit `0.65m` 路径点推进 + 传送带地板速度前馈；<br>3. **全域纯几何防坠护栏**（同时覆盖 A\* 导航与非操盘 `OP_RAW_MOVE`）：无路径直接 `stalled`、A\* 距悬崖 `≥ 0.25m` 净空、行走多点零半径探地（`0.50~1.50m` + `±0.32m` 侧肩）、动量超 `2.0 m/s` 急停刹车、`6.6m × 2.2m` 真朝向冲刺包络；<br>4. 完整特殊机制交互：`SwitchStation / ClientSessionInteractable` 优先按 `USE`、`TeleportalPlayerSender` 走入传送点（瞬移 `> 2.5m` 早停）、`OP_THROW_AT` 查 `CanHandleThrow` + `1.45m` 无遮挡抛掷射线、`OP_WORK` 远程喷射灭火（`≤ 2.3m`，含父节点 `ServerFlammable` 查找）与完成早停；<br>5. 严格对齐交互：持物仅匹配原生 `m_iHandlePlacement`、出餐口与冲突高亮禁用 `fallbackClose`、高速（`> 1.8 m/s`）先刹车 1 帧、`2` 帧（`0.16s`）settle 后采样 |
+| [StateExtractor.cs](../mod/OC2StateBridge/src/StateExtractor.cs) | 1. 零 PhysX / 零全场景扫描的 `GET_STATUS`（切关轮询安全）与 `GET_LEVELINFO_FRESH`；<br>2. `CollectStepV4()` 输出动态 `stations[]`、`items[]`、`platforms[]`（`PilotMovement / PilotRotation` 含 `init_pos / init_rot_y`）、`fires[]`（含 `id / intensity / spread_radius`）与 `9×9 ego_grids`；<br>3. **原生服务端精确动作掩码**（`ComputeStationMasks` / `ComputeItemMasks` 直查 `IHandlePickup` / `IHandlePlacement` / `ClientInteractable` / `IHandleCatch` / `CanHandleThrow`，输出逐厨师位掩码 `p_int / p_wrk / p_thr`）；<br>4. **精确物理宿主与火源传播**：导出每件物品的 `host_id`、`host_kind`、`on_cooker`（严格校验 `m_stationType == GetRequiredStationType()` 或 `IsMixingStation`）、`on_fire`、`host_on_fire`、`is_flying`、`is_throwable`、`work_progress`（含 `m_subProgress`）及丰富手持物品元数据；<br>5. **幽灵/堆叠物品过滤**（`IsGhostOrStackedItem` 剔除 `IsReserved` 盘、盘堆内部子盘、垃圾桶/传送门转交态，并透出 `CleanPlateStack` 顶盘 `contents`）；<br>6. 零 GC 角色缓存探针 `ProbeCellFast`（半径 `0.24m`，v4.6）与零半径悬崖探针 `IsPointOpenChasm`（v4.6 窄缝桥接：双侧共面地板、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m` 判为可走缝）；<br>7. **v4.6 逐厨师物理可达性**：每快照从各厨师出发做 `0.6m` 网格 PhysX 泛洪（`p_int / p_wrk ≤ 1.85m`、`p_thr 1.2–7.6m`，跟随传送门），导出 `mate_thr`（向队友投掷）、站点 `is_dyn`（移动 / 副 `GridManager` 台面）与 `GetThrowObstacleMask()`（Unity `Attachments` 层碰撞矩阵，忽略仅玩家可见的筏/深渊/台面围栏）；并提供 `TryPlanReachPath` 全局 BFS 兜底（`s_balloon_1_5` `9.6m` 长吧台） |
+| [SkillExecutor.cs](../mod/OC2StateBridge/src/SkillExecutor.cs) | 单 RTT 双厨并发纯几何技能执行器（`WAIT / INTERACT / WORK / THROW_AT / RAW_MOVE`）：<br>1. 每帧同步 `ClientTime.m_fLocalRunningTime` 保证加速下拾取冷却时间精确；<br>2. 零 GC `15×15`（`0.85m` 格距、上限 140 扩展）动态 PhysX A\* + Pure-Pursuit `0.65m` 路径点推进 + 传送带地板速度前馈（**v4.6** 本地窗口失败时回退到 `TryPlanReachPath` 全局 BFS，最长 32 个路径点）；<br>3. **全域纯几何防坠护栏**（同时覆盖 A\* 导航与非操盘 `OP_RAW_MOVE`）：无路径直接 `stalled`、A\* 距悬崖 `≥ 0.25m` 净空、行走多点零半径探地（`0.50~1.50m` + `±0.32m` 侧肩）、动量超 `2.0 m/s` 急停刹车、`6.6m × 2.2m` 真朝向冲刺包络；<br>4. 完整特殊机制交互：`SwitchStation / ClientSessionInteractable` 优先按 `USE`、`TeleportalPlayerSender` 走入传送点（瞬移 `> 2.5m` 早停）、`OP_THROW_AT` 查 `CanHandleThrow` + 真实抛物线射程（`1.1–6.2m` 直接松手；`6.2–7.6m` 仅在已站上可达抛掷位/岸边时松手）+ `HasClearThrowLOS` 使用 Unity `Attachments` 层遮挡掩码（v4.6）、`OP_WORK` 远程喷射灭火（`≤ 2.3m`，含父节点 `ServerFlammable` 查找）与完成早停；<br>5. 严格对齐交互：持物仅匹配原生 `m_iHandlePlacement`、出餐口与冲突高亮禁用 `fallbackClose`、高速（`> 1.8 m/s`）先刹车 1 帧、`2` 帧（`0.16s`）settle 后采样；近场对齐阈值统一为 `1.85m`（v4.6，含 `dGoal / PathReachedGoal`） |
 | [JsonParser.cs](../mod/OC2StateBridge/src/JsonParser.cs) / [JsonWriter.cs](../mod/OC2StateBridge/src/JsonWriter.cs) | 零第三方依赖、低分配轻量 JSON 编解码（配合预分配 `StringBuilder`） |
 
 ### 1.2 TCP 协议指令集
@@ -31,6 +31,13 @@
 > - **坠落/重生被动化**：`StateExtractor.IsChefIncapacitated` 的判定条件是"无 `GroundCast` 地面接触且 `vy < -3 m/s`"，或者"低于场景最低台面 2.5m"。快照导出 `players[i].incap`；`SkillExecutor` 把这样的厨师处理成状态 `falling` 的被动 WAIT，**不触发早停**。
 > - **A\* 队友回退**：避开队友的规划失败时，先不避让队友重规划，再交给物理与 `CheckStall` 裁决。
 > - **同步指令防错位**：每条同步指令新建 `SyncRequest`；15s 超时后标记 `Abandoned`，主线程跳过不执行。Python `step_skill_2p` 收到 `{"error"}` 会抛异常，由 env 层按截断恢复。
+
+> **v4.6 Bridge 修复要点**（详见 [05](./05_HISTORY_AND_EVOLUTION.md) B39–B42）：
+> - **空气墙**：v4.5 的可达性掩码用 `1.45m / 4.4m`，且 `ProbeCellFast` 半径 `0.16m`，与零半径 `IsPointOpenChasm` 在 `s_balloon_1_5` `x≈15.8` 的地板拼接缝上互相矛盾（前者判通、后者判悬崖）。v4.6 改为 `1.85m / 7.6m`、探针半径 `0.24m`，并给 `IsPointOpenChasm` 增加窄缝桥接（双侧共面、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m`）。
+> - **长吧台绕行**：本地 `15×15` A\* 够不到 `s_balloon_1_5` 的 `9.6m` 中央长台，新增从可达格图出发的全局 BFS（`TryPlanReachPath`）。
+> - **投掷射程**：真实抛物线约 `6.8m`（台面）/ `7.4m`（地板），v4.5 的 `4.4m` 截断导致 `s_rapids_2_1` 双筏之间无法传递；v4.6 放开到 `7.6m`，并优先 `≤ 5.8m` 的可靠落点。`HasClearThrowLOS` 改用 `Attachments` 层掩码，不再被只挡玩家的隐形围栏误挡。
+> - **队友投掷**：`teammate` Token 带真实 `id`，由 `mate_thr` 门控 `THROW_AT(teammate)`（`INTERACT / WORK` 永远屏蔽）。
+> - **动态台面**：站点导出 `is_dyn`（移动 / 副 `GridManager`，或相对初始位姿位移 `> 0.2m`），Tier 3 预留 2 个槽位，摆渡台面不再被静态台面挤出。
 
 | 类别 | 指令 | 返回 | 说明 |
 | :--- | :--- | :--- | :--- |

@@ -559,11 +559,23 @@ namespace OC2StateBridge
                     t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3;
                     return;
                 }
-                bool clearThrow = (distXZ >= 1.1f && distXZ <= 4.6f && dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos));
+                // v4.6 real parabola throw range (measured ~6.8m counter / ~7.4m floor):
+                // Release immediately when <=6.2m with clear LOS, OR at 6.2-7.6m once already at the bank edge!
+                // Checking `!IsSafeStepDirection(pPos, toTgt.normalized, false)` also handles moving rafts (s_rapids_2_1)
+                // cleanly when the raft has drifted since the last snapshot's `_reachCells`.
+                Vector3 throwStand;
+                bool hasReachStand = StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand);
+                Vector3 dirToTgt = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
+                bool atBankEdge = (distXZ > 2.0f) && !IsSafeStepDirection(pPos, dirToTgt, false);
+                bool atBestBank = (!hasReachStand) || ((throwStand - pPos).XZ().magnitude <= 0.85f) || atBankEdge;
+                bool clearThrow = (dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos)) && (
+                    (distXZ >= 1.1f && distXZ <= 6.2f) ||
+                    (distXZ > 6.2f && distXZ <= 7.6f && atBestBank)
+                );
                 if (clearThrow)
                 {
-                    Vector3 dir = toTgt.normalized;
-                    float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+                    Vector3 dir = dirToTgt;
+                    float cosAng = Vector2.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
                     if (cosAng > 0.94f)
                     {
                         // Aim frame: hold USE for 1 frame, then release next frame
@@ -571,16 +583,12 @@ namespace OC2StateBridge
                         t.Phase = 2;
                         return;
                     }
-                    // Turn in place toward target
-                    InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, true, false);
+                    // Turn in place toward target (use=true suppresses walking via m_aimingThrow; 0.85 > analog deadzone!)
+                    InputInjector.ApplyWorldMove(idx, dir.x * 0.85f, dir.z * 0.85f, false, true, false);
                     return;
                 }
-                // Navigate toward an aligned throw bank cell: prefer a REACHABLE stand cell from the live flood fill
-                // (v4.5; the legacy 4-ray search often returned the unreachable target itself across a river/gap).
-                Vector3 throwStand;
-                if (!StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand))
-                    throwStand = FindThrowStandPoint(pPos, tgtPos);
-                NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false, false);
+                if (!hasReachStand) throwStand = FindThrowStandPoint(pPos, tgtPos);
+                NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false, true);
                 return;
             }
 
@@ -618,7 +626,7 @@ namespace OC2StateBridge
                 GameObject heldNow = GetHeldObj(pgo);
                 bool highlighted = IsTargetHighlighted(pc, t.TargetObj, t.Op, heldNow);
 
-                if ((highlighted || distXZ <= 1.48f) && dyTgt < 1.0f)
+                if ((highlighted || distXZ <= 1.85f) && dyTgt < 1.0f)
                 {
                     Vector3 dir = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
                     float cosAng = Vector3.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
@@ -800,9 +808,21 @@ namespace OC2StateBridge
                 PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : farMate, walkOntoGoal);
                 // Teammate standing in a 1-cell corridor must not make the target "unreachable": replan through
                 // the teammate and let physics + CheckStall arbitrate (the teammate usually moves away).
-                if (mate != null && !t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.50f)
+                if (mate != null && !t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.85f)
                 {
                     PlanLocalAStar(t, pPos, goalPos, farMate, walkOntoGoal);
+                }
+                // v4.6 Global BFS fallback over StateExtractor._reachCells for long counter bars / U-shaped rooms
+                // (e.g. s_balloon_1_5's 9.6m central bar) that exceed the local 15x15 A* window.
+                if (!t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > (walkOntoGoal ? 1.15f : 1.85f))
+                {
+                    int reachWpCount;
+                    if (StateExtractor.TryPlanReachPath(idx, pPos, goalPos, walkOntoGoal, t.Waypoints, out reachWpCount) && reachWpCount > 0)
+                    {
+                        t.WaypointCount = reachWpCount;
+                        t.WaypointIdx = 0;
+                        t.PathReachedGoal = true;
+                    }
                 }
                 t.NextPlanTime = t.Elapsed + 0.40f;
             }
@@ -811,7 +831,7 @@ namespace OC2StateBridge
             if (t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
             {
                 float dNow = (goalPos - pPos).XZ().magnitude;
-                if (!t.PathReachedGoal && dNow > 1.50f)
+                if (!t.PathReachedGoal && dNow > 1.85f)
                 {
                     StopStalled(idx, t);
                     return;
@@ -839,7 +859,7 @@ namespace OC2StateBridge
             }
             if (t.WaypointCount > 0 && t.WaypointIdx >= t.WaypointCount)
             {
-                if (!t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.50f)
+                if (!t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.85f)
                 {
                     StopStalled(idx, t);
                     return;
@@ -1062,20 +1082,19 @@ namespace OC2StateBridge
             // Mark whether local A* actually reached goal proximity (or clipped cleanly at local 15x15 window edge for distant goals!)
             float totalGoalDist = (goalPos - startPos).XZ().magnitude;
             bool clippedAtWindow = (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
-            t.PathReachedGoal = (bestDist <= 1.55f) || clippedAtWindow;
+            t.PathReachedGoal = (bestDist <= 1.85f) || clippedAtWindow;
         }
 
         private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)
         {
-            int lm, om;
-            StateExtractor.GetPhysicsMasks(out lm, out om);
+            int tom = StateExtractor.GetThrowObstacleMask();
             Vector3 a = new Vector3(fromPos.x, fromPos.y + 1.45f, fromPos.z);
             Vector3 b = new Vector3(toPos.x, toPos.y + 1.45f, toPos.z);
             Vector3 d = b - a;
             float dist = d.magnitude;
             if (dist < 0.9f) return true;
             // Stop 0.85m short of target center so target station/wall collider does not self-occlude LOS!
-            return !Physics.Raycast(a, d / dist, dist - 0.85f, om, QueryTriggerInteraction.Ignore);
+            return !Physics.Raycast(a, d / dist, dist - 0.85f, tom, QueryTriggerInteraction.Ignore);
         }
 
         private static Vector3 FindThrowStandPoint(Vector3 pPos, Vector3 tgtPos)
@@ -1087,7 +1106,7 @@ namespace OC2StateBridge
             Vector3[] dirs = new Vector3[4] { Vector3.forward, Vector3.back, Vector3.right, Vector3.left };
             for (int di = 0; di < 4; di++)
             {
-                for (int step = 2; step <= 4; step++)
+                for (int step = 2; step <= 6; step++)
                 {
                     Vector3 cand = tgtPos + dirs[di] * (step * 1.15f);
                     float fy; Vector2 tv;

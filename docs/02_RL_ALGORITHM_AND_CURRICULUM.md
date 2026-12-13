@@ -1,6 +1,6 @@
 # 02 — RL 算法、探索机制与自动课程
 
-> **当前算法版本**：v4.4（实时对齐当前生产代码；对照《Hands-on Modern RL》ch.9/10/14 审计）
+> **当前算法版本**：v4.6（实时对齐当前生产代码；对照《Hands-on Modern RL》ch.9/10/14 审计）
 > **更新日期**：2026-12-12
 > **前置阅读**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · **历史演进**：[05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)
 
@@ -130,6 +130,7 @@ $$\text{ent\_coef} = \text{ent\_start} + (\text{ent\_end} - \text{ent\_start}) \
    其中 $\text{stale}(s) = \max(1,\; N_{\text{ep}} - \text{last\_visit}[s] + 1)$。
 3. **跨层采样与破冰解锁**：
    - 已解锁多层时，最终分布按 `0.75 * P(前沿层) + 0.25 * P(全已解锁池)` 混合，并通过 `cur_probs_box` 异步广播给全部 Actor 分片。v4.0–v4.3 这里有闭包 bug，实际一直是均匀采样（B28）。
+   - **v4.5 步数归一化**：常 stall 的关卡 `dt` 只有约 `0.36s`，每回合步数是健康关卡的 2 倍。最终概率再除以每关的回合步数 EMA（`step_normalize: true`），使算力分配按"步"而不是按"回合"计（B38）。
    - 前沿层**至少 `unlock_frac = 80%` 的关卡出餐 EMA ≥ `unlock_min_deliv = 1.0` 且访问 ≥ 10 次**时，解锁下一层。v4.3 的"层均分 EMA ≥ 40"会被单关高分离群值推过线（B29）。
    - 续训时可用 `reset_unlocked_on_resume: true` 重新锁回起始层，由新的出餐证据重新评估解锁。
 

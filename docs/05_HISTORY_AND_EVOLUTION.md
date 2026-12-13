@@ -1,11 +1,11 @@
 # 05 — 架构演进史、版本变更录与历史 Bug 根因档案库
 
-> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.3），不再混杂历史叙述。
-> **最后更新**：2026-12-11
+> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.6），不再混杂历史叙述。
+> **最后更新**：2026-12-13
 
 ---
 
-## 1. 项目代际演进总览（v1 → v4.3）
+## 1. 项目代际演进总览（v1 → v4.6）
 
 | 代际 | 核心范式 | 已验证的阶段性结论 | 暴露的本质缺陷 / 驱动下一代演进的原因 |
 | :--- | :--- | :--- | :--- |
@@ -16,7 +16,9 @@
 | **v4.1** | 完整物理可观测 + 全 44 关悬崖护栏（含非操盘 `RAW_MOVE`）+ 4 级裁剪去重 + 48 维好奇心 + 分场景均衡 & 真 PLR + `max_steps=2500` | 一次性闭合 v4.0 的 10 类物理与 RL 缺口；彻底消灭 `max_steps` 截断躲超时套利；在全 44 关离线测试与真机 5 高风险关建立三道门禁 | `STEP_SKILL_2P` 任一厨师早停（`0.16s`）导致另一名长距走位/切菜厨师频繁被打断重采样；连续步进好奇心在高频短步下仍有步频膨胀与环表冲刷 |
 | **v4.2** | 逐厨师事件驱动 1-hot 技能承诺 + 离散里程碑好奇心门控（`||Δz|| > 1e-3`）+ `dec_mask` 真决策步更新 | 彻底阻断队友短动作对长距寻路与切菜的中断；好奇心严格步频不变；新增 `1-4` 单关验证配置与 `ckd / cPl / pl3` 细粒度漏斗审计 | 随后进一步审计暴露出深度探索作弊面与掩码精度缺口：可逆 `A↔B` 往返刷分（含半熟倒锅、拿放盘/灭火器、环表回绕复活）；过煮 `100%→200%`/烧焦/火势蔓延 Noisy-TV；Python 启发式掩码与 Unity 服务端真值存在边角偏差；0 出餐长跑线性退火易早坍缩；AMP 下 bf16/fp16 掩码数值漂移 |
 | **v4.3** | C# 原生服务端精确掩码（`p_int/p_wrk/p_thr`）+ 零翻转位/零烧焦/零火势里程碑指纹 + 严格零回访 NGU + 零出餐熵守卫 + FP32 关键路径 + 3D 距离与承诺防驱逐 | 掩码 100% 对齐 Unity 服务端真值；永久封死所有可逆往返与火势/烧焦 Noisy-TV；零出餐探索期熵不坍缩；支持本地有窗评测录屏 | 全 43 关 370 万步长跑停滞：Tier-1 被均分 EMA 提前解锁、异步 PLR 概率从未下发（实际均匀采样）、优势管线把无奖励片段清零并放大噪声、坠落厨师引发 0.08s 微步风暴、`stalled` 25–40% |
-| **v4.4（当前）** | Bridge 坠落/重生被动化 + A\* 队友回退 + 同步请求防错位；破冰解锁 + 可学习性 PLR（修复异步概率下发）；回报尺度单次标准化优势 + Decoupled PPO + 当前 critic 重估值；NGU 放大式调制 + 非回合内在流；`λ^{Δt}` 与成功率熵守卫；stall 冷却掩码 | 对照《Hands-on Modern RL》ch.9/10/14 与工业附录逐项审计后的系统性修复 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
+| **v4.4** | Bridge 坠落/重生被动化 + A\* 队友回退 + 同步请求防错位；破冰解锁 + 可学习性 PLR（修复异步概率下发）；回报尺度单次标准化优势 + Decoupled PPO + 当前 critic 重估值；NGU 放大式调制 + 非回合内在流；`λ^{Δt}` 与成功率熵守卫；stall 冷却掩码 | 对照《Hands-on Modern RL》ch.9/10/14 与工业附录逐项审计后的系统性修复 | 动态分割地形下掩码不管"人能不能走到"：对岸目标仍被标成可交互，执行器 stall，冷却掩码接管探索 |
+| **v4.5** | 逐厨师 PhysX 泛洪可达性门控 `p_int / p_wrk / p_thr` + `raw_ok` 8 方向安全位 + PLR 步数归一化 + 训练监控面板 | `s_rapids_2_1` stall 31.5% → 3.9%，`s_balloon_2_2` 27.3% → 4.3%；RAW_MOVE 17–24% 被掩码 | 可达性阈值（`1.45m / 4.4m`）与防坠崖探针（零半径）在窄接缝上互相矛盾，形成空气墙；本地 A\* 窗口绕不过 9.6m 长吧台；投掷射程被截断在 4.4m；动态摆渡台面被挤出 Token |
+| **v4.6（当前）** | 可达性单一真值源（`1.85m / 7.6m`、`0.24m` 探针、窄缝桥接）+ 全局 BFS 兜底 + 真实抛物线投掷 + 队友投掷 + 动态摆渡台面保护 | 25 项离线回归全过；`s_balloon_1_5` 空气墙、`s_balloon_2_2` 摆渡交互、`s_rapids_2_1` 跨河投掷均已定位并修复 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
 
 ---
 
@@ -47,7 +49,7 @@
 - 全面移除 v1–v3 遗留代码（共删除 87 个旧文件、17,533 行）：Python 模拟器 `oc2_rl/sim/*`、`oc2_rl/core/*`、`oc2_rl/skills/*`、`oc2_rl/models/*`、`oc2_rl/eval/*`、`oc2_rl/tools/*`、离线 UTD `train_native_utd.py`、旧桥接 `src/`、`oc2_rl/bridge/real_env.py`、旧版配置与单测、旧部署文档 `docs/LINUX_DEPLOYMENT_A100.md`。
 - 精简 C# Mod，移除废弃的 `Discovery.cs`、`Janitor.cs`、`SemanticActions.cs` 与 `0Harmony20.dll`。
 
-### 2.4 v4.2 → v4.3（当前版本）
+### 2.4 v4.2 → v4.3
 
 - **Unity 服务端精确掩码与快照净化（`StateExtractor.cs` / `SkillExecutor.cs`）**：
   - 直接查询 Unity 原生服务端接口（`IHandlePickup / IHandlePlacement / ClientInteractable / IHandleCatch / CanHandleThrow`）导出逐厨师位掩码 `p_int / p_wrk / p_thr`；
@@ -70,7 +72,7 @@
   - 技能承诺新增 `moving → working` 时长预算重置与同 ID 多槽合法匹配；`held_pct` 指标改由 `globals_vec[..., 29]` 统计；
   - `eval_native_real.py` 与 `OC2NativeRealEnv` 支持 `--windowed`（Windows 720p 有窗渲染，用于可视化评测与录屏）。
 
-### 2.5 v4.3 → v4.4（当前版本）
+### 2.5 v4.3 → v4.4
 
 触发原因：全 43 关从 `u1367` 续训到 `u1801`（368 万步）后，指标看起来"越训越差"。逐关审计 + 真机 probe + 对照《Hands-on Modern RL》（ch.9 critic/advantage、ch.10 PPO/GAE/长程规划、ch.14 内在动机/MARL/分层、工业附录 async-training/training-debugging/monitoring）得出以下根因与修复：
 
@@ -97,14 +99,14 @@
   - fall 改为按"事件次数"计数；坠落厨师的掩码锁成只能 WAIT。
 - **监控**：新增 `kl_lag / clip_frac / grad_norm / behav_w / dec_frac / adv_abs_gt2 / rint_nz / int_dead_trajs / pos_ext_trajs / stall_frac / incap_frac / cd_masked / ext_sigma / int_sigma / tier*_succ`，并在 Scene Audit 中输出逐关的 `succ / dEMA / incap / cd`。
 
-### 2.6 v4.4 → v4.5（当前版本）
+### 2.6 v4.4 → v4.5
 
 触发原因：v4.4 在 `u2376`（4.86M）解锁 Tier 1 后，又跑了 3.1M 步：`rapids_2_1 / balloon_2_2 / balloon_2_3` 的成功率始终是 0，Tier 1 逐关 `cd=36–92%`、`stl=12–32%`，RAW_MOVE 占比 17–24%。
 
 - **根因 1：动态分割地形下，掩码不管"人能不能走到"**。Tier 1 的厨房会分开：rapids 的筏子会漂走，balloon 的吊篮会脱离，mine 的地面会裂开。Unity 的 `CanHandlePickup/Placement` 不考虑距离，这些对岸目标仍然被标成可交互，结果是执行器 stall，接着冷却掩码代替策略做了探索。
   - **修复**：C# 每次快照都从每个厨师出发，在实时 PhysX 地面上做 0.6m 网格泛洪填充（共享探测缓存，跟随玩家传送门，实测平均 1–2ms，p95 ≤ 5ms），然后用结果门控：
-    - `p_int / p_wrk`：目标 1.45m 内必须有可达的站位格；
-    - `p_thr`：目标 1.2–4.4m 内必须有可达的站位格。
+    - `p_int / p_wrk`：目标 1.45m 内必须有可达的站位格（v4.6 修正为 1.95m，见 2.7）；
+    - `p_thr`：目标 1.2–4.4m 内必须有可达的站位格（v4.6 修正为 1.2–7.6m，见 2.7）。
   - `THROW_AT` 的站位改为在可达格中挑选。旧的 4 射线搜索常常直接返回对岸的目标本身。
   - 实测（同一个 v4.4 策略，只换新 DLL）：`rapids_2_1` stall 31.5% → 3.9%，`balloon_2_2` 27.3% → 4.3%。
 - **根因 2：RAW_MOVE 朝悬崖方向也是"合法"的**。C# 新增导出 `players[i].raw_ok`（8 个世界方向的安全位，判定与执行器护栏一致），Python 按 D4 变换反解映射到各个兵底动作。操盘时不屏蔽，WAIT 始终合法。
@@ -114,7 +116,29 @@
   - `balloon_2_3`：策略已经能做出完整的 Marinara（虾 + 鱼 + 意面），手持满盘 42 步，其中 10 步出餐口可达且合法，但一次出餐都没尝试。
   - `rapids_2_1`：另一个岛上的厨师没有任何可做的物理动作，这是关卡设计如此。
   - 这两类需要的是探索与信用分配上的改进。
-- **训练**：从零重训（不续训），`total_steps = 12M`。
+- **训练**：从零重训至 `upd 5088`（10.42M 步，`a100_native_v45_all43_20261212_153952`）后平滑停机并保存 `final.pt` 供 v4.6 热续训。
+
+### 2.7 v4.5 → v4.6（当前版本）
+
+触发原因：v4.4 的 8M 步 run（`20261212_073710`）在 `u2376` 解锁 Tier 1 后，`cdMask` 从 0.24–0.42（均值 ≈0.33）升到 0.55–0.72；`s_rapids_2_1 / s_rapids_3_5 / s_balloon_2_2` 的 `cd = 79–95%`、`stl = 27–39%`、出餐始终为 0，`s_balloon_1_5` 单局 `stalled` 达 24.3%。随后用 v4.5 的可达性掩码 DLL 做真机 probe（同一策略、只换 DLL），定位出以下 5 个根因。
+
+- **根因 1：两套探针口径矛盾（空气墙）**。`ProbeCellFast`（可达性泛洪）用 `0.16m` 半径 `SphereCast`，跨过 `s_balloon_1_5` `x≈15.8` 的地板拼接缝；`IsPointOpenChasm`（防坠崖 / `raw_ok`）用零半径 `Raycast`，一针扎进缝里判悬崖。于是可达性报"通"（`alias1=0`，95.9% 步数），安全护栏却把 `x=14.5` 的东移、`x=17.2` 的西移全部屏蔽。裸摇杆实测双厨师能在 `x=14.5 ↔ 21.0` 无缝来回（0 掉落），证明缝本身可走。
+  - **修复**：探针半径统一为 `0.24m`；`REACH_INTERACT_R 1.45 → 1.95m`（原生 `GetFacingGridOccupant` 允许 `1.64m` 停靠 + `0.6m` 格量化 `hypot(0.6,1.8)=1.90m`）；给 `IsPointOpenChasm` 增加窄缝桥接（`0.18/0.36/0.54/0.72m` 双侧共面、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m`），真悬崖（`≥ 1.20m`）仍 0 误报。
+- **根因 2：本地 A\* 窗口绕不过长吧台**。`15×15` 窗口半径 `5.95m`，`s_balloon_1_5` 中央长台 `9.6m`。
+  - **修复**：新增 `StateExtractor.TryPlanReachPath`，本地规划失败时在可达格图上做全局 BFS（最长 32 个路径点，支持降采样）。
+- **根因 3：投掷射程被截断**。`REACH_THROW_MAX = 4.4m`，而真实抛物线 `v=18m/s, 12°` 在台面约 `6.8m`、地板约 `7.4m`；且 `teammate` Token 的 `uid=0`，无法 `THROW_AT(teammate)` 利用原生接物。
+  - **修复**：`REACH_THROW_MAX 4.4 → 7.6m`；`TryFindThrowStand` 改为遍历全部可达格（`1.3–7.6m`，优先 `≤ 5.8m` 可靠落点）；`SkillExecutor` 松手判定改为 `1.1–6.2m` 直接松手、`6.2–7.6m` 需已站上可达抛掷位/岸边；导出逐厨师 `mate_thr`，`teammate` 只开放 `THROW_AT`；Tier-3 跨岛仅抛掷台面改用实时 `p_thr`（不再是 `2.0..4.6m`），并按 `(跨岛, 距离)` 优先。
+- **根因 4：摆渡台面停靠距离超阈值**。`s_balloon_2_2` 双厨师走到南侧栏杆极限 `z=6.44m`，距台面中心 `1.64m`，而 `REACH_INTERACT_R=1.45m`、执行器近场 `1.48 / 1.25 / 1.55m` 全部小于 `1.64m`，`p_int` 整局为 0。
+  - **修复**：`REACH_INTERACT_R = 1.95m`，执行器近场统一 `1.85m`（含 `dGoal / PathReachedGoal`）；站点导出 `is_dyn`（移动 / 副 `GridManager`，或相对初始位姿位移 `> 0.2m`），Tier 3 预留 2 个槽位防止摆渡台面被静态台面挤出。
+- **根因 5：投掷 LOS 用了玩家障碍掩码**。只挡玩家的隐形围栏（`TableBlock / Water / PlateStationBlock`）会把抛掷射线挡住。
+  - **修复**：`HasClearThrowLOS` 改用 Unity `Attachments` 层碰撞矩阵（`GetThrowObstacleMask`），只认真实实体墙。
+- **真机验收**：
+  - `s_balloon_1_5`：脚本往返跨缝 + 绕 9.6m 吧台 `stalls = 0`；原 v4.5 策略零重训直接出餐 1 单（`score -120 → -45`，`stl 24.3% → 1.4%`，`falls = 0`）；
+  - `s_balloon_2_2`：4 格摆渡台 `is_dyn=[True]*4`、`p_int=[1,1,1,1]`，P0 放盘 → 自动摆渡 → P1 取盘端到端全部 `True`；
+  - `s_rapids_2_1`：P0 跨河抛出鸡块由 P1 空中接住，P1 通过 `THROW_AT(P0)` 反向回抛由 P0 空中接住（双向各 1 步完成）；
+  - `s_mine_5_3`：150 步悬崖安全回归通过（`deliv = 1, falls = 1, incap = 2.7%`）。
+- **测试**：新增 `test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters`（队友投掷门控、动态台面保活、跨岛仅抛掷台面、Token 上限），全套 25 项通过。
+- **训练**：无网络结构变更，从 v4.5 `final.pt`（`upd 5088`，10.42M 步）热续训至 `total_steps = 20M`。
 
 ---
 
@@ -135,7 +159,7 @@
 
 ---
 
-## 4. 历史 Bug 根因档案库（`B01` – `B27`）
+## 4. 历史 Bug 根因档案库（`B01` – `B42`）
 
 每一条历史灾难均已沉淀为 [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 中的永久性不变量与自动化回归测试：
 
@@ -179,6 +203,10 @@
 | **B36** | v4.0–v4.4 | Tier 1 分割地形关 `cd=36–92%`、`stl` 最高 32%，3 关成功率始终为 0 | Unity 交互接口不考虑可达性；对岸目标也被标成可交互；抛掷站位搜索会返回不可达的点 | v4.5：每次快照做逐厨师 PhysX 泛洪可达性，门控 `p_int/p_wrk/p_thr`，抛掷站位从可达格中选 |
 | **B37** | v4.0–v4.4 | RAW_MOVE 占比 17–24%，大量朝悬崖方向的即时 stall | 兵底动作永远全部合法 | v4.5：导出 `raw_ok` 8 方向安全位，并做 D4 反解映射 |
 | **B38** | v4.4 | 常 stall 的关卡拿到约 2 倍算力 | PLR 按回合采样，而低 `dt` 关卡每回合的步数翻倍 | v4.5：`step_normalize`，采样概率除以回合步数 EMA |
+| **B39** | v4.5 | `s_balloon_1_5` `x≈15.8` 出现空气墙：可达性放行、防坠崖屏蔽，单局 `stalled` 24.3% | 两套探针口径矛盾：`ProbeCellFast` 半径 `0.16m` 跨过地板拼接缝，`IsPointOpenChasm` 零半径扎进缝里判悬崖；`REACH_INTERACT_R=1.45m` 也小于原生 `1.64m` 停靠距离 | v4.6：探针统一 `0.24m` + 窄缝桥接（双侧共面、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m`）+ `REACH_INTERACT_R=1.95m` |
+| **B40** | v4.5 | `s_balloon_1_5` 中央 `9.6m` 长台绕不过去，贴台面 `stalled` | 本地 `15×15` A\* 窗口半径仅 `5.95m` | v4.6：`TryPlanReachPath` 全局 BFS 兜底（最长 32 个路径点） |
+| **B41** | v4.5 | `s_rapids_2_1` 双筏之间无法传递食材，出餐恒为 0 | 投掷射程截断在 `4.4m`（真实 `6.8–7.4m`）；`teammate` Token `uid=0` 无法 `THROW_AT(teammate)`；Tier-3 跨岛台面用 `2.0..4.6m` 过滤 | v4.6：`REACH_THROW_MAX=7.6m` + `TryFindThrowStand` 遍历可达格（优先 `≤ 5.8m`）+ `mate_thr` 队友投掷 + 实时 `p_thr` 跨岛优先 |
+| **B42** | v4.5 | `s_balloon_2_2` 摆渡台面 `p_int` 整局为 0，动态台面被挤出 Token；抛掷被隐形围栏挡住 | 交互半径 `1.45m` 与执行器近场 `1.48/1.25/1.55m` 全部小于 `1.64m` 停靠距离；空台面按距离裁剪无动态保护；`HasClearThrowLOS` 用玩家障碍掩码 | v4.6：`REACH_INTERACT_R=1.95m` / 近场 `1.85m` + 站点导出 `is_dyn` 并预留 2 槽 + `GetThrowObstacleMask()` 改用 `Attachments` 层碰撞矩阵 + 动筏岸边判定 |
 
 ---
 

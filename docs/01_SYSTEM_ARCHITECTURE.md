@@ -1,13 +1,13 @@
 # 01 — 系统架构、观测/动作空间与双塔网络
 
-> **当前架构版本**：v4.4（实时对齐当前生产代码）
-> **更新日期**：2026-12-11
+> **当前架构版本**：v4.6（实时对齐当前生产代码）
+> **更新日期**：2026-12-13
 > **文档导航**：
 > - **本文**：全局架构、观测空间、动作与掩码、逐厨师技能承诺、独立双塔网络
 > - [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md)：连续时间 Semi-MDP GAE、多场景均衡、零出餐熵守卫、48 维离散里程碑好奇心与 43 关 PLR 课程
 > - [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)：Unity C# Mod 协议契约、Linux A100 部署、Seccomp 约束与运维命令
 > - [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md)：全 44 关机制覆盖矩阵、核心不变量清单与三级发版门禁
-> - [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)：代际演进（v1 → v4.3）、版本变更录、历史性能对照与历史 Bug 根因档案库
+> - [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)：代际演进（v1 → v4.6）、版本变更录、历史性能对照与历史 Bug 根因档案库
 
 ---
 
@@ -106,7 +106,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 | **Tier 1A** | 活体移动平台 `platform`（`PilotMovement` / `PilotRotation`） | 通常 `0..4` | 100% 必装；纯观测 Token（`entity_id = 0`），不直接点击 |
 | **Tier 1B** | **全部核心功能站**：`crate`, `serving`, `chopping_board`, `cooker_station`, `washing`, `plate_slot`, `bin`, `switch_portal` | 全 44 关最多 `26` | 按 `d_3` 排序 100% 必装，永不截断 |
 | **Tier 2** | **活体动态物品**：`plate`, `utensil`, `ingredient`, `extinguisher`（已剔除幽灵/预留/堆内子盘） | 预算 `MAX_ENT - tok - len(core_st)` | **在计算去重表 `item_host_ids` 之前**完成排序与预算截断，优先级：`(0) pinned_id > (1) 核心站点上物品 > (2) 地面/台面/传送带物品 > (3) 厨师手持物品`，同级按 `d_3` 排序。保证未装入的物品绝不会幽灵去重底层站点 |
-| **Tier 3** | **空普通台面 & 空传送带**（仅无物品格子；占物格子已由 Tier 2 物品代表） | 空台面 `K = 6` + 远端仅抛掷空台面 `≤ 2` + 空传送带 `K = 4` | 按 `d_3` 取最近 `K` 个（优先保活 `pinned_id`）；持可抛物时额外暴露最多 `2` 个同楼层（`|dy| < 1.5m`）且距离 `2.0..4.6m` 的空台面作为**仅抛掷目标**（`can_int = False, can_thr = True`）。全 44 关常规状态 Token 总数稳定 `≤ 68 < 96` |
+| **Tier 3** | **空普通台面 & 空传送带**（仅无物品格子；占物格子已由 Tier 2 物品代表） | 空台面 `K = 6` + 远端仅抛掷空台面 `≤ MAX_THROW_COUNTERS` + 空传送带 `K = 4` | 按 `d_3` 取最近 `K` 个（优先保活 `pinned_id`）；**v4.6 动态摆渡台面保护**：最多 `2` 个 `is_dyn=True` 且 `p_int` 可达的移动/副 `GridManager` 台面（如 `s_balloon_2_2` 的 `Server_Balloon`）先占位，静态台面不得把它们挤出；剩余槽位优先装 `p_int` 可达台面。持可抛物时额外暴露最多 `MAX_THROW_COUNTERS` 个同楼层（`|dy| < 1.5m`）空台面作为**仅抛掷目标**（`can_int = can_wrk = False, can_thr = True`），筛选依据是 C# 实时 `p_thr`（1.2–7.6m 内存在可达站位格），并优先跨岛目标（`p_int == 0`）。全 44 关常规状态 Token 总数稳定 `≤ 68 < 96` |
 
 #### 3.2.2 实体特征布局 `(96, 64)`
 
@@ -143,7 +143,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 - **实体指针技能 `0 .. 287`**：对每个实体 Token `e ∈ [0, 95]` 映射 3 种纯几何技能（动作索引 `3e + sk`）：
   - `sk = 0 → OP_INTERACT(entity_id)`：动态局部 A\* 导航对齐并执行原生交互（拾取/放置/合盘/倒料/上菜/切开关/进入或退出操盘台/走入玩家传送门）；
   - `sk = 1 → OP_WORK(entity_id)`：导航对齐并持续按住 `USE`（切菜/洗碗/灭火器远程喷射，完成瞬间早停）；
-  - `sk = 2 → OP_THROW_AT(entity_id)`：导航至无遮挡抛掷位、转向对齐并释放可抛食材。
+  - `sk = 2 → OP_THROW_AT(entity_id)`：导航至无遮挡抛掷位、转向对齐并释放可抛食材。**v4.6**：`teammate` Token 携带真实 Unity `id`，当 C# `mate_thr` 判定"队友可接 / 跨岛落点可达"时额外开放 `THROW_AT(teammate)`（`can_int = can_wrk = False`），用于 `s_rapids_2_1` 这类两筏分离关卡把食材直接扔给队友。
 - **全局兜底动作 `288 .. 296`**：
   - `288 → OP_WAIT`（原地等待约 `0.24s`）；
   - `289..296 → OP_RAW_MOVE`（D4 空间 8 方向原始移动，经 `invert_d4_vec` 反变换回世界坐标，各约 `0.40s`），用于 `is_piloting == True` 时精确驾驶 `PilotMovement / PilotRotation` 移动平台，或在极端窄缝中微调脱困。
@@ -152,7 +152,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 
 掩码 **100% 基于客观物理交互能力，不含任何菜谱匹配规则**，遵循以下五条规则：
 
-1. **优先直采 Unity 原生服务端真值**：真机运行时，C# 侧 `StateExtractor` 直接调用 Unity 服务端原生接口（`IHandlePickup.CanHandlePickup`、`IHandlePlacement.CanHandlePlacement`、`ClientInteractable.CanInteract`、`ServerAttachStation.CanAttachToSelf`、`IHandleCatch.CanHandleCatch`、`ServerThrowableItem.CanHandleThrow`），为每个站点和物品输出逐厨师位掩码 `p_int / p_wrk / p_thr`（bit 0 = 厨师 0，bit 1 = 厨师 1），Python 侧直接解码使用。离线静态单测回退至等价纯物理规则。
+1. **优先直采 Unity 原生服务端真值**：真机运行时，C# 侧 `StateExtractor` 直接调用 Unity 服务端原生接口（`IHandlePickup.CanHandlePickup`、`IHandlePlacement.CanHandlePlacement`、`ClientInteractable.CanInteract`、`ServerAttachStation.CanAttachToSelf`、`IHandleCatch.CanHandleCatch`、`ServerThrowableItem.CanHandleThrow`），为每个站点和物品输出逐厨师位掩码 `p_int / p_wrk / p_thr`（bit 0 = 厨师 0，bit 1 = 厨师 1），Python 侧直接解码使用。**v4.6 追加**：逐厨师 `mate_thr`（向队友投掷的合法性）、站点 `id`（Unity InstanceID）与 `is_dyn`（移动平台 / 副 `GridManager` 台面标记）。离线静态单测回退至等价纯物理规则。
 2. **一格一动作去重（物理所有者原则）**：当某可放置站点 `has_item == True` 且其承载物品已进入 Tier 2（`sid ∈ item_host_ids`）时，该格子的 `INTERACT / WORK / THROW_AT` 合法性统一归属顶层 `item` Token，底层站点 Token 保留供空间注意力感知，但全部动作置 `False`；若因预算极端受限物品未装入，自动保留底层站点合法性，防止死锁。
 3. **火焰独占与燃烧隔离**：Tier-0 `fire` Token 独占灭火 `OP_WORK`（`can_work = self_holding_ext`）；所有正在燃烧的站点（`on_fire`）及着火/位于燃烧站点上的物品（`on_fire | host_on_fire`）全部 3 类技能均屏蔽为 `False`，避免重复灭火动作与误触火场。
 4. **特殊物理实体约束**：
@@ -160,7 +160,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
    - **垃圾桶（`bin`）**：拒绝灭火器、脏盘堆及空容器（空盘/空锅投入垃圾桶为物理空操作）。
    - **可抛物（`PreparationContainer`）**：仅容器内无内容物时可投掷（严格匹配 `PreparationContainer.AllowThrowing()`）。
    - **空热源/搅拌台（`cooker_station`）**：仅接受匹配厨具或可烹饪容器，拒绝生食材/盘子/灭火器。
-   - **远端仅抛掷空台面**：Tier 3 额外暴露的 `2.0..4.6m` 空台面仅开放 `THROW_AT`（`can_int = can_wrk = False`），杜绝跨深渊行走卡死。
+   - **远端仅抛掷空台面（v4.6）**：Tier 3 额外暴露的空台面仅开放 `THROW_AT`（`can_int = can_wrk = False`）。是否合法不再看厨师当前位置的 `d2_c <= 4.6m`，而是直接查 C# 实时 `p_thr`（1.2–7.6m 内存在该厨师的可达站位格），并按 `(是否跨岛, d_2)` 排序优先装跨岛目标，最后按 `MAX_THROW_COUNTERS` 截断。这样 `s_rapids_2_1` 站在木筏上也能看到对岸的落点，杜绝"跨深渊行走卡死"。
 5. **操盘模式极简掩码（`is_piloting == True`）**：操盘状态下对任何实体发起技能都会立刻退出控制台；因此仅保留全部 9 个兜底动作（`WAIT` + 8 方向 `RAW_MOVE` 驾驶浮桥）以及**距离最近的 1 个非传送门 `switch_portal` 的 `INTERACT`（规范化退出控制台动作）**，其余所有实体动作全部屏蔽。
 
 ### 4.3 逐厨师事件驱动技能承诺（Per-Chef Skill Commitment）
