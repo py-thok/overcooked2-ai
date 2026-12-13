@@ -122,7 +122,7 @@
 
 <script>
 (() => {
-  const TOTAL_STEPS = 12000000;
+  let totalSteps = 18000000;
   const BATCH_TRAJS = 64;
   const MEM_LIMIT_GB = 128;
   const RSS_ALARM_GB = 105;
@@ -259,14 +259,14 @@
   }
 
   function kpis(r) {
-    const pct = Math.min(100, 100 * r.global_steps / TOTAL_STEPS);
+    const pct = Math.min(100, 100 * r.global_steps / totalSteps);
     $('progress-bar').style.width = pct.toFixed(1) + '%';
     const recent = rows.slice(-20).map(x => x.macro_tps).filter(v => v > 1);
     const tps = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
-    const remainH = tps > 0 ? Math.max(0, TOTAL_STEPS - r.global_steps) / tps / 3600 : 0;
+    const remainH = tps > 0 ? Math.max(0, totalSteps - r.global_steps) / tps / 3600 : 0;
     const eta = remainH > 0 ? `${remainH.toFixed(1)} h` : '—';
     const items = [
-      ['进度', `${pct.toFixed(1)}%`, `u${r.update} · ${(r.global_steps/1e6).toFixed(2)}M/${(TOTAL_STEPS/1e6).toFixed(0)}M · ETA ${eta}`],
+      ['进度', `${pct.toFixed(1)}%`, `u${r.update} · ${(r.global_steps/1e6).toFixed(2)}M/${(totalSteps/1e6).toFixed(0)}M · ETA ${eta}`],
       ['出餐/局', fmt(r.deliv_50, 2), '近 50 局'],
       ['得分', fmt(r.score_50, 1), `最高 ${fmt(r.score_max, 0)}`],
       ['Tier0 成功率', fmt(r.tier0_succ * 100, 1) + '%', `EMA ${fmt(r.tier0_ema, 1)}`],
@@ -373,6 +373,10 @@
       const res = await fetch('scene_audit.json?t=' + Date.now(), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const j = await res.json();
+      if (j.total_steps && Number(j.total_steps) > 0) {
+        totalSteps = Number(j.total_steps);
+        if (rows.length) kpis(rows[rows.length - 1]);
+      }
       sceneAudits = j.audits || [];
       renderSceneTable();
       renderSceneCharts();

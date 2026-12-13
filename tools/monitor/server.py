@@ -42,6 +42,22 @@ FIELDS = {
 
 
 RESUME_RE = re.compile(r"^\s*resume_ckpt:\s*['\"]?([^'\"#\n]+?)['\"]?\s*$")
+TOTAL_STEPS_RE = re.compile(r"^\s*total_steps:\s*(\d+)\s*$")
+
+
+def read_total_steps(metrics_path):
+    if not metrics_path:
+        return None
+    cfg_path = os.path.join(os.path.dirname(metrics_path), "config.yaml")
+    try:
+        with open(cfg_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = TOTAL_STEPS_RE.match(line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return None
 
 
 def newest_metrics():
@@ -265,7 +281,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
-            self._send_json({"log": log_name, "audits": audits})
+            self._send_json({"log": log_name, "audits": audits, "total_steps": read_total_steps(mpath)})
             return
         super().do_GET()
 
