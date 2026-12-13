@@ -19,18 +19,18 @@ model:
 
 env:
   game_dir: /home/coder/oc2_linux
-  num_envs: 64
+  num_envs: 96
   base_port: 8810
-  port_max: 10410
+  port_max: 11210
   max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
   use_subproc: true
-  num_proc_shards: 16
+  num_proc_shards: 24
   max_batch_wait_ms: 1.5
   max_steps: 2500
   d4_augment: true
-  max_rss_mb: 1150.0
+  max_rss_mb: 1600.0
   pin_cores: false
   fake_nprocs: 2
   stagger_episodes: true
@@ -82,7 +82,7 @@ env:
 ppo:
   rollout_steps: 96
   batch_trajs: 64
-  max_policy_lag: 4
+  max_policy_lag: 6
   chunk_len: 16
   batch_chunks: 128
   ppo_epochs: 4
@@ -121,4 +121,4 @@ plr:
   unsolved_floor: 0.3           # learnability priority floor for p(success) ~= 0 scenes
   frontier_mix: 0.75
   step_normalize: true          # v4.5: PLR shares are compute (step) shares, not episode shares
-  reset_unlocked_on_resume: true  # re-lock to Tier 0 when resuming older checkpoints
+  reset_unlocked_on_resume: false  # preserve unlocked tiers on v4.6 hot-resume
