@@ -1122,6 +1122,12 @@ class NativeObsBuilderV4:
                 cdx, cdz = apply_d4_vec(float(nxt[0]) - stx, float(nxt[2]) - stz, sym_id)
                 ent[i, 20] = _clip(cdx / SCALE, -2.0, 2.0)
                 ent[i, 21] = _clip(cdz / SCALE, -2.0, 2.0)
+            else:
+                svel = st.get("vel")
+                if svel and len(svel) >= 2:
+                    svx, svz = apply_d4_vec(float(svel[0]), float(svel[1]), sym_id)
+                    ent[i, 20] = _clip(svx / 5.0, -2.0, 2.0)
+                    ent[i, 21] = _clip(svz / 5.0, -2.0, 2.0)
 
             sp = st.get("spawns")
             if sp:
@@ -1133,6 +1139,7 @@ class NativeObsBuilderV4:
                 ent[i, 22 + COOK_STEP_TO_IDX[ctype]] = 1.0
 
             has_item = bool(st.get("has_item", False))
+            ent[i, 52] = 1.0 if st.get("is_dyn") else 0.0
             ent[i, 53] = 1.0 if st.get("is_flammable") else 0.0
             ent[i, 54] = 1.0 if st.get("choppable") else 0.0
             ent[i, 58] = 1.0 if st.get("is_prep") else 0.0
@@ -1275,6 +1282,11 @@ class NativeObsBuilderV4:
             ent[i, 17] = _clip(rz / SCALE, -2.5, 2.5)
             ent[i, 18] = _clip((iy - sy) / 3.0, -1.5, 1.5)
             ent[i, 19] = min(math.hypot(rx, rz) / SCALE, 3.0)
+            hvel = it.get("host_vel")
+            if hvel and len(hvel) >= 2:
+                hvx, hvz = apply_d4_vec(float(hvel[0]), float(hvel[1]), sym_id)
+                ent[i, 20] = _clip(hvx / 5.0, -2.0, 2.0)
+                ent[i, 21] = _clip(hvz / 5.0, -2.0, 2.0)
 
             kind = str(it.get("kind", ""))
             nm_l = str(it.get("name", "")).lower()

@@ -107,6 +107,7 @@
 <div class="grid" id="charts">
   <div class="card"><h2>出餐 / 得分（近 50 局）</h2><div class="chart-wrap"><canvas id="c-deliv"></canvas></div></div>
   <div class="card"><h2>Tier 出餐成功率</h2><div class="chart-wrap"><canvas id="c-tier"></canvas></div></div>
+  <div class="card"><h2>Tier 分数 EMA</h2><div class="chart-wrap"><canvas id="c-tier-ema"></canvas></div></div>
   <div class="card"><h2>吞吐 / 等待</h2><div class="chart-wrap"><canvas id="c-speed"></canvas></div></div>
   <div class="card"><h2>策略熵 / 熵系数</h2><div class="chart-wrap"><canvas id="c-ent"></canvas></div></div>
   <div class="card"><h2>价值头尺度 / 解释方差</h2><div class="chart-wrap"><canvas id="c-value"></canvas></div></div>
@@ -122,11 +123,14 @@
 
 <script>
 (() => {
-  let totalSteps = 18000000;
+  let totalSteps = 22000000;
   const BATCH_TRAJS = 64;
   const MEM_LIMIT_GB = 128;
   const RSS_ALARM_GB = 105;
   const PALETTE = ['#58a6ff', '#3fb950', '#d29922', '#f85149', '#bc8cff', '#39c5cf', '#ff7b72', '#8b949e'];
+  // Validated 4-slot categorical set for the tier charts (CVD-safe in both modes).
+  const TIER_LIGHT = ['#257de0', '#f47230', '#00b894', '#f2a600'];
+  const TIER_DARK = ['#338ced', '#e76624', '#00a888', '#d28e05'];
   let rows = [];
   let sceneAudits = [];
   let charts = {};
@@ -175,7 +179,7 @@
         scales: {
           x: { type: 'linear', grid: { color: css('--grid') }, ticks: { maxTicksLimit: 8 } },
           y: { position: 'left', grid: { color: css('--grid') }, beginAtZero: !!opts.zero, suggestedMin: opts.min, suggestedMax: opts.max },
-          y1: { position: 'right', grid: { drawOnChartArea: false }, beginAtZero: !!opts.zero1, suggestedMin: opts.min1, suggestedMax: opts.max1 },
+          y1: { display: series.some(s => s.axis === 'y1'), position: 'right', grid: { drawOnChartArea: false }, beginAtZero: !!opts.zero1, suggestedMin: opts.min1, suggestedMax: opts.max1 },
         },
       },
     });
@@ -194,7 +198,12 @@
       chart.data.labels = xs;
       chart.data.datasets.forEach((ds, i) => {
         const key = chart.$keys[i];
-        ds.data = data.map(r => (r[key] === undefined ? null : r[key]));
+        const s = chart.$series && chart.$series[i];
+        ds.data = data.map(r => {
+          if (r[key] === undefined) return null;
+          if (s && s.hideWhenLocked && r.unlocked_tiers !== undefined && r.unlocked_tiers <= s.tier) return null;
+          return r[key];
+        });
       });
       chart.update('none');
     }
@@ -202,7 +211,9 @@
 
   function bindKeys() {
     // series definitions are declared once; stash key order on the chart object
-    CHART_DEFS.forEach(([id, series]) => { if (charts[id]) charts[id].$keys = series.map(s => s.key); });
+    CHART_DEFS.forEach(([id, series]) => {
+      if (charts[id]) { charts[id].$keys = series.map(s => s.key); charts[id].$series = series; }
+    });
   }
 
   const CHART_DEFS = [
@@ -211,10 +222,16 @@
       { key: 'score_50', label: '得分', color: PALETTE[0], axis: 'y1' },
     ]],
     ['c-tier', [
-      { key: 'tier0_succ', label: 'Tier 0', color: PALETTE[0] },
-      { key: 'tier1_succ', label: 'Tier 1', color: PALETTE[1] },
-      { key: 'tier2_succ', label: 'Tier 2', color: PALETTE[2] },
-      { key: 'tier3_succ', label: 'Tier 3', color: PALETTE[3] },
+      { key: 'tier0_succ', label: 'Tier 0', tier: 0, hideWhenLocked: true },
+      { key: 'tier1_succ', label: 'Tier 1', tier: 1, hideWhenLocked: true },
+      { key: 'tier2_succ', label: 'Tier 2', tier: 2, hideWhenLocked: true },
+      { key: 'tier3_succ', label: 'Tier 3', tier: 3, hideWhenLocked: true },
+    ]],
+    ['c-tier-ema', [
+      { key: 'tier0_ema', label: 'Tier 0', tier: 0, hideWhenLocked: true },
+      { key: 'tier1_ema', label: 'Tier 1', tier: 1, hideWhenLocked: true },
+      { key: 'tier2_ema', label: 'Tier 2', tier: 2, hideWhenLocked: true },
+      { key: 'tier3_ema', label: 'Tier 3', tier: 3, hideWhenLocked: true },
     ]],
     ['c-speed', [
       { key: 'macro_tps', label: 'mstep/s', color: PALETTE[0] },
@@ -251,9 +268,14 @@
     ]],
   ];
 
+  function resolveSeries(series) {
+    const tp = window.matchMedia('(prefers-color-scheme: dark)').matches ? TIER_DARK : TIER_LIGHT;
+    return series.map((s, i) => s.tier === undefined ? s : { ...s, color: tp[s.tier] });
+  }
+
   function buildAll() {
     chartDefaults();
-    CHART_DEFS.forEach(([id, series]) => buildChart(id, series));
+    CHART_DEFS.forEach(([id, series]) => buildChart(id, resolveSeries(series)));
     bindKeys();
     updateCharts();
   }

@@ -86,6 +86,10 @@ namespace OC2StateBridge
         }
         private static readonly System.Collections.Generic.List<CachedStationInfo> _v4Stations = new System.Collections.Generic.List<CachedStationInfo>(128);
         private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationInitPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationPrevPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4StationVel = new System.Collections.Generic.Dictionary<int, Vector2>(64);
+        private static readonly System.Collections.Generic.HashSet<int> _v4StationDynNow = new System.Collections.Generic.HashSet<int>();
+        private static float _v4MotionPrevTime = -1f;
         private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
         private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
@@ -1002,6 +1006,7 @@ namespace OC2StateBridge
             WriteRound(w, flow);
             WritePlayers(w, sceneChanged);
             EnsureV4StationsCache(curScene, sceneChanged);
+            RefreshStationMotion(sceneChanged);
             RefreshItemHostMap();
             RefreshChefStatesAndFires();
             if (roundActive)
@@ -1559,6 +1564,52 @@ namespace OC2StateBridge
             }
         }
 
+        private static void RefreshStationMotion(bool sceneChanged)
+        {
+            float nowT = Time.time;
+            float dt = (!sceneChanged && _v4MotionPrevTime >= 0f) ? (nowT - _v4MotionPrevTime) : 0f;
+            _v4MotionPrevTime = nowT;
+            _v4StationDynNow.Clear();
+            _v4StationVel.Clear();
+            if (sceneChanged)
+            {
+                _v4StationPrevPos.Clear();
+            }
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null || !st.Go.activeInHierarchy) continue;
+                Vector3 pos = (st.Portal != null && st.Portal.m_teleportPoint != null)
+                    ? st.Portal.m_teleportPoint.position
+                    : st.Go.transform.position;
+                bool dynNow = st.IsDyn;
+                Vector3 ipos;
+                if (!dynNow && _v4StationInitPos.TryGetValue(st.Id, out ipos) && (pos - ipos).sqrMagnitude > 0.04f)
+                {
+                    dynNow = true;
+                }
+                Vector3 ppos;
+                if (dt > 1e-3f && dt < 5.0f && _v4StationPrevPos.TryGetValue(st.Id, out ppos))
+                {
+                    float vx = Mathf.Clamp((pos.x - ppos.x) / dt, -10f, 10f);
+                    float vz = Mathf.Clamp((pos.z - ppos.z) / dt, -10f, 10f);
+                    if (vx * vx + vz * vz > 0.0025f)
+                    {
+                        dynNow = true;
+                    }
+                    if (dynNow)
+                    {
+                        _v4StationVel[st.Id] = new Vector2(vx, vz);
+                    }
+                }
+                if (dynNow)
+                {
+                    _v4StationDynNow.Add(st.Id);
+                }
+                _v4StationPrevPos[st.Id] = pos;
+            }
+        }
+
         private static void RefreshItemHostMap()
         {
             _itemHostIdx.Clear();
@@ -1807,7 +1858,7 @@ namespace OC2StateBridge
             }
         }
 
-        private static void ComputeItemMasks(GameObject go, bool heldNow, bool isFlying, string hostKind, GameObject hostGo, bool onFire,
+        private static void ComputeItemMasks(GameObject go, bool heldNow, bool isFlying, string hostKind, GameObject hostGo, bool hostIsDyn, bool onFire,
             out int pInt, out int pWrk, out int pThr)
         {
             pInt = 0;
@@ -1847,6 +1898,30 @@ namespace OC2StateBridge
                         IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(effGo);
                         if (pl == null && effGo != go) pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(go);
                         canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                        if (canInt && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
+                        {
+                            // Pure physical no-op filter (symmetric with empty_container -> bin in ComputeStationMasks):
+                            // Pouring a non-empty plate onto an EMPTY clean plate on a stationary surface just swaps
+                            // which identical plate holds the dish (causing infinite plate-to-plate ping-pong).
+                            // Strictly preserve: (a) non-empty -> non-empty merging (cnt > 0 -> cnt > 0), and
+                            // (b) pouring onto an empty plate riding a moving shuttle (`hostIsDyn`) or `conveyor`.
+                            bool targetIsEmptyCleanPlate = false;
+                            if (go.GetComponent<ServerPlate>() != null)
+                            {
+                                targetIsEmptyCleanPlate = (GetContainerContentsCount(go) <= 0);
+                            }
+                            else if (go.GetComponent<CleanPlateStack>() != null)
+                            {
+                                ServerStack ss = go.GetComponent<ServerStack>();
+                                GameObject topPl = ss != null ? ss.InspectTopOfStack() : null;
+                                targetIsEmptyCleanPlate = (topPl == null || GetContainerContentsCount(topPl) <= 0);
+                            }
+                            bool targetOnMover = hostIsDyn || (hostKind == "conveyor");
+                            if (targetIsEmptyCleanPlate && !targetOnMover)
+                            {
+                                canInt = false;
+                            }
+                        }
                         if (_chefCanThrow[pi])
                         {
                             ICatchable catchable = held.RequestInterface<ICatchable>();
@@ -1888,6 +1963,10 @@ namespace OC2StateBridge
             if (newScene)
             {
                 _v4StationInitPos.Clear();
+                _v4StationPrevPos.Clear();
+                _v4StationVel.Clear();
+                _v4StationDynNow.Clear();
+                _v4MotionPrevTime = -1f;
                 _v4Platforms.Clear();
             }
 
@@ -2233,14 +2312,26 @@ namespace OC2StateBridge
                 w.Key("p_int"); w.Value(pInt);
                 w.Key("p_wrk"); w.Value(pWrk);
                 w.Key("p_thr"); w.Value(pThr);
-                bool dynNow = st.IsDyn;
+                bool dynNow = _v4StationDynNow.Contains(st.Id) || st.IsDyn;
                 if (!dynNow)
                 {
                     Vector3 ipos;
                     if (_v4StationInitPos.TryGetValue(st.Id, out ipos) && (pos - ipos).sqrMagnitude > 0.04f)
                         dynNow = true;
                 }
-                if (dynNow) { w.Key("is_dyn"); w.Value(true); }
+                if (dynNow)
+                {
+                    w.Key("is_dyn"); w.Value(true);
+                    Vector2 sv;
+                    if (_v4StationVel.TryGetValue(st.Id, out sv) && (sv.x * sv.x + sv.y * sv.y > 1e-4f))
+                    {
+                        w.Key("vel");
+                        w.BeginArray();
+                        w.Value(Mathf.Round(sv.x * 100f) / 100f);
+                        w.Value(Mathf.Round(sv.y * 100f) / 100f);
+                        w.EndArray();
+                    }
+                }
                 if (st.AttachStation != null) { w.Key("has_attach"); w.Value(true); }
                 if (!string.IsNullOrEmpty(st.Spawns)) { w.Key("spawns"); w.Value(st.Spawns); }
                 if (st.Choppable) { w.Key("choppable"); w.Value(true); }
@@ -2625,6 +2716,8 @@ namespace OC2StateBridge
                 GameObject hostGo = null;
                 bool onCooker = false;
                 bool hostOnFire = false;
+                bool hostIsDyn = false;
+                Vector2 hostVel = Vector2.zero;
                 if (!heldNow)
                 {
                     int hIdx;
@@ -2635,6 +2728,11 @@ namespace OC2StateBridge
                         hostGo = hst.Go;
                         hostKind = hst.IsMixingStation ? "mixing_station" : hst.Kind;
                         hostOnFire = _onFireIds.Contains(hostId);
+                        hostIsDyn = _v4StationDynNow.Contains(hostId) || hst.IsDyn;
+                        if (hostIsDyn)
+                        {
+                            _v4StationVel.TryGetValue(hostId, out hostVel);
+                        }
                         if (sch != null && hst.CookerComp != null)
                         {
                             try { onCooker = (hst.CookerComp.m_stationType == sch.GetRequiredStationType()); }
@@ -2650,6 +2748,18 @@ namespace OC2StateBridge
                 w.Key("host_kind"); w.Value(hostKind);
                 w.Key("on_cooker"); w.Value(onCooker);
                 if (hostOnFire) { w.Key("host_on_fire"); w.Value(true); }
+                if (hostIsDyn)
+                {
+                    w.Key("host_is_dyn"); w.Value(true);
+                    if (hostVel.x * hostVel.x + hostVel.y * hostVel.y > 1e-4f)
+                    {
+                        w.Key("host_vel");
+                        w.BeginArray();
+                        w.Value(Mathf.Round(hostVel.x * 100f) / 100f);
+                        w.Value(Mathf.Round(hostVel.y * 100f) / 100f);
+                        w.EndArray();
+                    }
+                }
                 bool selfOnFire = false;
                 ServerFlammable iflm = go.GetComponent<ServerFlammable>();
                 if (iflm != null)
@@ -2663,7 +2773,7 @@ namespace OC2StateBridge
                     }
                 }
                 int ipInt, ipWrk, ipThr;
-                ComputeItemMasks(go, heldNow, isFlying, hostKind, hostGo, selfOnFire || hostOnFire, out ipInt, out ipWrk, out ipThr);
+                ComputeItemMasks(go, heldNow, isFlying, hostKind, hostGo, hostIsDyn, selfOnFire || hostOnFire, out ipInt, out ipWrk, out ipThr);
                 w.Key("p_int"); w.Value(ipInt);
                 w.Key("p_wrk"); w.Value(ipWrk);
                 w.Key("p_thr"); w.Value(ipThr);

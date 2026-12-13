@@ -1492,6 +1492,116 @@ def test_dynamic_port_pool_skips_bound_zombie_port():
         zombie.close()
 
 
+def test_hierarchical_entropy_removes_raw_move_bias():
+    """Chain-rule hierarchical entropy must eliminate the +ln(8) flat-softmax subsidy on non-piloting RAW_MOVE
+    while preserving directional exploration within RAW_MOVE and full flat entropy when piloting."""
+    import math
+    from oc2_rl.real_native.train_native_real import compute_hierarchical_entropy
+    from oc2_rl.real_native.native_obs import MAX_ACTIONS, MAX_ENT, NUM_ENTITY_SKILLS
+
+    raw_start = MAX_ENT * NUM_ENTITY_SKILLS + 1  # 289
+    B = 4
+    am = torch.zeros((B, MAX_ACTIONS), dtype=torch.bool)
+    # 7 legal entity skills + WAIT (288) + all 8 RAW_MOVE (289..296)
+    am[:, [0, 3, 6, 9, 12, 15, 18, raw_start - 1]] = True
+    am[0, raw_start:] = True          # non-piloting, all 8 RAW_MOVE legal
+    am[1, raw_start:] = True          # piloting, all 8 RAW_MOVE legal
+    am[2, raw_start] = True           # non-piloting, only 1 RAW_MOVE legal -> exact match with H_flat
+    # row 3: non-piloting, 0 RAW_MOVE legal -> exact match with H_flat, zero NaN
+
+    # At macro-uniform equilibrium (each non-raw action has p=1/9, total Q=1/9, each of 8 raw dirs has q_d=1/72),
+    # raw_logits = -ln(8) relative to 0.0 -> gradient of H_hier wrt uniform shift of all 8 RAW_MOVE logits MUST be 0!
+    base = torch.zeros((B, MAX_ACTIONS), dtype=torch.float32)
+    base[0, raw_start:] = -math.log(8.0)
+    base[1, raw_start:] = -math.log(8.0)
+    shift = torch.zeros((B, 1), dtype=torch.float32, requires_grad=True)
+    logits = base.clone()
+    logits = logits + torch.cat([torch.zeros((B, raw_start)), shift.expand(B, 8)], dim=-1)
+    is_pil = torch.tensor([0.0, 1.0, 0.0, 0.0], dtype=torch.float32)
+
+    ent_bonus, ent_flat = compute_hierarchical_entropy(logits, am, is_pil)
+    assert torch.isfinite(ent_bonus).all() and torch.isfinite(ent_flat).all()
+    # Piloting, 1-raw, and 0-raw rows must match H_flat exactly
+    assert torch.allclose(ent_bonus[1], ent_flat[1], atol=1e-6)
+    assert torch.allclose(ent_bonus[2], ent_flat[2], atol=1e-6)
+    assert torch.allclose(ent_bonus[3], ent_flat[3], atol=1e-6)
+
+    # Non-piloting row 0: ZERO gradient on uniform shift of RAW_MOVE logits at Q = 1/(K_ent+2)!
+    ent_bonus[0].backward(retain_graph=True)
+    assert abs(float(shift.grad[0].item())) < 1e-5, f"Non-piloting H_hier still biased Q: grad={shift.grad[0].item()}"
+    # Piloting row 1: keeps full flat +ln(8) gradient!
+    shift.grad.zero_()
+    ent_bonus[1].backward()
+    assert float(shift.grad[1].item()) > 0.15, f"Piloting row lost flat entropy gradient: grad={shift.grad[1].item()}"
+
+    # Non-piloting directional exploration gradient MUST still push an uneven RAW_MOVE direction back toward uniform!
+    lg2 = torch.zeros((1, MAX_ACTIONS), dtype=torch.float32, requires_grad=True)
+    am2 = am[0:1]
+    lg2_in = lg2 + torch.tensor([[0.0] * raw_start + [2.0] + [0.0] * 7], dtype=torch.float32)
+    eb2, _ = compute_hierarchical_entropy(lg2_in, am2, torch.tensor([0.0]))
+    eb2.sum().backward()
+    g_dom = float(lg2.grad[0, raw_start].item())
+    g_other = float(lg2.grad[0, raw_start + 1].item())
+    assert g_dom < g_other, f"Directional exploration gradient lost: g_dom={g_dom}, g_other={g_other}"
+
+
+def test_dynamic_carrier_is_dyn_and_velocity_d4_equivariant():
+    """Dynamic moving stations/items must encode is_dyn and D4-equivariant velocity into entity dims
+    without mutating curiosity_state (zero Noisy-TV)."""
+    import copy
+    import json
+    from oc2_rl.real_native.native_obs import apply_d4_vec
+
+    li_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "data", "levels", "s_balloon_2_2", "levelinfo.json",
+    )
+    with open(li_path, "r", encoding="utf-8") as f:
+        li = json.load(f)
+    builder = NativeObsBuilderV4(li)
+    base_state = {
+        "round": {"time_remaining": 180.0, "score": 0, "combo": 0, "multiplier": 1, "deliveries": 0},
+        "players": [
+            {"id": 10, "pos": [15.0, 0.0, 5.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None, "raw_ok": 255},
+            {"id": 11, "pos": [2.0, 0.0, 5.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None, "raw_ok": 255},
+        ],
+        "stations": [
+            {"id": 100, "kind": "counter", "pos": [14.0, 0.0, 5.0], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+            {"id": 101, "kind": "counter", "pos": [12.0, 0.0, 4.8], "has_item": False, "is_dyn": True, "vel": [-2.5, 1.0], "p_int": 1, "p_wrk": 0, "p_thr": 0},
+            {"id": 102, "kind": "counter", "pos": [11.0, 0.0, 4.8], "has_item": True, "is_dyn": True, "vel": [-2.5, 1.0], "p_int": 0, "p_wrk": 0, "p_thr": 0},
+        ],
+        "items": [
+            {"id": 200, "kind": "plate", "name": "Plate", "pos": [11.0, 0.5, 4.8], "host_id": 102, "host_kind": "counter",
+             "host_is_dyn": True, "host_vel": [-2.5, 1.0], "contents": [], "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        ],
+        "orders": [],
+        "fires": [],
+        "sinks": [],
+        "platforms": [],
+    }
+    static_state = copy.deepcopy(base_state)
+    static_state["stations"][1].pop("is_dyn"); static_state["stations"][1].pop("vel")
+    static_state["stations"][2].pop("is_dyn"); static_state["stations"][2].pop("vel")
+    static_state["items"][0].pop("host_is_dyn"); static_state["items"][0].pop("host_vel")
+
+    obs_stat = builder.build_pair(static_state, (0, 0), (1.0, 1.0), 0.0, 0.0, sym_id=0)[0]
+    for sym_id in range(8):
+        obs = builder.build_pair(base_state, (0, 0), (1.0, 1.0), 0.0, 0.0, sym_id=sym_id)[0]
+        # ZERO curiosity Noisy-TV!
+        assert np.allclose(obs.curiosity_state, obs_stat.curiosity_state, atol=1e-7)
+        evx, evz = apply_d4_vec(-2.5, 1.0, sym_id)
+        idx_stat_c = int(np.where(obs.entity_ids == 100)[0][0])
+        idx_dyn_c = int(np.where(obs.entity_ids == 101)[0][0])
+        idx_item = int(np.where(obs.entity_ids == 200)[0][0])
+        assert obs.entities[idx_stat_c, 52] == 0.0
+        assert obs.entities[idx_dyn_c, 52] == 1.0
+        assert abs(float(obs.entities[idx_dyn_c, 20]) - evx / 5.0) < 1e-5
+        assert abs(float(obs.entities[idx_dyn_c, 21]) - evz / 5.0) < 1e-5
+        assert abs(float(obs.entities[idx_item, 20]) - evx / 5.0) < 1e-5
+        assert abs(float(obs.entities[idx_item, 21]) - evz / 5.0) < 1e-5
+
+
+
 
 
 

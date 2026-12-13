@@ -44,6 +44,7 @@ from oc2_rl.real_native.native_obs import (
     MAX_ACTIONS,
     MAX_ENT,
     NATIVE_CURIOSITY_DIM,
+    NUM_ENTITY_SKILLS,
 )
 from oc2_rl.real_native.real_plr import REAL_CAMPAIGN_TIERS, RealCampaignPLR
 
@@ -174,6 +175,55 @@ def compute_per_traj_ent_coefs(
         if sc and sc in plr.succ_ema:
             out[b] = float(plr.ent_coef(sc, ent_start, ent_end, progress))
     return out
+
+
+def compute_hierarchical_entropy(
+    logits_f: torch.Tensor,
+    safe_am: torch.Tensor,
+    is_piloting: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute `(ent_bonus_step, ent_flat_step)` in FP32 with chain-rule RAW_MOVE debiasing.
+
+    By the chain rule of Shannon entropy, flat entropy over `[entity_skills, WAIT, 8x RAW_MOVE]` is:
+        H_flat = H_macro(p_ent, p_wait, Q) + Q * H_dir(q_1/Q .. q_8/Q),   Q = sum(q_1..q_8).
+    In flat PPO, `Q * H_dir` injects an artificial `+ln(8) ~= +2.08` nat gradient subsidy toward
+    raising total RAW_MOVE probability Q on non-piloting steps.
+
+    When `is_piloting < 0.5`, replacing `Q * H_dir` with `Q.detach() * H_dir` eliminates the
+    spurious `+ln(8)` bias on Q while keeping all 8 RAW_MOVE directions legal and uniformly explored
+    whenever RAW_MOVE is used. When `is_piloting >= 0.5`, exact `H_flat` is preserved.
+    """
+    raw_start = MAX_ENT * NUM_ENTITY_SKILLS + 1  # 289 (WAIT is 288)
+    masked_logits = logits_f.masked_fill(~safe_am, -1e9)
+    log_p = F.log_softmax(masked_logits, dim=-1)
+    p = torch.exp(log_p) * safe_am.float()
+    ent_flat = -(p * log_p).sum(dim=-1)
+
+    p_non_raw = p[..., :raw_start]
+    log_p_non_raw = log_p[..., :raw_start]
+    h_non_raw = -(p_non_raw * log_p_non_raw).sum(dim=-1)
+
+    raw_mask = safe_am[..., raw_start:]
+    raw_count = raw_mask.sum(dim=-1)
+    q = p[..., raw_start:].sum(dim=-1)
+    q_clamped = q.clamp_min(1e-12)
+    h_q = torch.where(q > 1e-12, -q * torch.log(q_clamped), torch.zeros_like(q))
+    h_macro = h_non_raw + h_q
+
+    has_raw2 = raw_count >= 2
+    safe_raw_mask = raw_mask.clone()
+    no_raw = ~raw_mask.any(dim=-1)
+    if no_raw.any():
+        safe_raw_mask[no_raw, 0] = True
+    raw_logits = logits_f[..., raw_start:].masked_fill(~safe_raw_mask, -1e9)
+    log_q_cond = F.log_softmax(raw_logits, dim=-1)
+    q_cond = torch.exp(log_q_cond) * safe_raw_mask.float()
+    h_dir = -(q_cond * log_q_cond).sum(dim=-1)
+    h_dir = torch.where(has_raw2, h_dir, torch.zeros_like(h_dir))
+
+    ent_hier = h_macro + q.detach() * h_dir
+    ent_for_bonus = torch.where(is_piloting > 0.5, ent_flat, ent_hier)
+    return ent_for_bonus, ent_flat
 
 
 def build_ppo_optimizer(
@@ -711,10 +761,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     new_lp = dist.log_prob(mb_act)
                     dec_mask = (safe_am.sum(dim=-1) > 1).float()
                     dec_denom = dec_mask.sum().clamp_min(1.0)
-                    ent_step = dist.entropy()
+                    ent_step_bonus, ent_step = compute_hierarchical_entropy(logits.float(), safe_am, mb_g[..., 11].float())
                     ent_val = (ent_step * dec_mask).sum() / dec_denom
                     mb_ec = c_ec[mb].unsqueeze(1).expand(B, 2).reshape(B * 2, 1)
-                    ent_bonus = (mb_ec * ent_step * dec_mask).sum() / dec_denom
+                    ent_bonus = (mb_ec * ent_step_bonus * dec_mask).sum() / dec_denom
 
                     log_ratio = new_lp - mb_old_lp.float()
                     ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
@@ -1455,10 +1505,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     new_lp = dist.log_prob(mb_act)
                     dec_mask = (safe_am.sum(dim=-1) > 1).float()
                     dec_denom = dec_mask.sum().clamp_min(1.0)
-                    ent_step = dist.entropy()
+                    ent_step_bonus, ent_step = compute_hierarchical_entropy(logits.float(), safe_am, mb_g[..., 11].float())
                     ent_val = (ent_step * dec_mask).sum() / dec_denom
                     mb_ec = c_ec[mb].unsqueeze(1).expand(B, 2).reshape(B * 2, 1)
-                    ent_bonus = (mb_ec * ent_step * dec_mask).sum() / dec_denom
+                    ent_bonus = (mb_ec * ent_step_bonus * dec_mask).sum() / dec_denom
 
                     mb_prox_lp = c_prox_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len).float()
                     log_ratio = new_lp - mb_prox_lp
