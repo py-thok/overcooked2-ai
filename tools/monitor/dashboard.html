@@ -118,11 +118,14 @@
   <div class="card"><h2>分关卡出餐 / 局（历史）</h2><div class="chart-wrap"><canvas id="c-scene-deliv"></canvas></div></div>
   <div class="card"><h2>分关卡采样占比（历史）</h2><div class="chart-wrap"><canvas id="c-scene-samp"></canvas></div></div>
 </div>
-<footer>数据源：当前 run 的 <code>metrics.jsonl</code>（每轮）与训练日志的 <code>[Scene Audit]</code>（每 25 轮）。全局指标每 5 秒刷新，分关卡每 10 秒刷新。红线口径见 docs/04 Gate C。</footer>
+<footer>数据源：当前 run 的 <code>metrics.jsonl</code>（每轮）与训练日志的 <code>[Scene Audit]</code>（每 20 轮）。全局指标每 5 秒刷新，分关卡每 10 秒刷新。红线口径见 docs/04 Gate C。</footer>
 
 <script>
 (() => {
-  const TOTAL_STEPS = 8000000;
+  const TOTAL_STEPS = 12000000;
+  const BATCH_TRAJS = 64;
+  const MEM_LIMIT_GB = 128;
+  const RSS_ALARM_GB = 105;
   const PALETTE = ['#58a6ff', '#3fb950', '#d29922', '#f85149', '#bc8cff', '#39c5cf', '#ff7b72', '#8b949e'];
   let rows = [];
   let sceneAudits = [];
@@ -244,7 +247,7 @@
     ]],
     ['c-int', [
       { key: 'r_int', label: 'r_int', color: PALETTE[4] },
-      { key: 'int_dead_trajs', label: 'intDead (/32)', color: PALETTE[3], axis: 'y1' },
+      { key: 'int_dead_trajs', label: `intDead (/${BATCH_TRAJS})`, color: PALETTE[3], axis: 'y1' },
     ]],
   ];
 
@@ -260,7 +263,7 @@
     $('progress-bar').style.width = pct.toFixed(1) + '%';
     const recent = rows.slice(-20).map(x => x.macro_tps).filter(v => v > 1);
     const tps = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
-    const remainH = tps > 0 ? (TOTAL_STEPS - r.global_steps) / 1e6 / tps : 0;
+    const remainH = tps > 0 ? Math.max(0, TOTAL_STEPS - r.global_steps) / tps / 3600 : 0;
     const eta = remainH > 0 ? `${remainH.toFixed(1)} h` : '—';
     const items = [
       ['进度', `${pct.toFixed(1)}%`, `u${r.update} · ${(r.global_steps/1e6).toFixed(2)}M/${(TOTAL_STEPS/1e6).toFixed(0)}M · ETA ${eta}`],
@@ -269,7 +272,7 @@
       ['Tier0 成功率', fmt(r.tier0_succ * 100, 1) + '%', `EMA ${fmt(r.tier0_ema, 1)}`],
       ['吞吐', fmt(r.macro_tps, 0), 'mstep/s'],
       ['cdMask', fmt(r.cd_masked * 100, 1) + '%', '被剪枝动作步占比'],
-      ['RSS', fmt(r.rss_gb, 1) + ' G', '限额 64 G'],
+      ['RSS', fmt(r.rss_gb, 1) + ' G', `进程合计 · 限额 ${MEM_LIMIT_GB} G`],
     ];
     $('kpis').innerHTML = items.map(([l, v, s]) =>
       `<div class="kpi"><div class="label">${l}</div><div class="value">${v}</div><div class="sub">${s}</div></div>`).join('');
@@ -282,12 +285,12 @@
 
   function alarms(r) {
     const out = [];
-    if (r.rss_gb > 42) out.push(alarmChip(`RSS ${fmt(r.rss_gb,1)}G 逼近 42/64G`));
+    if (r.rss_gb > RSS_ALARM_GB) out.push(alarmChip(`RSS ${fmt(r.rss_gb,1)}G 逼近 ${RSS_ALARM_GB}/${MEM_LIMIT_GB}G`));
     if (r.kl_lag > 0.05) out.push(alarmChip(`kl_lag ${fmt(r.kl_lag,3)} > 0.05`));
     if (r.clip_frac > 0.3) out.push(alarmChip(`clip ${fmt(r.clip_frac,2)} > 0.3`));
     if (r.incap_frac > 0.1) out.push(alarmChip(`incap ${fmt(r.incap_frac,2)} > 0.1`));
     if (r.stall_frac > 0.25) out.push(alarmChip(`stall ${fmt(r.stall_frac,2)} > 0.25`, 'warn'));
-    if (r.int_dead_trajs > 16) out.push(alarmChip(`intDead ${r.int_dead_trajs}/32 > 16`));
+    if (r.int_dead_trajs > BATCH_TRAJS / 2) out.push(alarmChip(`intDead ${r.int_dead_trajs}/${BATCH_TRAJS} > ${BATCH_TRAJS/2}`));
     if (r.ent < 0.4) out.push(alarmChip(`熵 ${fmt(r.ent,2)} 疑似坍缩`));
     if (r.ev_int < 0.3) out.push(alarmChip(`ev_int ${fmt(r.ev_int,2)} < 0.3`));
     if (r.cd_masked > 0.5) out.push(alarmChip(`cdMask ${fmt(r.cd_masked*100,0)}% 超过一半`, 'warn'));
@@ -304,7 +307,7 @@
     const table = $('scene-table');
     const last = sceneAudits[sceneAudits.length - 1];
     if (!last) {
-      table.innerHTML = '<tbody><tr><td class="dim">暂无 Scene Audit 数据（每 25 轮输出一次）</td></tr></tbody>';
+      table.innerHTML = '<tbody><tr><td class="dim">暂无 Scene Audit 数据（每 20 轮输出一次）</td></tr></tbody>';
       $('scene-hint').textContent = '';
       return;
     }

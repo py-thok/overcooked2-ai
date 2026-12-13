@@ -20,7 +20,7 @@ ROOT = os.path.expanduser("~/overcooked-agent")
 MON = os.path.join(ROOT, "monitor")
 LOG_DIR = os.path.join(ROOT, "logs")
 
-AUDIT_RE = re.compile(r"\[Scene Audit @ upd (\d+)")
+AUDIT_RE = re.compile(r"\[Scene Audit @ upd\s+(\d+)")
 SCENE_RE = re.compile(
     r"^\s+(\S+)\s*\|\s*samp=\s*([\d.]+)%\s+ema=\s*(-?[\d.]+)\s+"
     r"(?:succ=\s*([\d.]+)\s+)?(?:dEMA=\s*(-?[\d.]+)\s+)?del=\s*([\d.]+)\(\s*(\d+)ep\)"
