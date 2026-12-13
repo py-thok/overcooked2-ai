@@ -1428,4 +1428,49 @@ def test_v46_chopped_bun_no_curiosity_exploit_and_always_visible_shuttle_and_plr
     assert pmap2["s_balloon_2_2"] < pmap["s_balloon_2_2"], "Graduated holdout should leave frontier pool!"
 
 
+def test_per_scene_confidence_gated_ent_coef():
+    """Per-scene ent_coef must keep mastered review scenes smoothly annealed when a new tier unlocks,
+    keep unsolved/new scenes at ent_start, and resist premature collapse from a single lucky delivery."""
+    from oc2_rl.real_native.train_native_real import compute_per_traj_ent_coefs
+
+    plr = RealCampaignPLR(
+        tiers=[["s_sushi_1_1"], ["s_wizard_3_1", "s_wizard_3_2"]],
+        start_unlocked_tiers=1,
+        unlock_frac=0.8,
+        unlock_min_deliv=1.0,
+        seed=0,
+    )
+    # Master Tier 0 (15 episodes with deliveries) -> unlocks Tier 1
+    for _ in range(15):
+        plr.record_episode("s_sushi_1_1", score=200.0, deliveries=5.0)
+    assert plr.unlocked_tiers == 2
+
+    # Late in training (progress=0.8), Tier 1 just unlocked with 0% delivery:
+    # - Solved review scene `s_sushi_1_1` MUST anneal to 0.012 + (0.003 - 0.012) * 0.8 = 0.0048
+    # - Brand-new `s_wizard_3_1` MUST stay at full ent_start = 0.012
+    ecs = compute_per_traj_ent_coefs(
+        ["s_sushi_1_1", "s_wizard_3_1", "unknown_scene"],
+        plr=plr,
+        ent_start=0.012,
+        ent_end=0.003,
+        progress=0.8,
+        fallback_ent_coef=0.012,
+    )
+    assert abs(float(ecs[0]) - 0.0048) < 1e-6, f"Solved review scene failed to anneal: {ecs[0]}"
+    assert abs(float(ecs[1]) - 0.012) < 1e-6, f"Unsolved frontier scene dropped prematurely: {ecs[1]}"
+    assert abs(float(ecs[2]) - 0.012) < 1e-6
+
+    # Single lucky delivery on visit 1 of `s_wizard_3_1`: conf=0.1 -> ent_coef stays near ent_start (0.0111)
+    plr.record_episode("s_wizard_3_1", score=20.0, deliveries=1.0)
+    ec_lucky = plr.ent_coef("s_wizard_3_1", 0.012, 0.003, progress=0.8)
+    assert abs(ec_lucky - (0.012 + (0.003 - 0.012) * 0.1)) < 1e-6, f"1-visit lucky spike collapsed ent_coef: {ec_lucky}"
+
+    # After 12 consistent deliveries on `s_wizard_3_1`, it smoothly anneals to match progress=0.8
+    for _ in range(12):
+        plr.record_episode("s_wizard_3_1", score=150.0, deliveries=4.0)
+    ec_solved = plr.ent_coef("s_wizard_3_1", 0.012, 0.003, progress=0.8)
+    assert abs(ec_solved - 0.0048) < 1e-6, f"Consistently solved scene failed to anneal: {ec_solved}"
+
+
+
 

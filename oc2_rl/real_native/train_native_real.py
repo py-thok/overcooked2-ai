@@ -154,6 +154,28 @@ def compute_guarded_ent_coef(
     return float(ent_start) + (float(ent_end) - float(ent_start)) * eff_prog
 
 
+def compute_per_traj_ent_coefs(
+    traj_scenes: List[str],
+    plr: Optional[RealCampaignPLR],
+    ent_start: float,
+    ent_end: float,
+    progress: float,
+    fallback_ent_coef: float,
+) -> np.ndarray:
+    """Per-trajectory entropy coefficients aligned with per-scene `curiosity_coef`.
+
+    Each trajectory uses its own scene's confidence-gated `plr.ent_coef(...)` so already-mastered
+    review scenes anneal smoothly toward `ent_end` while unsolved/new-tier scenes retain `ent_start`.
+    """
+    out = np.full((len(traj_scenes),), float(fallback_ent_coef), dtype=np.float32)
+    if plr is None:
+        return out
+    for b, sc in enumerate(traj_scenes):
+        if sc and sc in plr.succ_ema:
+            out[b] = float(plr.ent_coef(sc, ent_start, ent_end, progress))
+    return out
+
+
 def build_ppo_optimizer(
     agent: nn.Module,
     lr_actor: float,
@@ -599,6 +621,18 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 update_proportion=float(c_cfg.get("rnd_update_proportion", 0.25)),
             )
 
+            sync_scenes = list(getattr(env, "cur_scenes", [""] * E))
+            if len(sync_scenes) != E:
+                sync_scenes = [""] * E
+            ent_coefs_b = compute_per_traj_ent_coefs(
+                traj_scenes=sync_scenes,
+                plr=plr,
+                ent_start=float(p_cfg.get("ent_coef_start", 0.015)),
+                ent_end=float(p_cfg.get("ent_coef_end", 0.004)),
+                progress=progress,
+                fallback_ent_coef=ent_coef,
+            )
+            ent_coef = float(np.mean(ent_coefs_b)) if ent_coefs_b.size > 0 else float(ent_coef)
             adv_comb, _ = combine_advantages_scaled(
                 adv_ext, adv_int, [""] * E, None, int_coef, int_coef, int_coef,
                 ext_scale=float(agent.critic.v_ext_head.sigma.item()),
@@ -626,6 +660,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
             c_adv = torch.as_tensor(to_chunks(adv_comb), device=device)
             c_ret_e = torch.as_tensor(to_chunks(ret_ext), device=device)
             c_ret_i = torch.as_tensor(to_chunks(ret_int), device=device)
+            c_ec = torch.as_tensor(np.tile(ent_coefs_b, n_chunks_t), device=device, dtype=torch.float32)
 
             batch_chunks = min(int(p_cfg.get("batch_chunks", 32)), N_chunks)
             ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
@@ -676,7 +711,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     new_lp = dist.log_prob(mb_act)
                     dec_mask = (safe_am.sum(dim=-1) > 1).float()
                     dec_denom = dec_mask.sum().clamp_min(1.0)
-                    ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
+                    ent_step = dist.entropy()
+                    ent_val = (ent_step * dec_mask).sum() / dec_denom
+                    mb_ec = c_ec[mb].unsqueeze(1).expand(B, 2).reshape(B * 2, 1)
+                    ent_bonus = (mb_ec * ent_step * dec_mask).sum() / dec_denom
 
                     log_ratio = new_lp - mb_old_lp.float()
                     ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))
@@ -690,7 +728,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
                     ve_p_n = agent.critic.v_ext_head.normalize(ve_pred.float())
                     vi_p_n = agent.critic.v_int_head.normalize(vi_pred.float())
                     vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
-                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+                    loss = pg_loss + 0.5 * vf_loss - ent_bonus
 
                     opt.zero_grad(set_to_none=True)
                     scaler.scale(loss).backward()
@@ -1254,6 +1292,17 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             )
 
             traj_scenes = [str(it.get("scene", "")) for it in collected]
+            ent_c_start = float(p_cfg.get("ent_coef_start", 0.015))
+            ent_c_end = float(p_cfg.get("ent_coef_end", 0.004))
+            ent_coefs_b = compute_per_traj_ent_coefs(
+                traj_scenes=traj_scenes,
+                plr=plr,
+                ent_start=ent_c_start,
+                ent_end=ent_c_end,
+                progress=progress,
+                fallback_ent_coef=ent_coef,
+            )
+            ent_coef = float(np.mean(ent_coefs_b)) if ent_coefs_b.size > 0 else float(ent_coef)
             int_c_start = float(c_cfg.get("int_coef_start", 0.35))
             int_c_end = float(c_cfg.get("int_coef_end", 0.04))
             adv_comb, betas_b = combine_advantages_scaled(
@@ -1316,6 +1365,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             c_adv = torch.as_tensor(to_chunks(adv_comb), device=device)
             c_ret_e = torch.as_tensor(to_chunks(ret_ext), device=device)
             c_ret_i = torch.as_tensor(to_chunks(ret_int), device=device)
+            c_ec = torch.as_tensor(np.tile(ent_coefs_b, n_chunks_t), device=device, dtype=torch.float32)
 
             batch_chunks = min(int(p_cfg.get("batch_chunks", 64)), N_chunks)
             ppo_epochs = int(p_cfg.get("ppo_epochs", 4))
@@ -1405,7 +1455,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     new_lp = dist.log_prob(mb_act)
                     dec_mask = (safe_am.sum(dim=-1) > 1).float()
                     dec_denom = dec_mask.sum().clamp_min(1.0)
-                    ent_val = (dist.entropy() * dec_mask).sum() / dec_denom
+                    ent_step = dist.entropy()
+                    ent_val = (ent_step * dec_mask).sum() / dec_denom
+                    mb_ec = c_ec[mb].unsqueeze(1).expand(B, 2).reshape(B * 2, 1)
+                    ent_bonus = (mb_ec * ent_step * dec_mask).sum() / dec_denom
 
                     mb_prox_lp = c_prox_lp[mb].transpose(1, 2).reshape(B * 2, chunk_len).float()
                     log_ratio = new_lp - mb_prox_lp
@@ -1422,7 +1475,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                     ve_p_n = agent.critic.v_ext_head.normalize(ve_pred.float())
                     vi_p_n = agent.critic.v_int_head.normalize(vi_pred.float())
                     vf_loss = 0.5 * F.smooth_l1_loss(ve_p_n, ve_t, beta=1.0) + 0.5 * F.smooth_l1_loss(vi_p_n, vi_t, beta=1.0)
-                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_val
+                    loss = pg_loss + 0.5 * vf_loss - ent_bonus
 
                     opt.zero_grad(set_to_none=True)
                     scaler.scale(loss).backward()

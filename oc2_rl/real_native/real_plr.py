@@ -116,6 +116,22 @@ class RealCampaignPLR:
         frac = min(max(self.succ_ema[scene], 0.0), 1.0)
         return float(coef_start + (coef_end - coef_start) * frac)
 
+    def ent_coef(self, scene: str, ent_start: float, ent_end: float, progress: float) -> float:
+        """Per-scene confidence-gated entropy coefficient.
+
+        Solved scenes (`visits >= 10` and high `succ_ema`) anneal smoothly with global `progress` toward `ent_end`,
+        never jumping back up when a later tier unlocks. Unsolved or newly unlocked scenes (`visits < 10` or low
+        `succ_ema`) keep full exploration near `ent_start`, with a 10-episode confidence ramp preventing a single
+        lucky delivery on visit 1 from prematurely collapsing entropy.
+        """
+        prog = min(max(float(progress), 0.0), 1.0)
+        if scene not in self.succ_ema or self.visits.get(scene, 0) == 0:
+            return float(ent_start)
+        conf = min(1.0, float(self.visits[scene]) / 10.0)
+        deliv_prog = conf * min(max(self.succ_ema[scene], 0.0), 1.0)
+        eff_prog = min(prog, deliv_prog)
+        return float(ent_start + (ent_end - ent_start) * eff_prog)
+
     def record_learning_potential(self, scene: str, lp: float) -> None:
         if scene in self.lp_ema and math.isfinite(lp):
             val = max(0.05, min(float(lp), 10.0))
