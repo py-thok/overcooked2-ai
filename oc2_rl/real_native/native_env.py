@@ -310,6 +310,7 @@ class OC2NativeRealEnv:
         stall_cooldown_move: float = 3.0,  # 1.5m released too early on rafts/travelators carrying the chef
         seed: int = 0,
         windowed: bool = False,
+        boot_sem: Any = None,
     ):
         self.game_dir = os.path.abspath(game_dir)
         self._port_pool = port_pool
@@ -340,6 +341,7 @@ class OC2NativeRealEnv:
         self._spawn_time: float = time.time()
         self.rng = random.Random(seed)
         self.windowed = bool(windowed)
+        self._boot_sem = boot_sem
 
         self._proc: Optional[subprocess.Popen] = None
         self._cli: Optional[BridgeClient] = None
@@ -474,10 +476,12 @@ class OC2NativeRealEnv:
         st_stat = self._cli.get_status()
         t_boot = time.time()
         from_cold_boot = False
-        while st_stat.get("scene") in ("Boot", "Ident", "", None) and time.time() - t_boot < 50.0:
+        while st_stat.get("scene") in ("Boot", "Ident", "", None) and time.time() - t_boot < 55.0:
             from_cold_boot = True
             time.sleep(0.45)
             st_stat = self._cli.get_status()
+        if st_stat.get("scene") in ("Boot", "Ident", "", None):
+            raise RuntimeError(f"Timeout waiting for StartScreen on port {self.port} (scene={st_stat.get('scene')!r})")
 
         if st_stat.get("scene") == "StartScreen":
             from_cold_boot = True
@@ -572,10 +576,27 @@ class OC2NativeRealEnv:
 
         raise RuntimeError(f"Timeout loading/resetting {scene} on port {self.port} ({last_dbg})")
 
+    def _needs_spawn(self) -> bool:
+        if self._proc is None or self._proc.poll() is not None or self._cli is None:
+            return True
+        if self.max_rss_mb > 0:
+            self._last_rss_mb = _read_rss_mb(self._proc.pid)
+            if self._last_rss_mb > self.max_rss_mb:
+                return True
+        return False
+
     def reset(self, scene: Optional[str] = None, sym_id: Optional[int] = None) -> List[NativeObsV4]:
         target_scene = scene or self.rng.choice(self.scenes)
         for attempt in range(7):
+            acquired_sem = False
             try:
+                if self._boot_sem is not None and self._needs_spawn():
+                    while not self._closing:
+                        if self._boot_sem.acquire(timeout=0.5):
+                            acquired_sem = True
+                            break
+                    if self._closing:
+                        raise RuntimeError("Env closing while waiting for boot semaphore")
                 self._ensure_alive()
                 st, li_json = self._load_or_reset_scene(target_scene)
                 break
@@ -587,10 +608,17 @@ class OC2NativeRealEnv:
                     f"proc_age={time.time() - self._spawn_time:.0f}s]",
                     flush=True,
                 )
-                if attempt == 6:
+                if attempt == 6 or self._closing:
                     raise
+                self.close(release_port=False)
+                self._closing = False
                 time.sleep(0.35 * (attempt + 1))
-                self._spawn_process()
+            finally:
+                if acquired_sem:
+                    try:
+                        self._boot_sem.release()
+                    except Exception:
+                        pass
 
         self._obs_builder = NativeObsBuilderV4(li_json)
         self._eps_since_spawn += 1

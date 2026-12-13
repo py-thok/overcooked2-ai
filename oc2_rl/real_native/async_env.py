@@ -219,6 +219,9 @@ def _async_shard_main(
                         cur_probs_box[0] = np.asarray(msg[2], dtype=np.float64) if msg[2] is not None else None
                 elif tag == "STOP":
                     stop_evt.set()
+                    for e in envs:
+                        if e is not None:
+                            e._closing = True
                     for ev in infer_events:
                         ev.set()
                     for ev in slot_events:
@@ -226,6 +229,9 @@ def _async_shard_main(
                     break
         except (EOFError, OSError):
             stop_evt.set()
+            for e in envs:
+                if e is not None:
+                    e._closing = True
             for ev in infer_events:
                 ev.set()
             for ev in slot_events:
@@ -253,35 +259,26 @@ def _async_shard_main(
             first_ep_max_steps=max_steps,  # No artificial stagger needed in async mode!
             ep_jitter_steps=16,
             seed=int(env_kwargs["seed"]) + g_i * 97,
+            boot_sem=boot_sem,
         )
         envs[loc_i] = env
 
-        # Global cross-shard paced cold boot: never stampede >12 simultaneous Unity cold boots!
-        acquired = False
-        try:
-            while not stop_evt.is_set():
-                if boot_sem.acquire(timeout=0.5):
-                    acquired = True
-                    break
-            if stop_evt.is_set():
-                return
-            time.sleep(0.08 * (shard_idx % 8) + 0.08 * loc_i)
-            if stop_evt.is_set():
-                return
-            obs_pair = env.reset(scene=init_scenes[loc_i])
-        except Exception as e:
-            print(f"[AsyncShard {shard_idx} env={g_i}] initial boot failed: {e}", flush=True)
+        # Paced cold boot (env.reset itself acquires global cross-shard boot_sem whenever spawning!)
+        time.sleep(0.08 * (shard_idx % 8) + 0.08 * loc_i)
+        obs_pair = None
+        while not stop_evt.is_set():
+            try:
+                obs_pair = env.reset(scene=init_scenes[loc_i])
+                break
+            except Exception as e:
+                print(f"[AsyncShard {shard_idx} env={g_i}] initial boot retry after error: {e}", flush=True)
+                time.sleep(2.0)
+        if stop_evt.is_set() or obs_pair is None:
             try:
                 env.close()
             except Exception:
                 pass
             return
-        finally:
-            if acquired:
-                try:
-                    boot_sem.release()
-                except Exception:
-                    pass
 
         if env._proc is not None:
             env_rss_mb[loc_i] = _read_rss_mb(env._proc.pid)
@@ -386,13 +383,15 @@ def _async_shard_main(
                         ep_records.append((ep_scene, ep_sc, ep_del, int(env._step_count)))
                     if stop_evt.is_set():
                         return
-                    try:
-                        obs_pair = env.reset(scene=_sample_scene(rng))
-                    except Exception as e:
-                        print(f"[AsyncShard {shard_idx} env={g_i}] reset failed (retrying): {e}", flush=True)
-                        if stop_evt.is_set():
-                            return
-                        obs_pair = env.reset(scene=_sample_scene(rng))
+                    while not stop_evt.is_set():
+                        try:
+                            obs_pair = env.reset(scene=_sample_scene(rng))
+                            break
+                        except Exception as e:
+                            print(f"[AsyncShard {shard_idx} env={g_i}] reset failed (retrying): {e}", flush=True)
+                            time.sleep(2.0)
+                    if stop_evt.is_set():
+                        return
                     prev_done = True
                 else:
                     obs_pair = next_obs
@@ -551,9 +550,9 @@ class AsyncNativeV4Pool:
         self._stop_evt = threading.Event()
         self._closed = False
 
-        # Spawn shard processes with a shared cross-shard cold-boot semaphore (max 12 concurrent cold boots)
+        # Spawn shard processes with a shared cross-shard spawn semaphore (max 8 concurrent spawns/cold-boots!)
         ctx = mp.get_context("spawn")
-        self._boot_sem = ctx.Semaphore(12)
+        self._boot_sem = ctx.Semaphore(8)
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []
@@ -873,12 +872,23 @@ class AsyncNativeV4Pool:
                 conn.close()
             except Exception:
                 pass
+        # Wait for all shards in parallel with a single shared 14s deadline (never N * 10s serial hang!)
+        deadline = time.time() + 14.0
         for p in self._procs:
             try:
-                p.join(timeout=10.0)
+                rem = max(0.05, deadline - time.time())
+                p.join(timeout=rem)
+            except Exception:
+                pass
+        for p in self._procs:
+            try:
                 if p.is_alive():
                     p.terminate()
-                    p.join(timeout=2.0)
+            except Exception:
+                pass
+        for p in self._procs:
+            try:
+                p.join(timeout=1.5)
             except Exception:
                 pass
         self.views = {}

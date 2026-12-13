@@ -19,14 +19,14 @@ model:
 
 env:
   game_dir: /home/coder/oc2_linux
-  num_envs: 80
+  num_envs: 64
   base_port: 8810
-  port_max: 10810
+  port_max: 10410
   max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
   use_subproc: true
-  num_proc_shards: 20
+  num_proc_shards: 16
   max_batch_wait_ms: 1.5
   max_steps: 2500
   d4_augment: true
