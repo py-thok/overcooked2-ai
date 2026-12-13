@@ -649,7 +649,7 @@ class NativeObsBuilderV4:
                             )
                         if on_brd:
                             n_raw_on_board += 1
-                elif cn and (cn in self.choppable_ings or "chopped" in nm_l):
+                elif cn and (cn in self.choppable_ings):
                     work_prog_sum += 1.0
                     sl = self._slot_of(cn)
                     if sl >= 0:
@@ -1302,7 +1302,7 @@ class NativeObsBuilderV4:
 
             on = it.get("order_node")
             cn = canonical_ingredient_name(str(on)) if on else ""
-            is_finished_chop = (not is_plate) and (not is_utensil) and (not is_ext) and (not is_workable) and bool(cn) and (cn in self.choppable_ings or "chopped" in nm_l)
+            is_finished_chop = (not is_plate) and (not is_utensil) and (not is_ext) and (not is_workable) and bool(cn) and (cn in self.choppable_ings)
 
             ent[i, 52] = 1.0 if is_plate else (0.5 if is_utensil else (-1.0 if is_ext else 0.0))
             ent[i, 53] = 1.0 if (is_dirty or bool(it.get("is_burning", False)) or bool(it.get("is_overmixed", False))) else 0.0
@@ -1401,17 +1401,19 @@ class NativeObsBuilderV4:
                     chosen_counters.append(c)
                     chosen_ids.add(cid)
                     break
-        # v4.6: Reserve up to 2 slots for moving/secondary-GridManager counters that are currently
-        # interact-reachable (e.g. s_balloon_2_2 Server_Balloon shuttle counters), so stationary counters
-        # around the hobs can never evict the docked shuttle!
+        # v4.6: Always reserve up to 2 slots for moving/secondary-GridManager counters (e.g. s_balloon_2_2
+        # Server_Balloon shuttle counters), preferring currently interact-reachable ones first so stationary
+        # counters around the hobs can never evict the shuttle (neither when docked nor while approaching!).
         dyn_added = 0
-        for _, _, c in empty_counters:
-            if len(chosen_counters) >= MAX_EMPTY_COUNTERS or dyn_added >= 2:
-                break
-            cid = int(c.get("id") or 0)
-            if cid not in chosen_ids and c.get("is_dyn") and (
-                ("p_int" not in c) or bool(int(c["p_int"]) & self_bit)
-            ):
+        for only_reachable_dyn in (True, False):
+            for _, _, c in empty_counters:
+                if len(chosen_counters) >= MAX_EMPTY_COUNTERS or dyn_added >= 2:
+                    break
+                cid = int(c.get("id") or 0)
+                if cid in chosen_ids or not c.get("is_dyn"):
+                    continue
+                if only_reachable_dyn and ("p_int" in c) and not (int(c["p_int"]) & self_bit):
+                    continue
                 chosen_counters.append(c)
                 chosen_ids.add(cid)
                 dyn_added += 1

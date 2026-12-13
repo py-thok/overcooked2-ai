@@ -190,7 +190,14 @@ class RealCampaignPLR:
         if not unlocked:
             return [], []
         if self.unlocked_tiers > 1:
-            fw = self._pool_probs(self.tiers[self.unlocked_tiers - 1])
+            # Keep any un-iced lower-tier holdouts (e.g. the 1 remaining Tier-1 scene when unlock_frac=0.8
+            # opened Tier 2) inside the active frontier pool until they break the ice, instead of starving them!
+            frontier_pool = list(self.tiers[self.unlocked_tiers - 1])
+            for ti in range(self.unlocked_tiers - 1):
+                for s in self.tiers[ti]:
+                    if self.visits[s] < 10 or self.deliv_ema[s] < self.unlock_min_deliv:
+                        frontier_pool.append(s)
+            fw = self._pool_probs(frontier_pool)
             aw = self._pool_probs(unlocked)
             m = self.frontier_mix
             probs = [m * fw.get(s, 0.0) + (1.0 - m) * aw.get(s, 0.0) for s in unlocked]

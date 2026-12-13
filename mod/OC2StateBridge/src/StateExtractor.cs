@@ -139,10 +139,27 @@ namespace OC2StateBridge
                 new System.Collections.Generic.Dictionary<long, float>(1024),
                 new System.Collections.Generic.Dictionary<long, float>(1024),
             };
+        // First portal station index in `_v4Stations` required to reach each cell (-1 = directly walkable without portals).
+        private static readonly System.Collections.Generic.Dictionary<long, int>[] _reachFirstPortal =
+            new System.Collections.Generic.Dictionary<long, int>[2]
+            {
+                new System.Collections.Generic.Dictionary<long, int>(1024),
+                new System.Collections.Generic.Dictionary<long, int>(1024),
+            };
+        // Live travelator velocity on reachable cells (only populated on travelator tiles; empty on normal kitchens).
+        private static readonly System.Collections.Generic.Dictionary<long, Vector2>[] _reachTrav =
+            new System.Collections.Generic.Dictionary<long, Vector2>[2]
+            {
+                new System.Collections.Generic.Dictionary<long, Vector2>(64),
+                new System.Collections.Generic.Dictionary<long, Vector2>(64),
+            };
         private static readonly int[] _reachAlias = new int[2] { 0, 1 };
         private static readonly System.Collections.Generic.Queue<long> _reachQ = new System.Collections.Generic.Queue<long>(1024);
         private static readonly System.Collections.Generic.Dictionary<long, float> _probeCache = new System.Collections.Generic.Dictionary<long, float>(4096);
+        private static readonly System.Collections.Generic.Dictionary<long, Vector2> _probeTravCache = new System.Collections.Generic.Dictionary<long, Vector2>(256);
         private static readonly System.Collections.Generic.Dictionary<long, long> _reachParent = new System.Collections.Generic.Dictionary<long, long>(1024);
+        private static readonly System.Collections.Generic.Dictionary<long, float> _reachCost = new System.Collections.Generic.Dictionary<long, float>(1024);
+        private static readonly System.Collections.Generic.List<long> _reachOpen = new System.Collections.Generic.List<long>(256);
         private static readonly System.Collections.Generic.List<Vector3> _reachPathTmp = new System.Collections.Generic.List<Vector3>(128);
         public static int LastReachCells0;
         public static int LastReachCells1;
@@ -153,7 +170,46 @@ namespace OC2StateBridge
             return (((long)(gx + 1000000)) << 32) | (uint)(gz + 1000000);
         }
 
-        private static bool ProbeReachCell(int gx, int gz, float refY, int lm, int om, out float floorY)
+        /// <summary>Snap an elevated point (e.g. a portal m_teleportPoint floating +1m above the floor, or a mid-teleport chef) down to the nearest real floor beneath it.</summary>
+        public static bool TrySnapToFloor(Vector3 pos, int landscapeMask, out float floorY)
+        {
+            floorY = pos.y;
+            Vector3 origin = new Vector3(pos.x, pos.y + 0.55f, pos.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.35f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool found = false;
+            float bestY = -1e9f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                if (h.point.y > pos.y + 0.45f) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (h.point.y > bestY)
+                {
+                    bestY = h.point.y;
+                    floorY = h.point.y;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        private static bool IsRampStepPassable(int gx1, int gz1, float y1, int gx2, int gz2, float y2, int lm)
+        {
+            float dy = Mathf.Abs(y2 - y1);
+            if (dy <= 0.65f) return true;
+            if (dy > 0.92f) return false;
+            // Steep staircase/arch (e.g. s_wizard_3_1 / s_wizard_3_2): allow up to 0.92m ONLY if the midpoint
+            // has continuous floor cleanly bridging y1 and y2 (rejects vertical 1.0m retaining walls!).
+            Vector3 mid = new Vector3((gx1 + gx2) * 0.5f * REACH_CELL, (y1 + y2) * 0.5f, (gz1 + gz2) * 0.5f * REACH_CELL);
+            float midY;
+            return HasExactFloorPoint(mid, (y1 + y2) * 0.5f, lm, out midY) &&
+                   Mathf.Abs(midY - y1) <= 0.62f && Mathf.Abs(y2 - midY) <= 0.62f;
+        }
+
+        private static bool ProbeReachCell(int gx, int gz, float refY, int lm, int om, out float floorY, out Vector2 travVel)
         {
             int yb = Mathf.RoundToInt(refY * 2f);
             long ck = ReachKey(gx, gz) ^ ((long)(yb & 0xFF) << 56);
@@ -161,22 +217,35 @@ namespace OC2StateBridge
             if (_probeCache.TryGetValue(ck, out cached))
             {
                 floorY = cached;
+                if (!_probeTravCache.TryGetValue(ck, out travVel)) travVel = Vector2.zero;
                 return !float.IsNaN(cached);
             }
-            Vector2 tv;
-            byte fl = ProbeCellFast(new Vector3(gx * REACH_CELL, refY, gz * REACH_CELL), refY, lm, om, out floorY, out tv);
-            bool ok = (fl & 1) != 0;
+            Vector3 worldPt = new Vector3(gx * REACH_CELL, refY, gz * REACH_CELL);
+            byte fl = ProbeCellFast(worldPt, refY, lm, om, out floorY, out travVel);
+            // Require exact floor (or narrow bridged seam) right under the cell center so SphereCast(0.24m)
+            // never marks cliff-edge air cells (e.g. s_mine_4_3 bridge rim) as walkable waypoints!
+            bool ok = ((fl & 1) != 0) && !IsPointOpenChasm(new Vector3(worldPt.x, floorY, worldPt.z), floorY, lm, om);
             _probeCache[ck] = ok ? floorY : float.NaN;
+            if (ok && (fl & 16) != 0) _probeTravCache[ck] = travVel;
             return ok;
         }
 
-        private static void ReachFlood(System.Collections.Generic.Dictionary<long, float> cells, Vector3 seed, int lm, int om)
+        private static void ReachFlood(System.Collections.Generic.Dictionary<long, float> cells,
+            System.Collections.Generic.Dictionary<long, int> firstPortals,
+            System.Collections.Generic.Dictionary<long, Vector2> travMap,
+            Vector3 seed, int firstPortalIdx, int lm, int om)
         {
+            float snappedY;
+            float seedY = TrySnapToFloor(seed, lm, out snappedY) ? snappedY : seed.y;
             int sx = Mathf.RoundToInt(seed.x / REACH_CELL);
             int sz = Mathf.RoundToInt(seed.z / REACH_CELL);
             long sk = ReachKey(sx, sz);
             if (cells.ContainsKey(sk)) return;
-            cells[sk] = seed.y;  // seed cell is always "reachable" (chef stands there, possibly overlapping a counter edge)
+            cells[sk] = seedY;  // seed cell is always "reachable" (chef or portal exit stands above it)
+            firstPortals[sk] = firstPortalIdx;
+            float sFy; Vector2 sTv;
+            if (ProbeReachCell(sx, sz, seedY, lm, om, out sFy, out sTv) && (sTv.x * sTv.x + sTv.y * sTv.y > 0.01f))
+                travMap[sk] = sTv;
             _reachQ.Clear();
             _reachQ.Enqueue(sk);
             while (_reachQ.Count > 0 && cells.Count < REACH_MAX_CELLS)
@@ -191,33 +260,49 @@ namespace OC2StateBridge
                     int nz = gz + (d == 2 ? 1 : (d == 3 ? -1 : 0));
                     long nk = ReachKey(nx, nz);
                     if (cells.ContainsKey(nk)) continue;
-                    float fy;
-                    if (!ProbeReachCell(nx, nz, cy, lm, om, out fy)) continue;
-                    if (Mathf.Abs(fy - cy) > 0.65f) continue;  // PlayerControls step height
+                    float fy; Vector2 tv;
+                    if (!ProbeReachCell(nx, nz, cy, lm, om, out fy, out tv)) continue;
+                    if (!IsRampStepPassable(gx, gz, cy, nx, nz, fy, lm)) continue;
                     cells[nk] = fy;
+                    firstPortals[nk] = firstPortalIdx;
+                    if (tv.x * tv.x + tv.y * tv.y > 0.01f) travMap[nk] = tv;
                     _reachQ.Enqueue(nk);
                 }
             }
         }
 
-        private static bool CellsNear(System.Collections.Generic.Dictionary<long, float> cells, Vector3 p, float rMin, float rMax, float maxDy)
+        private static bool CellsNearSigned(System.Collections.Generic.Dictionary<long, float> cells,
+            System.Collections.Generic.Dictionary<long, int> firstPortals, bool directOnly,
+            Vector3 p, float rMin, float rMax, float minDy, float maxDy, out long bestKey)
         {
+            bestKey = -1L;
             int r = Mathf.CeilToInt(rMax / REACH_CELL);
             float rMin2 = rMin * rMin, rMax2 = rMax * rMax;
             int boxArea = (2 * r + 1) * (2 * r + 1);
+            float bestD2 = 1e9f;
             if (boxArea > cells.Count)
             {
                 foreach (var kv in cells)
                 {
-                    if (Mathf.Abs(kv.Value - p.y) > maxDy) continue;
+                    float dy = p.y - kv.Value;
+                    if (dy < minDy || dy > maxDy) continue;
+                    if (directOnly)
+                    {
+                        int fp;
+                        if (firstPortals != null && firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
+                    }
                     int cgx = (int)((kv.Key >> 32) - 1000000);
                     int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
                     float ex = cgx * REACH_CELL - p.x;
                     float ez = cgz * REACH_CELL - p.z;
                     float d2 = ex * ex + ez * ez;
-                    if (d2 >= rMin2 && d2 <= rMax2) return true;
+                    if (d2 >= rMin2 && d2 <= rMax2 && d2 < bestD2)
+                    {
+                        bestD2 = d2;
+                        bestKey = kv.Key;
+                    }
                 }
-                return false;
+                return bestKey != -1L;
             }
             int gx = Mathf.RoundToInt(p.x / REACH_CELL);
             int gz = Mathf.RoundToInt(p.z / REACH_CELL);
@@ -225,20 +310,30 @@ namespace OC2StateBridge
             {
                 for (int dz = -r; dz <= r; dz++)
                 {
+                    long k = ReachKey(gx + dx, gz + dz);
                     float fy;
-                    if (!cells.TryGetValue(ReachKey(gx + dx, gz + dz), out fy)) continue;
+                    if (!cells.TryGetValue(k, out fy)) continue;
+                    float dy = p.y - fy;
+                    if (dy < minDy || dy > maxDy) continue;
+                    if (directOnly)
+                    {
+                        int fp;
+                        if (firstPortals != null && firstPortals.TryGetValue(k, out fp) && fp != -1) continue;
+                    }
                     float ex = (gx + dx) * REACH_CELL - p.x;
                     float ez = (gz + dz) * REACH_CELL - p.z;
                     float d2 = ex * ex + ez * ez;
-                    if (d2 < rMin2 || d2 > rMax2) continue;
-                    if (Mathf.Abs(fy - p.y) > maxDy) continue;
-                    return true;
+                    if (d2 >= rMin2 && d2 <= rMax2 && d2 < bestD2)
+                    {
+                        bestD2 = d2;
+                        bestKey = k;
+                    }
                 }
             }
-            return false;
+            return bestKey != -1L;
         }
 
-        /// <summary>Flood-fill the walkable floor reachable by each chef (shared probe cache, player portals followed).</summary>
+        /// <summary>Flood-fill the walkable floor reachable by each chef (shared probe cache, floor-snapped player portals tracked).</summary>
         private static void ComputeReachability()
         {
             _reachValid = false;
@@ -246,21 +341,32 @@ namespace OC2StateBridge
             int lm, om;
             GetPhysicsMasks(out lm, out om);
             _probeCache.Clear();
+            _probeTravCache.Clear();
             for (int ci = 0; ci < 2; ci++)
             {
                 _reachCells[ci].Clear();
+                _reachFirstPortal[ci].Clear();
+                _reachTrav[ci].Clear();
                 _reachAlias[ci] = ci;
                 if (ci >= _players.Length || _players[ci] == null) continue;
                 Vector3 pp = _players[ci].transform.position;
+                long pKey = ReachKey(Mathf.RoundToInt(pp.x / REACH_CELL), Mathf.RoundToInt(pp.z / REACH_CELL));
+                int fp0;
                 if (ci == 1 && _reachCells[0].Count > 0 &&
-                    _reachCells[0].ContainsKey(ReachKey(Mathf.RoundToInt(pp.x / REACH_CELL), Mathf.RoundToInt(pp.z / REACH_CELL))))
+                    _reachFirstPortal[0].TryGetValue(pKey, out fp0) && fp0 == -1)
                 {
-                    _reachAlias[1] = 0;  // same connected region: share the flood fill
-                    continue;
+                    float fy0 = _reachCells[0][pKey];
+                    if (Mathf.Abs(pp.y - fy0) <= 1.2f)
+                    {
+                        _reachAlias[1] = 0;  // same directly-walkable floor region: share flood fill & portal table
+                        continue;
+                    }
                 }
                 System.Collections.Generic.Dictionary<long, float> cells = _reachCells[ci];
-                ReachFlood(cells, pp, lm, om);
-                // Follow player teleportals (TeleportalPlayerSender) up to 4 hops.
+                System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[ci];
+                System.Collections.Generic.Dictionary<long, Vector2> travMap = _reachTrav[ci];
+                ReachFlood(cells, firstPortals, travMap, pp, -1, lm, om);
+                // Follow player teleportals (TeleportalPlayerSender) up to 4 hops, snapping exitPos to real floor!
                 for (int hop = 0; hop < 4; hop++)
                 {
                     bool grew = false;
@@ -269,12 +375,18 @@ namespace OC2StateBridge
                         CachedStationInfo st = _v4Stations[i];
                         if (st.Portal == null || !st.AcceptsPlayer || st.Portal.m_exitPortal == null || st.Go == null || !st.Go.activeInHierarchy) continue;
                         Vector3 entry = st.Portal.m_teleportPoint != null ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
-                        if (!CellsNear(cells, entry, 0f, 1.0f, 1.2f)) continue;
+                        long nearKey;
+                        if (!CellsNearSigned(cells, firstPortals, false, entry, 0f, 1.35f, -0.45f, 1.45f, out nearKey)) continue;
+                        int nearFp = -1;
+                        firstPortals.TryGetValue(nearKey, out nearFp);
+                        int hopFirstPortal = (nearFp == -1) ? i : nearFp;
                         Teleportal exitTp = st.Portal.m_exitPortal.GetComponent<Teleportal>();
                         Vector3 exitPos = (exitTp != null && exitTp.m_teleportPoint != null) ? exitTp.m_teleportPoint.position : st.Portal.m_exitPortal.transform.position;
+                        float snappedExitY;
+                        if (TrySnapToFloor(exitPos, lm, out snappedExitY)) exitPos.y = snappedExitY;
                         long ek = ReachKey(Mathf.RoundToInt(exitPos.x / REACH_CELL), Mathf.RoundToInt(exitPos.z / REACH_CELL));
                         if (cells.ContainsKey(ek)) continue;
-                        ReachFlood(cells, exitPos, lm, om);
+                        ReachFlood(cells, firstPortals, travMap, exitPos, hopFirstPortal, lm, om);
                         grew = true;
                     }
                     if (!grew) break;
@@ -285,26 +397,64 @@ namespace OC2StateBridge
             _reachValid = true;
         }
 
-        /// <summary>Chef `ci` can stand next to `p` (INTERACT / WORK range). True when reachability is unavailable.</summary>
-        public static bool IsReachableFor(int ci, Vector3 p)
+        public static bool HasTravelatorsFor(int ci)
         {
-            if (!_reachValid || ci < 0 || ci > 1) return true;
-            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
-            if (cells.Count == 0) return true;
-            return CellsNear(cells, p, 0f, REACH_INTERACT_R, 1.3f);
+            if (ci < 0 || ci > 1) return false;
+            return _reachTrav[_reachAlias[ci]].Count > 0;
         }
 
-        /// <summary>Chef `ci` can reach a stand cell 1.2-4.4m from `p` (THROW_AT range).</summary>
-        public static bool IsThrowReachableFor(int ci, Vector3 p)
+        /// <summary>Chef `ci` can stand next to `p` (INTERACT / WORK range, portal hops allowed when directOnly=false).</summary>
+        public static bool IsReachableFor(int ci, Vector3 p, bool directOnly = false, float minDy = -0.55f, float maxDy = 0.82f)
         {
             if (!_reachValid || ci < 0 || ci > 1) return true;
-            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
             if (cells.Count == 0) return true;
-            return CellsNear(cells, p, REACH_THROW_MIN, REACH_THROW_MAX, 1.2f);
+            long dummy;
+            return CellsNearSigned(cells, _reachFirstPortal[al], directOnly, p, 0f, REACH_INTERACT_R, minDy, maxDy, out dummy);
+        }
+
+        /// <summary>If `goalPos` is reachable for chef `ci` ONLY via a player portal, returns the first portal's entry GameObject and teleport point.</summary>
+        public static bool TryGetPortalToGoal(int ci, Vector3 goalPos, bool isPortalGoal, out GameObject portalGo, out Vector3 portalEntryPos)
+        {
+            portalGo = null;
+            portalEntryPos = goalPos;
+            if (ci < 0 || ci > 1) return false;
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
+            if (cells.Count == 0) return false;
+            float minDy = isPortalGoal ? -0.45f : -0.55f;
+            float maxDy = isPortalGoal ? 1.45f : 0.82f;
+            long directKey;
+            if (CellsNearSigned(cells, firstPortals, true, goalPos, 0f, REACH_INTERACT_R, minDy, maxDy, out directKey))
+                return false;  // Directly reachable on current floor without any portal!
+            long portalKey;
+            if (!CellsNearSigned(cells, firstPortals, false, goalPos, 0f, REACH_INTERACT_R, minDy, maxDy, out portalKey))
+                return false;
+            int pIdx;
+            if (!firstPortals.TryGetValue(portalKey, out pIdx) || pIdx < 0 || pIdx >= _v4Stations.Count)
+                return false;
+            CachedStationInfo pst = _v4Stations[pIdx];
+            if (pst.Go == null || pst.Portal == null || !pst.Go.activeInHierarchy) return false;
+            portalGo = pst.Go;
+            portalEntryPos = (pst.Portal.m_teleportPoint != null) ? pst.Portal.m_teleportPoint.position : pst.Go.transform.position;
+            return true;
+        }
+
+        /// <summary>Chef `ci` can reach a directly-walkable stand cell 1.2-7.6m from `p` (THROW_AT range).</summary>
+        public static bool IsThrowReachableFor(int ci, Vector3 p, float minDy = -0.55f, float maxDy = 1.35f)
+        {
+            if (!_reachValid || ci < 0 || ci > 1) return true;
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            if (cells.Count == 0) return true;
+            long dummy;
+            return CellsNearSigned(cells, _reachFirstPortal[al], true, p, REACH_THROW_MIN, REACH_THROW_MAX, minDy, maxDy, out dummy);
         }
 
         /// <summary>
-        /// Best throw stand point for chef `ci` among its reachable cells (last snapshot): 1.3-7.5m from the target,
+        /// Best throw stand point for chef `ci` among its directly-walkable reachable cells (last snapshot): 1.3-7.6m from the target,
         /// clear throw line of sight, strongly preferring bank cells within reliable parabola landing range (<=5.8m).
         /// Used by SkillExecutor THROW_AT navigation.
         /// </summary>
@@ -312,14 +462,19 @@ namespace OC2StateBridge
         {
             stand = tgt;
             if (ci < 0 || ci > 1) return false;
-            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
             if (cells.Count == 0) return false;
             int tom = GetThrowObstacleMask();
             System.Collections.Generic.List<KeyValuePairF> cands = new System.Collections.Generic.List<KeyValuePairF>(64);
             foreach (var kv in cells)
             {
+                int fp;
+                if (firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
                 float fy = kv.Value;
-                if (Mathf.Abs(fy - tgt.y) > 1.2f) continue;
+                float dy = tgt.y - fy;
+                if (dy < -0.55f || dy > 1.35f) continue;
                 int cgx = (int)((kv.Key >> 32) - 1000000);
                 int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
                 Vector3 c = new Vector3(cgx * REACH_CELL, fy, cgz * REACH_CELL);
@@ -352,24 +507,30 @@ namespace OC2StateBridge
         }
 
         /// <summary>
-        /// Zero-PhysX global BFS fallback over the last snapshot's `_reachCells` graph for long detours
-        /// (e.g. s_balloon_1_5's 9.6m central counter bar that exceeds SkillExecutor's local 15x15 A* window).
+        /// Zero-PhysX global pathfinder over the last snapshot's directly-walkable `_reachCells` graph
+        /// (handles long detours, multi-story staircases, and upstream-penalized fast travelator loops!).
         /// </summary>
         public static bool TryPlanReachPath(int ci, Vector3 startPos, Vector3 goalPos, bool walkOntoGoal, Vector3[] outWaypoints, out int outCount)
         {
             outCount = 0;
             if (ci < 0 || ci > 1 || outWaypoints == null || outWaypoints.Length == 0) return false;
-            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[_reachAlias[ci]];
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
+            System.Collections.Generic.Dictionary<long, Vector2> travMap = _reachTrav[al];
             if (cells.Count == 0) return false;
 
             long startKey = ReachKey(Mathf.RoundToInt(startPos.x / REACH_CELL), Mathf.RoundToInt(startPos.z / REACH_CELL));
-            if (!cells.ContainsKey(startKey))
+            int sfp;
+            if (!cells.ContainsKey(startKey) || (firstPortals.TryGetValue(startKey, out sfp) && sfp != -1))
             {
                 float bestS = 1e9f;
                 bool foundS = false;
                 foreach (var kv in cells)
                 {
-                    if (Mathf.Abs(kv.Value - startPos.y) > 1.2f) continue;
+                    int fp;
+                    if (firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
+                    if (Mathf.Abs(kv.Value - startPos.y) > 1.35f) continue;
                     int cgx = (int)((kv.Key >> 32) - 1000000);
                     int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
                     float d2 = (cgx * REACH_CELL - startPos.x) * (cgx * REACH_CELL - startPos.x)
@@ -379,56 +540,145 @@ namespace OC2StateBridge
                 if (!foundS || bestS > 2.25f) return false;
             }
 
-            _reachParent.Clear();
-            _reachQ.Clear();
-            _reachParent[startKey] = -1L;
-            _reachQ.Enqueue(startKey);
-
+            float minDy = walkOntoGoal ? -0.45f : -0.55f;
+            float maxDy = walkOntoGoal ? 1.45f : 0.82f;
             float tightR = walkOntoGoal ? 0.70f : 1.35f;
-            float maxR = walkOntoGoal ? 1.15f : REACH_INTERACT_R;
+            float maxR = walkOntoGoal ? 1.35f : REACH_INTERACT_R;
             long bestGoal = -1L;
+            float bestGoalCost = 1e9f;
             float bestGoalDist = 1e9f;
             bool foundTight = false;
 
             int lmR, omR;
             GetPhysicsMasks(out lmR, out omR);
-            while (_reachQ.Count > 0)
+
+            bool hasTrav = (travMap.Count > 0);
+            _reachParent.Clear();
+            _reachParent[startKey] = -1L;
+
+            if (!hasTrav)
             {
-                long k = _reachQ.Dequeue();
-                int gx = (int)((k >> 32) - 1000000);
-                int gz = (int)((k & 0xFFFFFFFFL) - 1000000);
-                float cy = cells[k];
-                float wx = gx * REACH_CELL;
-                float wz = gz * REACH_CELL;
-                float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
-                if (Mathf.Abs(cy - goalPos.y) <= 1.3f && dG <= maxR)
+                _reachQ.Clear();
+                _reachQ.Enqueue(startKey);
+                while (_reachQ.Count > 0)
                 {
-                    bool acrossChasm = (!walkOntoGoal && IsGoalAcrossOpenChasm(new Vector3(wx, cy, wz), goalPos, lmR, omR));
-                    if (!acrossChasm)
+                    long k = _reachQ.Dequeue();
+                    int gx = (int)((k >> 32) - 1000000);
+                    int gz = (int)((k & 0xFFFFFFFFL) - 1000000);
+                    float cy = cells[k];
+                    float wx = gx * REACH_CELL;
+                    float wz = gz * REACH_CELL;
+                    float dyG = goalPos.y - cy;
+                    float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
+                    if (dyG >= minDy && dyG <= maxDy && dG <= maxR)
                     {
-                        if (dG <= tightR)
+                        bool acrossChasm = (!walkOntoGoal && IsGoalAcrossOpenChasm(new Vector3(wx, cy, wz), goalPos, lmR, omR));
+                        if (!acrossChasm)
                         {
-                            bestGoal = k;
-                            foundTight = true;
-                            break; // BFS guarantees shortest hop count to first tight goal cell!
-                        }
-                        if (!foundTight && dG < bestGoalDist)
-                        {
-                            bestGoalDist = dG;
-                            bestGoal = k;
+                            if (dG <= tightR)
+                            {
+                                bestGoal = k;
+                                foundTight = true;
+                                break;
+                            }
+                            if (!foundTight && dG < bestGoalDist)
+                            {
+                                bestGoalDist = dG;
+                                bestGoal = k;
+                            }
                         }
                     }
+                    for (int d = 0; d < 4; d++)
+                    {
+                        int nx = gx + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                        int nz = gz + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                        long nk = ReachKey(nx, nz);
+                        float nfy;
+                        if (_reachParent.ContainsKey(nk) || !cells.TryGetValue(nk, out nfy)) continue;
+                        int nfp;
+                        if (firstPortals.TryGetValue(nk, out nfp) && nfp != -1) continue;
+                        if (Mathf.Abs(nfy - cy) > 0.92f) continue;
+                        _reachParent[nk] = k;
+                        _reachQ.Enqueue(nk);
+                    }
                 }
-                for (int d = 0; d < 4; d++)
+            }
+            else
+            {
+                // Dijkstra over directly-walkable cells with physical travelator direction costs (prefers downstream loop over fighting 5 m/s belts!).
+                _reachCost.Clear();
+                _reachOpen.Clear();
+                _reachCost[startKey] = 0f;
+                _reachOpen.Add(startKey);
+                while (_reachOpen.Count > 0)
                 {
-                    int nx = gx + (d == 0 ? 1 : (d == 1 ? -1 : 0));
-                    int nz = gz + (d == 2 ? 1 : (d == 3 ? -1 : 0));
-                    long nk = ReachKey(nx, nz);
-                    float nfy;
-                    if (_reachParent.ContainsKey(nk) || !cells.TryGetValue(nk, out nfy)) continue;
-                    if (Mathf.Abs(nfy - cy) > 0.65f) continue;
-                    _reachParent[nk] = k;
-                    _reachQ.Enqueue(nk);
+                    int bestIdx = 0;
+                    float curCost = _reachCost[_reachOpen[0]];
+                    for (int oi = 1; oi < _reachOpen.Count; oi++)
+                    {
+                        float oc = _reachCost[_reachOpen[oi]];
+                        if (oc < curCost) { curCost = oc; bestIdx = oi; }
+                    }
+                    long k = _reachOpen[bestIdx];
+                    _reachOpen[bestIdx] = _reachOpen[_reachOpen.Count - 1];
+                    _reachOpen.RemoveAt(_reachOpen.Count - 1);
+                    if (foundTight && curCost >= bestGoalCost) break;
+
+                    int gx = (int)((k >> 32) - 1000000);
+                    int gz = (int)((k & 0xFFFFFFFFL) - 1000000);
+                    float cy = cells[k];
+                    float wx = gx * REACH_CELL;
+                    float wz = gz * REACH_CELL;
+                    float dyG = goalPos.y - cy;
+                    float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
+                    if (dyG >= minDy && dyG <= maxDy && dG <= maxR)
+                    {
+                        bool acrossChasm = (!walkOntoGoal && IsGoalAcrossOpenChasm(new Vector3(wx, cy, wz), goalPos, lmR, omR));
+                        if (!acrossChasm)
+                        {
+                            if (dG <= tightR && curCost < bestGoalCost)
+                            {
+                                bestGoal = k;
+                                bestGoalCost = curCost;
+                                foundTight = true;
+                                continue;
+                            }
+                            if (!foundTight && (curCost + dG) < bestGoalDist)
+                            {
+                                bestGoalDist = curCost + dG;
+                                bestGoal = k;
+                            }
+                        }
+                    }
+
+                    Vector2 tv;
+                    bool cellHasTrav = travMap.TryGetValue(k, out tv);
+                    for (int d = 0; d < 4; d++)
+                    {
+                        int ddx = (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                        int ddz = (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                        long nk = ReachKey(gx + ddx, gz + ddz);
+                        float nfy;
+                        if (!cells.TryGetValue(nk, out nfy)) continue;
+                        int nfp;
+                        if (firstPortals.TryGetValue(nk, out nfp) && nfp != -1) continue;
+                        if (Mathf.Abs(nfy - cy) > 0.92f) continue;
+                        float stepCost = 1.0f;
+                        if (cellHasTrav)
+                        {
+                            float vAlong = ddx * tv.x + ddz * tv.y;
+                            if (vAlong < -2.0f) stepCost = 6.0f;
+                            else if (vAlong > 2.0f) stepCost = 0.6f;
+                        }
+                        float nextCost = curCost + stepCost;
+                        float prevCost;
+                        if (!_reachCost.TryGetValue(nk, out prevCost) || nextCost < prevCost)
+                        {
+                            _reachCost[nk] = nextCost;
+                            _reachParent[nk] = k;
+                            _reachOpen.Add(nk);
+                        }
+                    }
                 }
             }
 
@@ -450,24 +700,36 @@ namespace OC2StateBridge
             if (_reachPathTmp.Count == 0) return false;
             _reachPathTmp.Reverse();
 
-            // Downsample stride if path > outWaypoints.Length (32 waypoints @ 1.2m covers 38m+)
-            int stride = (_reachPathTmp.Count > outWaypoints.Length)
-                ? ((_reachPathTmp.Count + outWaypoints.Length - 1) / outWaypoints.Length)
-                : 1;
+            // Corner-preserving path compression: always retain every direction-change corner so narrow
+            // 1-tile bridges (e.g. s_mine_4_3) are never cut diagonally across adjacent chasm corners!
             int nOut = 0;
-            for (int i = stride - 1; i < _reachPathTmp.Count && nOut < outWaypoints.Length; i += stride)
+            int count = _reachPathTmp.Count;
+            if (count <= outWaypoints.Length)
             {
-                outWaypoints[nOut++] = _reachPathTmp[i];
+                for (int i = 0; i < count; i++) outWaypoints[nOut++] = _reachPathTmp[i];
             }
-            if (nOut > 0 && nOut < outWaypoints.Length)
+            else
             {
-                Vector3 lastPt = _reachPathTmp[_reachPathTmp.Count - 1];
-                if ((outWaypoints[nOut - 1] - lastPt).sqrMagnitude > 0.01f)
+                int lastKept = -1;
+                for (int i = 0; i < count && nOut < outWaypoints.Length - 1; i++)
+                {
+                    bool isCorner = (i == 0 || i == count - 1);
+                    if (!isCorner)
+                    {
+                        Vector3 dPrev = _reachPathTmp[i] - _reachPathTmp[i - 1];
+                        Vector3 dNext = _reachPathTmp[i + 1] - _reachPathTmp[i];
+                        if (Mathf.Abs(dPrev.x - dNext.x) > 0.05f || Mathf.Abs(dPrev.z - dNext.z) > 0.05f || Mathf.Abs(dPrev.y - dNext.y) > 0.15f)
+                            isCorner = true;
+                    }
+                    if (isCorner || (i - lastKept) >= 3)
+                    {
+                        outWaypoints[nOut++] = _reachPathTmp[i];
+                        lastKept = i;
+                    }
+                }
+                Vector3 lastPt = _reachPathTmp[count - 1];
+                if (nOut == 0 || (outWaypoints[nOut - 1] - lastPt).sqrMagnitude > 0.01f)
                     outWaypoints[nOut++] = lastPt;
-            }
-            else if (nOut == outWaypoints.Length)
-            {
-                outWaypoints[nOut - 1] = _reachPathTmp[_reachPathTmp.Count - 1];
             }
             outCount = nOut;
             return nOut > 0;
@@ -526,18 +788,41 @@ namespace OC2StateBridge
         /// PlayerRespawnBehaviour to teleport it back. Such a chef cannot act: the SkillExecutor must treat it
         /// as a passive WAIT (never early-stopping the shared 2-chef macro step) and Python masks it to WAIT.
         /// </summary>
+        public static bool IsChefTeleporting(GameObject pgo)
+        {
+            if (pgo == null) return false;
+            try
+            {
+                ServerTeleportablePlayer stp = pgo.GetComponent<ServerTeleportablePlayer>();
+                if (stp != null && stp.IsTeleporting()) return true;
+                ClientTeleportablePlayer ctp = pgo.GetComponent<ClientTeleportablePlayer>();
+                if (ctp != null && ctp.IsTeleporting()) return true;
+            }
+            catch { }
+            return false;
+        }
+
         public static bool IsChefIncapacitated(GameObject pgo)
         {
             if (pgo == null) return false;
+            if (IsChefTeleporting(pgo)) return false;
             Vector3 p = pgo.transform.position;
             if (!float.IsNaN(_sceneMinFloorY) && p.y < _sceneMinFloorY - 2.5f) return true;
             Rigidbody rb = pgo.GetComponent<Rigidbody>();
-            if (rb != null && rb.velocity.y < -3.0f)
+            if (rb != null && rb.velocity.y < -3.5f)
             {
                 GroundCast gc = pgo.GetComponent<GroundCast>();
                 bool grounded = false;
                 try { grounded = (gc != null && gc.HasGroundContact()); } catch { }
-                if (!grounded) return true;
+                if (!grounded)
+                {
+                    int lm, om;
+                    GetPhysicsMasks(out lm, out om);
+                    float fy;
+                    // Running down steep arched stairs (e.g. s_wizard_3_1) can briefly exceed -3.5 m/s with floor <1.2m below!
+                    if (TrySnapToFloor(p, lm, out fy) && (p.y - fy) <= 1.25f) return false;
+                    return true;
+                }
             }
             return false;
         }
@@ -894,7 +1179,7 @@ namespace OC2StateBridge
             Vector3 origin = new Vector3(cellXZ.x, refY + 1.35f, cellXZ.z);
             int nHits = Physics.SphereCastNonAlloc(origin, 0.24f, Vector3.down, _rayHits, 2.7f, landscapeMask, QueryTriggerInteraction.Ignore);
             bool foundFloor = false;
-            float bestDiff = 999f;
+            float bestY = -1e9f;
             Collider floorCol = null;
             Travelator floorTrav = null;
             for (int i = 0; i < nHits; i++)
@@ -907,9 +1192,12 @@ namespace OC2StateBridge
                 Travelator trv;
                 byte role = GetColliderRole(h.collider, out trv);
                 if ((role & 2) != 0) continue;
-                if (dy < bestDiff)
+                // Always pick the HIGHEST walkable surface within +-0.90m of refY so stairs/ramps/raised platforms
+                // built over a continuous base Y=0 sub-floor (s_wizard_3_1, s_wizard_3_2) return the top walkable
+                // stair surface instead of the buried sub-floor underneath!
+                if (!foundFloor || h.point.y > bestY)
                 {
-                    bestDiff = dy;
+                    bestY = h.point.y;
                     floorY = h.point.y;
                     floorCol = h.collider;
                     floorTrav = trv;
@@ -939,10 +1227,11 @@ namespace OC2StateBridge
             }
             if (isHazard) flags |= 8;
 
-            // Check torso obstacle (high wall vs low counter)
+            // Check torso obstacle (high wall vs low counter); center at +0.65m r=0.24m (bottom +0.41m)
+            // still catches every 0.50m+ counter & wall while clearing adjacent risers on steep staircases!
             bool solidHigh = false;
             bool counterLow = false;
-            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(cellXZ.x, probeBaseY + 0.58f, cellXZ.z), 0.28f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(cellXZ.x, probeBaseY + 0.65f, cellXZ.z), 0.24f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
             for (int i = 0; i < nObs; i++)
             {
                 Collider col = _overlapCols[i];
@@ -984,13 +1273,18 @@ namespace OC2StateBridge
             return flags;
         }
 
+        public static bool TryGetFloorY(Vector3 pt, float refY, int landscapeMask, out float fy)
+        {
+            return HasExactFloorPoint(pt, refY, landscapeMask, out fy);
+        }
+
         private static bool HasExactFloorPoint(Vector3 pt, float refY, int landscapeMask, out float fy)
         {
             Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
             int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.25f, landscapeMask, QueryTriggerInteraction.Ignore);
             bool hasFloor = false;
             fy = refY;
-            float bestDiff = 999f;
+            float bestY = -1e9f;
             for (int i = 0; i < nHits; i++)
             {
                 RaycastHit h = _rayHits[i];
@@ -1000,9 +1294,9 @@ namespace OC2StateBridge
                 if (dy > 0.90f) continue;
                 Travelator trv;
                 if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
-                if (dy < bestDiff)
+                if (!hasFloor || h.point.y > bestY)
                 {
-                    bestDiff = dy;
+                    bestY = h.point.y;
                     fy = h.point.y;
                     hasFloor = true;
                 }
@@ -1126,7 +1420,12 @@ namespace OC2StateBridge
                         if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
                     }
                 }
-                if (hasFloor || HasSolidObstacleAt(q, refY, obstacleMask))
+                if (hasFloor)
+                {
+                    if (Mathf.Abs(fy - refY) <= 0.65f) refY = fy;
+                    voidRun = 0f;
+                }
+                else if (HasSolidObstacleAt(q, refY, obstacleMask))
                 {
                     voidRun = 0f;
                 }
@@ -1483,13 +1782,24 @@ namespace OC2StateBridge
                 }
                 catch { }
 
-                // v4.5 physical reachability gate (dynamic rafts / baskets / mine cracks / far-bank stations)
+                // v4.6 physical reachability gate (dynamic rafts / baskets / stairs / floor-snapped portals)
                 if (canInt || canWrk)
                 {
                     Vector3 tp = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
-                    if (!IsReachableFor(pi, tp)) { canInt = false; canWrk = false; }
+                    bool isPt = (st.Portal != null);
+                    // Portal stations must sit on the chef's directly-walkable floor (never expose far-side exit portals);
+                    // non-portal functional stations may be reached via stairs OR portal hops!
+                    if (!IsReachableFor(pi, tp, isPt, isPt ? -0.45f : -0.55f, isPt ? 1.45f : 0.82f))
+                    {
+                        canInt = false;
+                        canWrk = false;
+                    }
                 }
-                if (canThr && !IsThrowReachableFor(pi, st.Go.transform.position)) canThr = false;
+                if (canThr)
+                {
+                    Vector3 tpt = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
+                    if (!IsThrowReachableFor(pi, tpt, -0.55f, st.Portal != null ? 1.45f : 0.95f)) canThr = false;
+                }
 
                 if (canInt) pInt |= bit;
                 if (canWrk) pWrk |= bit;
@@ -2196,7 +2506,8 @@ namespace OC2StateBridge
                 w.Key("is_interacting");
                 bool isInteracting = false;
                 int interactingId = 0;
-                bool isPiloting = (pc != null && !pc.enabled);
+                bool isTeleporting = IsChefTeleporting(go);
+                bool isPiloting = (pc != null && !pc.enabled && !isTeleporting);
                 if (pc != null)
                 {
                     try

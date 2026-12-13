@@ -1319,3 +1319,113 @@ def test_v46_lipschitz_stability_softcap_and_adamw_param_groups():
     assert approx_kl < 0.05, f"1-step approx_kl too large: {approx_kl}"
 
 
+def test_v46_chopped_bun_no_curiosity_exploit_and_always_visible_shuttle_and_plr_holdout():
+    """Regression tests for 3 bugs diagnosed in Tier-1/Tier-2 training:
+      1. Raw Unity prefab `ChoppedBun` (from unchoppable Bun crate) MUST NOT score chopped curiosity or ent[55/58]!
+      2. Moving `is_dyn` shuttle counters (s_balloon_2_2) MUST stay visible even when undocked (`p_int=0`).
+      3. Un-iced lower-tier holdouts (e.g. s_balloon_2_2 after Tier 2 unlocks) MUST stay in the PLR frontier pool.
+    """
+    # 1. ChoppedBun curiosity / feature regression
+    li = {"scene": "s_mine_4_3", "time_limit": 240.0, "recipes": []}
+    stations = [
+        {"id": 10, "kind": "crate", "pos": [7.2, 0.0, 8.4], "spawns": "Bun", "choppable": False, "is_prep": True, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+        {"id": 11, "kind": "crate", "pos": [7.2, 0.0, 4.8], "spawns": "Meat", "choppable": True, "p_int": 3, "p_wrk": 0, "p_thr": 0},
+    ]
+    base_state = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 240.0},
+        "players": [
+            {"pos": [8.0, 0.0, 6.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [10.0, 0.0, 6.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": stations,
+        "items": [
+            {"id": 501, "name": "ChoppedBun", "kind": "carryable", "order_node": "Bun",
+             "is_prep_container": True, "pos": [9.0, 0.0, 6.0], "p_int": 3, "p_wrk": 0, "p_thr": 0},
+            {"id": 502, "name": "ChoppedBun", "kind": "carryable", "order_node": "Bun",
+             "is_prep_container": True, "pos": [9.5, 0.0, 6.0], "p_int": 3, "p_wrk": 0, "p_thr": 0},
+        ],
+        "orders": [],
+        "fires": [],
+        "sinks": [],
+        "platforms": [],
+    }
+    b = NativeObsBuilderV4(li)
+    o_bun = b.build_pair(base_state)[0]
+    assert o_bun.curiosity_state[31] == 0.0, f"Raw ChoppedBun inflated work_prog_sum: {o_bun.curiosity_state[31]}"
+    assert float(o_bun.curiosity_state[6:14].sum()) == 0.0, "Raw ChoppedBun inflated chopped IngSlot!"
+    bun_tok = int(np.where(o_bun.entity_ids == 501)[0][0])
+    assert o_bun.entities[bun_tok, 55] == 0.0 and o_bun.entities[bun_tok, 58] == 0.0
+
+    # Real chopped Meat MUST still score chopped curiosity & features!
+    meat_state = json.loads(json.dumps(base_state))
+    meat_state["items"].append({
+        "id": 503, "name": "ChoppedMeat", "kind": "carryable", "order_node": "Meat",
+        "pos": [10.0, 0.0, 6.0], "p_int": 3, "p_wrk": 0, "p_thr": 0,
+    })
+    o_meat = b.build_pair(meat_state)[0]
+    assert o_meat.curiosity_state[31] > 0.0 and float(o_meat.curiosity_state[6:14].sum()) > 0.0
+    meat_tok = int(np.where(o_meat.entity_ids == 503)[0][0])
+    assert o_meat.entities[meat_tok, 55] == 1.0 and o_meat.entities[meat_tok, 58] == 1.0
+
+    # 2. Moving undocked `is_dyn` shuttle counters stay visible despite 10 closer stationary counters
+    sh_stations = [
+        {"id": 100 + i, "kind": "counter", "pos": [20.0 + 0.3 * i, 0.0, 12.0], "has_item": False,
+         "is_dyn": False, "p_int": 1, "p_wrk": 0, "p_thr": 0}
+        for i in range(10)
+    ] + [
+        {"id": 901, "kind": "counter", "pos": [8.0, 0.0, 4.8], "has_item": False,
+         "is_dyn": True, "p_int": 0, "p_wrk": 0, "p_thr": 0},
+        {"id": 902, "kind": "counter", "pos": [9.2, 0.0, 4.8], "has_item": False,
+         "is_dyn": True, "p_int": 0, "p_wrk": 0, "p_thr": 0},
+    ]
+    sh_state = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 200.0},
+        "players": [
+            {"pos": [20.0, 0.0, 12.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            {"pos": [4.0, 0.0, 10.0], "fwd": [0.0, 0.0, -1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": sh_stations,
+        "items": [],
+        "orders": [],
+        "fires": [],
+        "sinks": [],
+        "platforms": [],
+    }
+    o_sh = NativeObsBuilderV4({"scene": "s_balloon_2_2", "time_limit": 210.0, "recipes": []}).build_pair(sh_state)[0]
+    eids0 = {int(x) for x in o_sh.entity_ids if int(x) != 0}
+    assert 901 in eids0 and 902 in eids0, f"Undocked dynamic shuttle evicted from chef 0 obs: {eids0}"
+    t901 = int(np.where(o_sh.entity_ids == 901)[0][0])
+    assert not o_sh.action_mask[t901 * 3 + 0], "Undocked shuttle must remain masked (p_int=0) while visible!"
+
+    # 3. PLR un-iced lower-tier holdout protection (s_balloon_2_2 stays in active frontier!)
+    plr = RealCampaignPLR(start_unlocked_tiers=1, unlock_frac=0.8, unlock_min_deliv=1.0, seed=42)
+    for sc in REAL_CAMPAIGN_TIERS[0]:
+        for _ in range(15):
+            plr.record_episode(sc, score=150.0, deliveries=5.0)
+    assert plr.unlocked_tiers == 2
+    for sc in REAL_CAMPAIGN_TIERS[1]:
+        for _ in range(15):
+            if sc == "s_balloon_2_2":
+                plr.record_episode(sc, score=-150.0, deliveries=0.0)
+            else:
+                plr.record_episode(sc, score=100.0, deliveries=3.0)
+    assert plr.unlocked_tiers == 3
+    # Record initial Tier-2 episodes (steady-state Tier-2 training, half solved & half unsolved)
+    for idx, sc in enumerate(REAL_CAMPAIGN_TIERS[2]):
+        for _ in range(12):
+            if idx < 5:
+                plr.record_episode(sc, score=150.0, deliveries=4.0)
+            else:
+                plr.record_episode(sc, score=-150.0, deliveries=0.0)
+    scs, probs = plr.sampling_distribution()
+    pmap = dict(zip(scs, probs))
+    assert pmap["s_balloon_2_2"] > 0.05, f"Un-iced Tier-1 holdout starved: p={pmap['s_balloon_2_2']:.4f}"
+    # Once s_balloon_2_2 breaks the ice, it graduates out of the frontier pool
+    for _ in range(20):
+        plr.record_episode("s_balloon_2_2", score=150.0, deliveries=4.0)
+    scs2, probs2 = plr.sampling_distribution()
+    pmap2 = dict(zip(scs2, probs2))
+    assert pmap2["s_balloon_2_2"] < pmap["s_balloon_2_2"], "Graduated holdout should leave frontier pool!"
+
+
+
