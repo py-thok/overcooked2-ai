@@ -3,7 +3,7 @@ device: cuda:0
 infer_device: auto
 seed: 42
 runs_root: runs
-total_steps: 12000000
+total_steps: 18000000
 save_every_updates: 20
 archive_dir: runs/native_v4_archive
 archive_every_updates: 15
