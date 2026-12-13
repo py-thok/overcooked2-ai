@@ -79,6 +79,14 @@ def _ortho_init(m: nn.Module, gain: float = math.sqrt(2.0)) -> None:
         nn.init.orthogonal_(m.weight, gain=gain)
         if m.bias is not None:
             nn.init.zeros_(m.bias)
+    elif isinstance(m, nn.GRU):
+        for name, param in m.named_parameters():
+            if "weight_ih" in name:
+                nn.init.orthogonal_(param, gain=1.0)
+            elif "weight_hh" in name:
+                nn.init.orthogonal_(param, gain=1.0)
+            elif "bias" in name:
+                nn.init.zeros_(param)
 
 
 class ResBlock2D(nn.Module):
@@ -122,12 +130,29 @@ class EgoTerrainResNet(nn.Module):
 
 
 class PreLNTransformerBlock(nn.Module):
-    """Zero-dropout Pre-LayerNorm Multi-Head Self-Attention + GELU FFN."""
+    """Zero-dropout Pre-LayerNorm Multi-Head Self-Attention with affine-free QK-Norm + GELU FFN.
 
-    def __init__(self, d_model: int, n_heads: int):
+    Affine-free QK-Norm (Dehghani et al. 2023) with a bounded per-head logit scale plus 1/sqrt(2*L)
+    residual projection scaling prevents late-stage attention cliffs and residual-stream norm blowup.
+    """
+
+    def __init__(self, d_model: int, n_heads: int, n_layers: int = 4):
         super().__init__()
+        assert d_model % n_heads == 0
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self._resid_scale = 1.0 / math.sqrt(2.0 * max(int(n_layers), 1))
+
         self.ln1 = nn.LayerNorm(d_model)
-        self.attn = nn.MultiheadAttention(d_model, n_heads, dropout=0.0, batch_first=True)
+        self.q_proj = nn.Linear(d_model, d_model)
+        self.k_proj = nn.Linear(d_model, d_model)
+        self.v_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.q_norm = nn.LayerNorm(self.head_dim, elementwise_affine=False)
+        self.k_norm = nn.LayerNorm(self.head_dim, elementwise_affine=False)
+        self.attn_scale = nn.Parameter(torch.full((1, n_heads, 1, 1), 1.5))
+
         self.ln2 = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
             nn.Linear(d_model, d_model * 2),
@@ -135,16 +160,28 @@ class PreLNTransformerBlock(nn.Module):
             nn.Linear(d_model * 2, d_model),
         )
 
+    def init_residual_projections(self) -> None:
+        _ortho_init(self.out_proj, gain=self._resid_scale)
+        _ortho_init(self.ffn[2], gain=self._resid_scale)
+
     def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor) -> torch.Tensor:
+        N, K, D = x.shape
         h = self.ln1(x)
-        attn_out, _ = self.attn(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)
-        x = x + attn_out
+        q = self.q_norm(self.q_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
+        k = self.k_norm(self.k_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
+        v = self.v_proj(h).view(N, K, self.n_heads, self.head_dim).transpose(1, 2)
+        scale = self.attn_scale.clamp(0.5, 3.0) / math.sqrt(self.head_dim)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+        scores_f = scores.float().masked_fill(key_padding_mask[:, None, None, :], -1e9)
+        w = torch.softmax(scores_f, dim=-1).to(v.dtype)
+        attn_out = torch.matmul(w, v).transpose(1, 2).reshape(N, K, D)
+        x = x + self.out_proj(attn_out)
         x = x + self.ffn(self.ln2(x))
         return x
 
 
 class NativeV4PointerActor(nn.Module):
-    """Ego Terrain CNN + Entity Transformer + RL^2 GRU + Pointer Skill Head (3*MAX_ENT + 9)."""
+    """Ego Terrain CNN + QK-Norm Entity Transformer + RL^2 GRU + Bounded Pointer Skill Head (3*MAX_ENT + 9)."""
 
     def __init__(
         self,
@@ -152,10 +189,12 @@ class NativeV4PointerActor(nn.Module):
         n_heads: int = 6,
         n_layers: int = 4,
         hidden_dim: int = 256,
+        logit_softcap: float = 15.0,
     ):
         super().__init__()
         self.d_model = d_model
         self.hidden_dim = hidden_dim
+        self.logit_softcap = float(logit_softcap)
 
         self.cnn = EgoTerrainResNet(EGO_GRID_C, out_dim=d_model)
         self.ent_proj = nn.Sequential(
@@ -169,12 +208,15 @@ class NativeV4PointerActor(nn.Module):
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
-        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads, n_layers=n_layers) for _ in range(n_layers)])
         self.final_ln = nn.LayerNorm(d_model)
 
         self.pool_q = nn.Linear(d_model, d_model)
         self.pool_k = nn.Linear(d_model, d_model)
         self.pool_v = nn.Linear(d_model, d_model)
+        self.pool_q_norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.pool_k_norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.pool_scale = nn.Parameter(torch.tensor(1.5))
 
         self.pre_gru = nn.Sequential(
             nn.Linear(d_model * 4, hidden_dim),
@@ -182,15 +224,22 @@ class NativeV4PointerActor(nn.Module):
             nn.GELU(),
         )
         self.gru = nn.GRU(hidden_dim, hidden_dim, batch_first=True)
+        self.post_gru_ln = nn.LayerNorm(hidden_dim)
 
         # Dynamic Pointer Skill Head (INTERACT, WORK, THROW_AT per live entity) + 9 escape actions
+        # Affine-free QK-Norm + bounded ptr_scale + tanh logit soft-cap prevent late-stage logit/KL blowup.
         self.skill_queries = nn.Linear(hidden_dim, NUM_ENTITY_SKILLS * d_model)
         self.ent_keys = nn.Linear(d_model, d_model)
+        self.sq_norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.ek_norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.ptr_scale = nn.Parameter(torch.tensor(0.25))
         self.ent_skill_bias = nn.Linear(d_model, NUM_ENTITY_SKILLS)
         self.escape_head = nn.Linear(hidden_dim, NUM_ESCAPE_ACTIONS)
 
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
-        _ortho_init(self.skill_queries, gain=0.01)
+        for blk in self.blocks:
+            blk.init_residual_projections()
+        _ortho_init(self.skill_queries, gain=0.5)
         _ortho_init(self.ent_skill_bias, gain=0.01)
         _ortho_init(self.escape_head, gain=0.01)
 
@@ -212,10 +261,11 @@ class NativeV4PointerActor(nn.Module):
             h = blk(h, key_padding_mask=pad_mask)
         h = self.final_ln(h)  # (N, K, d)
 
-        q = self.pool_q(g).unsqueeze(1)
-        k = self.pool_k(h)
+        q = self.pool_q_norm(self.pool_q(g)).unsqueeze(1)
+        k = self.pool_k_norm(self.pool_k(h))
         v = self.pool_v(h)
-        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_model)
+        p_scale = self.pool_scale.clamp(0.5, 3.0) / math.sqrt(self.d_model)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * p_scale
         scores_f = scores.float().masked_fill(pad_mask.unsqueeze(1), -1e9)
         w = torch.softmax(scores_f, dim=-1).to(v.dtype)
         pooled = torch.matmul(w, v).squeeze(1)
@@ -256,15 +306,20 @@ class NativeV4PointerActor(nn.Module):
             out = torch.cat(outs, dim=1)
             h_next = h_cur
 
-        # Pointer skill logits over all K entities
-        out_flat = out.reshape(M, self.hidden_dim)
-        sq = self.skill_queries(out_flat).view(M, NUM_ENTITY_SKILLS, self.d_model)
-        ek = self.ent_keys(h_ent_flat)  # (M, K, d)
-        ptr = torch.einsum("msd,mkd->mks", sq, ek) / math.sqrt(self.d_model)
+        # Pointer skill logits over all K entities (post-GRU LN + QK-Norm + tanh soft-cap)
+        out_flat = self.post_gru_ln(out.reshape(M, self.hidden_dim))
+        sq = self.sq_norm(self.skill_queries(out_flat).view(M, NUM_ENTITY_SKILLS, self.d_model))
+        ek = self.ek_norm(self.ent_keys(h_ent_flat))  # (M, K, d)
+        ptr_sc = self.ptr_scale.clamp(0.1, 3.0) / math.sqrt(self.d_model)
+        ptr = torch.einsum("msd,mkd->mks", sq, ek) * ptr_sc
         ptr = ptr + self.ent_skill_bias(h_ent_flat)  # (M, K, 3)
         ptr_flat = ptr.reshape(M, K * NUM_ENTITY_SKILLS)
         esc_flat = self.escape_head(out_flat)  # (M, 9)
-        logits = torch.cat([ptr_flat, esc_flat], dim=-1).reshape(B, L, MAX_ACTIONS)
+        raw_logits = torch.cat([ptr_flat, esc_flat], dim=-1)
+        if self.logit_softcap > 0.0:
+            cap = self.logit_softcap
+            raw_logits = cap * torch.tanh(raw_logits / cap)
+        logits = raw_logits.reshape(B, L, MAX_ACTIONS)
         return logits, out, h_next
 
 
@@ -290,7 +345,7 @@ class NativeV4IndependentDualCritic(nn.Module):
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
-        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads) for _ in range(n_layers)])
+        self.blocks = nn.ModuleList([PreLNTransformerBlock(d_model, n_heads, n_layers=n_layers) for _ in range(n_layers)])
         self.final_ln = nn.LayerNorm(d_model)
         self.pool1 = nn.Linear(d_model, 1)
         self.pool2 = nn.Linear(d_model, 1)
@@ -308,9 +363,13 @@ class NativeV4IndependentDualCritic(nn.Module):
         self.v_ext_head = PopArtValueHead(hidden_dim, beta=0.01, min_std=0.1)
         self.v_int_head = PopArtValueHead(hidden_dim, beta=0.02, min_std=0.1)
         self.apply(lambda m: _ortho_init(m, gain=math.sqrt(2.0)))
+        for blk in self.blocks:
+            blk.init_residual_projections()
 
     def _attn_pool(self, h: torch.Tensor, pad_mask: torch.Tensor, scorer: nn.Linear) -> torch.Tensor:
-        w = scorer(h).squeeze(-1).float().masked_fill(pad_mask, -1e9)
+        w = scorer(h).squeeze(-1).float()
+        w = 15.0 * torch.tanh(w / 15.0)
+        w = w.masked_fill(pad_mask, -1e9)
         alpha = torch.softmax(w, dim=-1).to(h.dtype).unsqueeze(-1)
         return (h * alpha).sum(dim=1)
 
@@ -353,10 +412,11 @@ class NativeRealMAPPOAgent(nn.Module):
         critic_d_model: int = 160,
         critic_layers: int = 2,
         hidden_dim: int = 256,
+        logit_softcap: float = 15.0,
     ):
         super().__init__()
         self.actor = NativeV4PointerActor(
-            d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim
+            d_model=d_model, n_heads=n_heads, n_layers=actor_layers, hidden_dim=hidden_dim, logit_softcap=logit_softcap
         )
         self.critic = NativeV4IndependentDualCritic(
             d_model=critic_d_model, n_heads=4, n_layers=critic_layers, hidden_dim=hidden_dim

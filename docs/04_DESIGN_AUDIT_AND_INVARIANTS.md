@@ -3,7 +3,7 @@
 > **当前门禁基准**：v4.6（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
 > **更新日期**：2026-12-13
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)
-> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B42`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
+> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B44`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
 
 ---
 
@@ -90,13 +90,13 @@
 
 ### Gate A：离线全 44 关单元回归门禁（`python -m pytest oc2_rl/tests -q`）
 
-当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，25 项测试）覆盖全部核心不变量：
+当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，26 项测试）覆盖全部核心不变量：
 
 1. **D4 精确等变与全 44 关零冲突/零截断**：验证 8 种 D4 变换向量与 `ego_grid`（含传送带速度）精确等变；遍历 `data/levels/*` 全 44 关断言 0 食材槽碰撞、0 核心功能站截断、`entity_mask.sum() <= 96`、空台面与空传送带严格受限。
 2. **精确物理掩码审计**：验证 25 火点限流至 `MAX_FIRES = 8` 且 Tier-0 火焰独占 `OP_WORK`；验证 C# `p_int / p_wrk / p_thr` 直通；验证空盘不可上菜/不可丢垃圾桶、空灶拒收非厨具、地板鱼不触发切菜、已装料 `PreparationContainer` 不可抛掷、脏盘堆不置位 `g[30]`、操盘模式仅保留 1 退出控制台 + 9 兜底、3D 跨楼层排序、承诺目标 `pinned_id` 防驱逐与远端空台面 `throw_only`。
 3. **好奇心反作弊与零回访 NGU**：验证坐标/得分/倒计时/新订单/拿放物品/灭火器/生料乱丢/操盘微抖/火势蔓延/过煮 `100%→195%`/烧焦锅均产生精确 `0` 变化；验证生面团正常计切菜、半熟倒锅产生 `0` 变化而未加热死锅严格为 `0`、回盘口脏盘为 `0` 而装入水槽触发 `[40]`、平台 `1.0m+` 位移严格 D4 不变；验证 `EpisodicNoveltyTracker` 在 `A ↔ B` 循环与环表回绕后仍严格返回 `0.0`。
 4. **逐厨师承诺与网络/RL 数学**：验证 1-hot 承诺锁定（含同 ID 多槽匹配）与精确 `logp == 0`；验证零 Dropout、Critic 对 Actor 零梯度泄漏、Chunked BPTT 与逐步推理等价、AMP `bfloat16` 下精确 FP32 `logp`；验证 `terminated` vs `truncated` 精确 GAE、连续时间 Semi-MDP 无时间膨胀套利、零出餐熵守卫、分场景门控探索、轨迹均衡与真 PLR 算力聚焦、SHM / 异步环形池 8 字节对齐零重叠。
-5. **v4.6 可达性与投掷契约**：验证 `mate_thr` 门控的队友 `THROW_AT`（`INTERACT / WORK` 恒假、Token 携带真实 Unity `id`）、动态摆渡台面在 8 个更近的静态台面下仍被保留、跨岛仅抛掷台面（`p_thr = 1, p_int = 0`，`d = 9m`）进入 Token 且只开放 `THROW_AT`、空台面总数严格 `≤ MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS`。
+5. **v4.6 可达性、投掷与长跑数值稳定性契约**：验证 `mate_thr` 门控的队友 `THROW_AT`（`INTERACT / WORK` 恒假、Token 携带真实 Unity `id`）、动态摆渡台面在 8 个更近的静态台面下仍被保留、跨岛仅抛掷台面（`p_thr = 1, p_int = 0`，`d = 9m`）进入 Token 且只开放 `THROW_AT`、空台面总数严格 `≤ MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS`；验证无仿射 QK-Norm + GRU 后置 LN + `15.0 * tanh` logit soft-cap 在 50× 极端输入/权重下严格有界且单步 `AdamW` 更新 `approx_kl < 0.05`，且 `PopArt` 头不施加权重衰减。
 
 ### Gate B：A100 真机 7 大高风险关卡机械验收（每次重编 `OC2StateBridge.dll` 后必测）
 

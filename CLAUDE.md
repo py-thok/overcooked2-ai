@@ -12,7 +12,7 @@
 2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](./docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、分场景 EMA 门控探索与轨迹均衡、零出餐熵守卫、48 维纯里程碑好奇心（离散门控 + 零回访 NGU）与 43 关 PLR 课程。
 3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](./docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod 协议与模块契约、Linux A100 部署、Seccomp 沙箱六条约束与运维/评测命令。
 4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](./docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — 全 44 关 10 大极限机制覆盖矩阵、不可违背的架构不变量清单与三级发版门禁。
-5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.6）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B42`）与已废弃设计记录。
+5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.6）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B44`）与已废弃设计记录。
 
 *(本地 `docs/hands-on-modern-rl/` 与 `work/decomp/` 为离线参考书与反编译参考目录，已在 `.gitignore` 忽略不入库。)*
 

@@ -1248,3 +1248,74 @@ def test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters():
     n_cnt = int(np.sum(o0.entities[o0.entity_mask, ENT_KIND_TO_IDX["counter"]] > 0.5))
     assert n_cnt <= MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS
 
+
+def test_v46_lipschitz_stability_softcap_and_adamw_param_groups():
+    """Verify QK-Norm + post-GRU LN + tanh logit soft-cap + AdamW split prevent KL/logit explosions."""
+    from oc2_rl.real_native.train_native_real import build_ppo_optimizer, set_ppo_lr
+
+    torch.manual_seed(7)
+    agent = NativeRealMAPPOAgent(
+        d_model=64, n_heads=4, actor_layers=2, critic_d_model=64, critic_layers=2, hidden_dim=64, logit_softcap=15.0
+    )
+    B, L = 4, 16
+    ego = torch.randn(B, L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ) * 20.0
+    ent = torch.randn(B, L, MAX_ENT, D_ENT) * 50.0
+    em = torch.zeros(B, L, MAX_ENT, dtype=torch.bool)
+    em[:, :, :16] = True
+    gv = torch.randn(B, L, D_GLOB) * 20.0
+    h0 = torch.zeros(1, B, 64)
+
+    # 1. Even under 20x-50x extreme inputs & artificially inflated weights, logits stay strictly within (-15, 15)!
+    with torch.no_grad():
+        agent.actor.skill_queries.weight.mul_(50.0)
+        agent.actor.ent_keys.weight.mul_(50.0)
+        agent.actor.escape_head.weight.mul_(50.0)
+        logits, _, _ = agent.actor.forward_seq(ego, ent, em, gv, h0)
+    assert torch.isfinite(logits).all()
+    assert float(logits.abs().max()) <= 15.0 + 1e-5, f"Logit soft-cap violated: {logits.abs().max()}"
+
+    # 2. Fresh network 1-step AdamW update has tightly bounded approx_kl (no 100k KL spikes)!
+    agent2 = NativeRealMAPPOAgent(
+        d_model=64, n_heads=4, actor_layers=2, critic_d_model=64, critic_layers=2, hidden_dim=64, logit_softcap=15.0
+    )
+    opt = build_ppo_optimizer(agent2, lr_actor=2.5e-4, lr_critic=4e-4, weight_decay=1e-4)
+    assert isinstance(opt, torch.optim.AdamW)
+    assert len(opt.param_groups) == 4
+    wds = {(g["role"], g["weight_decay"]) for g in opt.param_groups}
+    assert wds == {("actor", 1e-4), ("actor", 0.0), ("critic", 1e-4), ("critic", 0.0)}
+    # PopArt value heads must NOT receive weight decay!
+    popart_ids = {id(p) for p in agent2.critic.v_ext_head.parameters()} | {id(p) for p in agent2.critic.v_int_head.parameters()}
+    for g in opt.param_groups:
+        if g["weight_decay"] > 0:
+            assert all(id(p) not in popart_ids for p in g["params"]), "PopArt head must not have weight decay!"
+    set_ppo_lr(opt, 2.5e-4, 4e-4, 0.5)
+    for g in opt.param_groups:
+        expected = 1.25e-4 if g["role"] == "actor" else 2.0e-4
+        assert abs(g["lr"] - expected) < 1e-9
+
+    am = torch.zeros(B, L, MAX_ACTIONS, dtype=torch.bool)
+    am[:, :, :48] = True
+    am[:, :, MAX_ENT * 3 :] = True
+    ego_n = torch.randn(B, L, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+    ent_n = torch.randn(B, L, MAX_ENT, D_ENT)
+    gv_n = torch.randn(B, L, D_GLOB)
+    with torch.no_grad():
+        lg0, _, _ = agent2.actor.forward_seq(ego_n, ent_n, em, gv_n, h0)
+        d0 = torch.distributions.Categorical(logits=lg0.float().masked_fill(~am, -1e9))
+        act = d0.sample()
+        lp0 = d0.log_prob(act)
+    lg1, _, _ = agent2.actor.forward_seq(ego_n, ent_n, em, gv_n, h0)
+    lp1 = torch.distributions.Categorical(logits=lg1.float().masked_fill(~am, -1e9)).log_prob(act)
+    loss = -(lp1 * torch.randn_like(lp1)).mean()
+    opt.zero_grad()
+    loss.backward()
+    nn.utils.clip_grad_norm_(agent2.parameters(), 0.5)
+    opt.step()
+    with torch.no_grad():
+        lg2, _, _ = agent2.actor.forward_seq(ego_n, ent_n, em, gv_n, h0)
+        lp2 = torch.distributions.Categorical(logits=lg2.float().masked_fill(~am, -1e9)).log_prob(act)
+        lr_t = (lp2 - lp0).clamp(-20.0, 20.0)
+        approx_kl = float(((torch.exp(lr_t) - 1.0) - lr_t).mean())
+    assert approx_kl < 0.05, f"1-step approx_kl too large: {approx_kl}"
+
+

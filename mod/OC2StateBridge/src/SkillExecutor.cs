@@ -690,15 +690,24 @@ namespace OC2StateBridge
                     }
 
                     // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target (with cliff guard!)
+                    // If the straight line toward target hits an open chasm (e.g. target sits 1.3m away across a
+                    // mine trench in s_mine_2_4 / s_mine_2_5), fall through to NavigateToward to route around the gap!
                     if (!IsSafeStepDirection(pPos, dir, false))
                     {
-                        StopStalled(idx, t);
+                        if (highlighted)
+                        {
+                            StopStalled(idx, t);
+                            return;
+                        }
+                        // Fall through to NavigateToward (which enforces the exact same cliff guard if no detour exists!)
+                    }
+                    else
+                    {
+                        float speedScale = (distXZ < 1.00f) ? 0.30f : 0.70f;
+                        InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
+                        CheckStall(t, pPos, dt);
                         return;
                     }
-                    float speedScale = (distXZ < 1.00f) ? 0.30f : 0.70f;
-                    InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
-                    CheckStall(t, pPos, dt);
-                    return;
                 }
 
             // ---- Far-Range Live Local A* Navigation ----
@@ -972,7 +981,10 @@ namespace OC2StateBridge
             int openCount = 1;
 
             int bestNode = sIdx;
-            float bestDist = (goalPos - startPos).XZ().magnitude;
+            float bestDist = 1e9f;
+            float startGoalDist = (goalPos - startPos).XZ().magnitude;
+            if (walkOntoGoal || startGoalDist > 1.95f || !IsOpenChasmPoint(0.5f * (startPos + goalPos), startPos.y, lm, om))
+                bestDist = startGoalDist;
             int expanded = 0;
 
             while (openCount > 0 && expanded < 140)
@@ -996,12 +1008,14 @@ namespace OC2StateBridge
                     startPos.y,
                     startPos.z + (cz - GRID_R) * CELL_SZ);
                 float dGoal = (goalPos - curWorld).XZ().magnitude;
-                if (dGoal < bestDist)
+                bool acrossChasm = (!walkOntoGoal && dGoal <= 1.95f &&
+                    IsOpenChasmPoint(0.5f * (curWorld + goalPos), startPos.y, lm, om));
+                if (!acrossChasm && dGoal < bestDist)
                 {
                     bestDist = dGoal;
                     bestNode = cur;
                 }
-                if ((walkOntoGoal ? (dGoal <= 0.55f) : (dGoal <= 1.25f)) || cur == gIdx)
+                if (!acrossChasm && ((walkOntoGoal ? (dGoal <= 0.55f) : (dGoal <= 1.25f)) || cur == gIdx))
                 {
                     bestNode = cur;
                     break;

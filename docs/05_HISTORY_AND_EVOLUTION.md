@@ -132,13 +132,17 @@
   - **修复**：`REACH_INTERACT_R = 1.95m`，执行器近场统一 `1.85m`（含 `dGoal / PathReachedGoal`）；站点导出 `is_dyn`（移动 / 副 `GridManager`，或相对初始位姿位移 `> 0.2m`），Tier 3 预留 2 个槽位防止摆渡台面被静态台面挤出。
 - **根因 5：投掷 LOS 用了玩家障碍掩码**。只挡玩家的隐形围栏（`TableBlock / Water / PlateStationBlock`）会把抛掷射线挡住。
   - **修复**：`HasClearThrowLOS` 改用 Unity `Attachments` 层碰撞矩阵（`GetThrowObstacleMask`），只认真实实体墙。
+- **根因 6（v4.5 `u2000+` 平台期核心元凶）：网络 Lipschitz 常数爆炸与单步 `approx_kl` 爆到 `199,165`**。在 `u5000` 检查点上做 FP32 单步 `lr=1e-4` 复现证实：参数最大变动仅 `0.0001`，但经无 QK-Norm 的注意力（`blk1 Δ=8.83`）→ 未正交初始化/无权重衰减的 GRU（`W_hh=19.1`，隐态 `±1` 翻转 `Δ=1.75`）→ 无界双线性指针头（`sq` 范数 `0.01→8.51`，合法 logit `absmax=71.24`）三级放大出 `Δptr_dot=33.69`、`Δlogp=22.14`，单样本直接把 `approx_kl` 炸到 `236,937`，导致 `u4000+` 有 `77.6%` 更新被早停腰斩、`grad_norm` 膨胀 `4.3×`、`clip_frac` 萎缩到 `0.041`。
+  - **修复**：Actor 与 Critic 全部 Transformer 块与池化/指针头升级为**无仿射 QK-Norm**（`elementwise_affine=False`）+ 有界头缩放 + `1/√(2L)` 残差出口初始化；GRU 正交初始化 + 后置 `LayerNorm`；全部动作 logits 加 **`15.0 * tanh(logits / 15.0)` soft-cap**；优化器升级为解耦 **`AdamW(weight_decay=1e-4)`**（仅 2D+ 权重衰减，PopArt/LN/bias 不衰减），`lr_scale` 下限放宽至 `0.30`。
+- **根因 7（矿洞跨裂沟停错边 + 64 步短视界信用分配）**：真机测 `s_mine_2_5`（`stl=15.6%`）发现厨师走到距目标 `1.3m` 但中间隔着 `1.2m` 矿洞裂沟的对侧时，近场伺服与 A\* 误判已达 `≤1.85m` 而不绕桥；同时 `T=64`（~40s）切片中 `89%` 无正外在分，而 `int_coef_start=0.35` 持续牵引“只做菜不上菜”。
+  - **修复**：`PlanLocalAStar` 与 `TryPlanReachPath` 拒绝中点为 `IsPointOpenChasm` 的隔沟站位，近场伺服遇隔沟 `!IsSafeStepDirection` 回退 `NavigateToward` 绕桥；`rollout_steps: 64 → 96`（`batch_chunks: 64 → 96`，视界 ~60s）、`int_coef_start: 0.35 → 0.25`。
 - **真机验收**：
   - `s_balloon_1_5`：脚本往返跨缝 + 绕 9.6m 吧台 `stalls = 0`；原 v4.5 策略零重训直接出餐 1 单（`score -120 → -45`，`stl 24.3% → 1.4%`，`falls = 0`）；
   - `s_balloon_2_2`：4 格摆渡台 `is_dyn=[True]*4`、`p_int=[1,1,1,1]`，P0 放盘 → 自动摆渡 → P1 取盘端到端全部 `True`；
   - `s_rapids_2_1`：P0 跨河抛出鸡块由 P1 空中接住，P1 通过 `THROW_AT(P0)` 反向回抛由 P0 空中接住（双向各 1 步完成）；
-  - `s_mine_5_3`：150 步悬崖安全回归通过（`deliv = 1, falls = 1, incap = 2.7%`）。
-- **测试**：新增 `test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters`（队友投掷门控、动态台面保活、跨岛仅抛掷台面、Token 上限），全套 25 项通过。
-- **训练**：无网络结构变更，从 v4.5 `final.pt`（`upd 5088`，10.42M 步）热续训至 `total_steps = 20M`。
+  - `s_rapids_3_5 / s_mine_2_4 / s_mine_5_3`：`3_5` `stl` 从 `22.9% → 8.1%`，`2_4` `stl` 从 `17.4% → 9.1%`（160 步出 2 单得 170 分），`5_3` 悬崖安全回归通过（`deliv = 1, falls = 1, incap = 2.7%`）。
+- **测试**：新增 `test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters` 与 `test_v46_lipschitz_stability_softcap_and_adamw_param_groups`，全套 **26 项**通过。
+- **训练**：因网络架构升级（QK-Norm / post-GRU LN / soft-cap）且避免旧权重分布偏移，**从零重训**（待容器内存扩容后按 64 路启动）。
 
 ---
 
@@ -159,7 +163,7 @@
 
 ---
 
-## 4. 历史 Bug 根因档案库（`B01` – `B42`）
+## 4. 历史 Bug 根因档案库（`B01` – `B44`）
 
 每一条历史灾难均已沉淀为 [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 中的永久性不变量与自动化回归测试：
 
@@ -207,6 +211,8 @@
 | **B40** | v4.5 | `s_balloon_1_5` 中央 `9.6m` 长台绕不过去，贴台面 `stalled` | 本地 `15×15` A\* 窗口半径仅 `5.95m` | v4.6：`TryPlanReachPath` 全局 BFS 兜底（最长 32 个路径点） |
 | **B41** | v4.5 | `s_rapids_2_1` 双筏之间无法传递食材，出餐恒为 0 | 投掷射程截断在 `4.4m`（真实 `6.8–7.4m`）；`teammate` Token `uid=0` 无法 `THROW_AT(teammate)`；Tier-3 跨岛台面用 `2.0..4.6m` 过滤 | v4.6：`REACH_THROW_MAX=7.6m` + `TryFindThrowStand` 遍历可达格（优先 `≤ 5.8m`）+ `mate_thr` 队友投掷 + 实时 `p_thr` 跨岛优先 |
 | **B42** | v4.5 | `s_balloon_2_2` 摆渡台面 `p_int` 整局为 0，动态台面被挤出 Token；抛掷被隐形围栏挡住 | 交互半径 `1.45m` 与执行器近场 `1.48/1.25/1.55m` 全部小于 `1.64m` 停靠距离；空台面按距离裁剪无动态保护；`HasClearThrowLOS` 用玩家障碍掩码 | v4.6：`REACH_INTERACT_R=1.95m` / 近场 `1.85m` + 站点导出 `is_dyn` 并预留 2 槽 + `GetThrowObstacleMask()` 改用 `Attachments` 层碰撞矩阵 + 动筏岸边判定 |
+| **B43** | v4.5 | `u2000+` 后长期平台期，`grad_norm` 涨 `4.3×`、`kl` 峰值 `199,165`、`77.6%` 更新被早停腰斩 | 无 QK-Norm 注意力形成 1-hot 悬崖、GRU 无正交初始化与权重衰减致隐态 `±1` 翻转、无界指针头 logit 膨至 `±71` 致单步 `1e-4` 扰动放大出 `Δlogp=22` | v4.6：无仿射 QK-Norm + `1/√(2L)` 残差初始化 + GRU 正交初始化与后置 LN + `15.0*tanh` logit soft-cap + 解耦 `AdamW(wd=1e-4)` |
+| **B44** | v4.5/v4.6 | `s_mine_2_4 / 2_5` 走到矿洞裂沟对侧仍反复 `stalled`；`T=64` 短视界 `89%` 切片无正外在分 | 近场伺服与 A\* 仅看欧氏距离 `≤1.85m`，未检查站位与台面中点是否隔着开放裂沟；`T=64` 视界偏短且 `int_coef_start=0.35` 牵引过度 | v4.6：A\* / 全局 BFS 拒绝中点为深渊的隔沟站位，近场遇深渊回退 `NavigateToward` 绕桥；`rollout_steps=96`、`int_coef_start=0.25` |
 
 ---
 

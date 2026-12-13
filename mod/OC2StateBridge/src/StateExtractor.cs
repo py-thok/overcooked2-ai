@@ -390,6 +390,8 @@ namespace OC2StateBridge
             float bestGoalDist = 1e9f;
             bool foundTight = false;
 
+            int lmR, omR;
+            GetPhysicsMasks(out lmR, out omR);
             while (_reachQ.Count > 0)
             {
                 long k = _reachQ.Dequeue();
@@ -401,16 +403,20 @@ namespace OC2StateBridge
                 float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
                 if (Mathf.Abs(cy - goalPos.y) <= 1.3f && dG <= maxR)
                 {
-                    if (dG <= tightR)
+                    bool acrossChasm = (!walkOntoGoal && IsPointOpenChasm(new Vector3(0.5f * (wx + goalPos.x), cy, 0.5f * (wz + goalPos.z)), cy, lmR, omR));
+                    if (!acrossChasm)
                     {
-                        bestGoal = k;
-                        foundTight = true;
-                        break; // BFS guarantees shortest hop count to first tight goal cell!
-                    }
-                    if (!foundTight && dG < bestGoalDist)
-                    {
-                        bestGoalDist = dG;
-                        bestGoal = k;
+                        if (dG <= tightR)
+                        {
+                            bestGoal = k;
+                            foundTight = true;
+                            break; // BFS guarantees shortest hop count to first tight goal cell!
+                        }
+                        if (!foundTight && dG < bestGoalDist)
+                        {
+                            bestGoalDist = dG;
+                            bestGoal = k;
+                        }
                     }
                 }
                 for (int d = 0; d < 4; d++)

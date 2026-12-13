@@ -154,6 +154,52 @@ def compute_guarded_ent_coef(
     return float(ent_start) + (float(ent_end) - float(ent_start)) * eff_prog
 
 
+def build_ppo_optimizer(
+    agent: nn.Module,
+    lr_actor: float,
+    lr_critic: float,
+    weight_decay: float = 1e-4,
+) -> torch.optim.Optimizer:
+    """Decoupled AdamW with weight decay on 2D+ weights only (zero decay on biases, Norms, scales, and PopArt heads)."""
+    wd = max(float(weight_decay), 0.0)
+
+    def _split(mod: nn.Module, skip_prefixes: Tuple[str, ...] = ()) -> Tuple[List[nn.Parameter], List[nn.Parameter]]:
+        decay_p: List[nn.Parameter] = []
+        nodecay_p: List[nn.Parameter] = []
+        for name, p in mod.named_parameters():
+            if not p.requires_grad:
+                continue
+            if (
+                p.ndim < 2
+                or name.endswith(".bias")
+                or "norm" in name.lower()
+                or ".ln" in name.lower()
+                or ".gn" in name.lower()
+                or any(name.startswith(pref) for pref in skip_prefixes)
+            ):
+                nodecay_p.append(p)
+            else:
+                decay_p.append(p)
+        return decay_p, nodecay_p
+
+    a_dec, a_nod = _split(agent.actor)
+    c_dec, c_nod = _split(agent.critic, skip_prefixes=("v_ext_head.", "v_int_head."))
+    groups = [
+        {"params": a_dec, "lr": float(lr_actor), "weight_decay": wd, "role": "actor"},
+        {"params": a_nod, "lr": float(lr_actor), "weight_decay": 0.0, "role": "actor"},
+        {"params": c_dec, "lr": float(lr_critic), "weight_decay": wd, "role": "critic"},
+        {"params": c_nod, "lr": float(lr_critic), "weight_decay": 0.0, "role": "critic"},
+    ]
+    groups = [g for g in groups if g["params"]]
+    return torch.optim.AdamW(groups, eps=1e-5)
+
+
+def set_ppo_lr(opt: torch.optim.Optimizer, lr_actor: float, lr_critic: float, lr_scale: float) -> None:
+    for pg in opt.param_groups:
+        base = float(lr_actor) if pg.get("role") == "actor" else float(lr_critic)
+        pg["lr"] = base * float(lr_scale)
+
+
 def make_plr_from_cfg(plr_cfg: Dict[str, Any], tiers: List[List[str]], seed: int) -> RealCampaignPLR:
     return RealCampaignPLR(
         tiers=tiers,
@@ -253,6 +299,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
         critic_d_model=int(m_cfg.get("critic_d_model", 160)),
         critic_layers=int(m_cfg.get("critic_layers", 2)),
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
+        logit_softcap=float(m_cfg.get("logit_softcap", 15.0)),
     ).to(device)
     n_params = sum(p.numel() for p in agent.parameters())
     n_act = sum(p.numel() for p in agent.actor.parameters())
@@ -290,12 +337,11 @@ def train_native(cfg: Dict[str, Any]) -> str:
     start_upd, global_steps = resume_training_state(cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P")
     resume_ckpt = cfg.get("resume_ckpt")
 
-    opt = torch.optim.Adam(
-        [
-            {"params": list(agent.actor.parameters()), "lr": float(p_cfg.get("lr_actor", 2.5e-4))},
-            {"params": list(agent.critic.parameters()), "lr": float(p_cfg.get("lr_critic", 4e-4))},
-        ],
-        eps=1e-5,
+    opt = build_ppo_optimizer(
+        agent,
+        lr_actor=float(p_cfg.get("lr_actor", 2.5e-4)),
+        lr_critic=float(p_cfg.get("lr_critic", 4e-4)),
+        weight_decay=float(p_cfg.get("weight_decay", 1e-4)),
     )
     use_amp = bool(p_cfg.get("use_amp", device.type == "cuda"))
     amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -382,9 +428,8 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 break
 
             progress = min(1.0, global_steps / max(total_steps, 1))
-            lr_scale = 1.0 - 0.75 * progress
-            opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
-            opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
+            lr_scale = 1.0 - 0.70 * progress
+            set_ppo_lr(opt, float(p_cfg.get("lr_actor", 2.5e-4)), float(p_cfg.get("lr_critic", 4e-4)), lr_scale)
 
             ent_coef = compute_guarded_ent_coef(
                 float(p_cfg.get("ent_coef_start", 0.015)),
@@ -813,6 +858,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         critic_d_model=int(m_cfg.get("critic_d_model", 160)),
         critic_layers=int(m_cfg.get("critic_layers", 2)),
         hidden_dim=int(m_cfg.get("hidden_dim", 256)),
+        logit_softcap=float(m_cfg.get("logit_softcap", 15.0)),
     )
     agent = NativeRealMAPPOAgent(**model_kw).to(device)
     infer_agent = NativeRealMAPPOAgent(**model_kw).to(infer_device).eval()
@@ -850,12 +896,11 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     resume_ckpt = cfg.get("resume_ckpt")
     start_upd, global_steps = resume_training_state(cfg, plr_cfg, device, agent, rnd, plr, tag="NativeV4-2P-ASYNC")
 
-    opt = torch.optim.Adam(
-        [
-            {"params": list(agent.actor.parameters()), "lr": float(p_cfg.get("lr_actor", 2.5e-4))},
-            {"params": list(agent.critic.parameters()), "lr": float(p_cfg.get("lr_critic", 4e-4))},
-        ],
-        eps=1e-5,
+    opt = build_ppo_optimizer(
+        agent,
+        lr_actor=float(p_cfg.get("lr_actor", 2.5e-4)),
+        lr_critic=float(p_cfg.get("lr_critic", 4e-4)),
+        weight_decay=float(p_cfg.get("weight_decay", 1e-4)),
     )
     use_amp = bool(p_cfg.get("use_amp", device.type == "cuda"))
     amp_dtype = torch.bfloat16 if (use_amp and device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
@@ -979,9 +1024,8 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 break
 
             progress = min(1.0, global_steps / max(total_steps, 1))
-            lr_scale = 1.0 - 0.75 * progress
-            opt.param_groups[0]["lr"] = float(p_cfg.get("lr_actor", 2.5e-4)) * lr_scale
-            opt.param_groups[1]["lr"] = float(p_cfg.get("lr_critic", 4e-4)) * lr_scale
+            lr_scale = 1.0 - 0.70 * progress
+            set_ppo_lr(opt, float(p_cfg.get("lr_actor", 2.5e-4)), float(p_cfg.get("lr_critic", 4e-4)), lr_scale)
             ent_coef = compute_guarded_ent_coef(
                 float(p_cfg.get("ent_coef_start", 0.015)),
                 float(p_cfg.get("ent_coef_end", 0.004)),

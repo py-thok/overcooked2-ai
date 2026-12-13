@@ -41,9 +41,9 @@ $$L^{\text{clip}} = -\,\mathbb{E}\Big[\underbrace{\min\!\big(1, \tfrac{\pi_{\tex
 
 ### 1.4 Chunked BPTT 与决策步过滤
 
-- 轨迹长度 `T = 64`，按 `chunk_len = 16` 切片执行 Chunked Recurrent BPTT（默认 `batch_trajs = 32` → `128` chunks，每轮 `batch_chunks = 64`, `ppo_epochs = 4`）。
+- 轨迹长度 `T = 96`（约 60s 完整出餐闭环），按 `chunk_len = 16` 切片执行 Chunked Recurrent BPTT（默认 `batch_trajs = 32` → `192` chunks，每轮 `batch_chunks = 96`, `ppo_epochs = 4`）。
 - `dec_mask = (safe_am.sum(dim=-1) > 1).float()` 严格剔除技能承诺产生的 1-hot 续步，**仅在真实决策步上平均 PPO 策略损失、策略熵与 Schulman 近似 KL**。
-- 当单 minibatch 近似 KL 超过 `1.5 * target_kl`（默认 `target_kl = 0.025`）时触发早停；Actor / Critic 使用独立学习率（默认 `2.5e-4` / `4e-4`）并随全局进度线性衰减至 `25%`（`lr_scale = 1 - 0.75 * progress`）；梯度裁剪 `max_grad_norm = 0.5`。
+- 当单 minibatch 近似 KL 超过 `1.5 * target_kl`（默认 `target_kl = 0.025`）时触发早停；优化器使用解耦 **`AdamW(weight_decay = 1e-4)`**（仅作用于 2D+ 权重，不衰减 bias、LayerNorm/GroupNorm、缩放标量与 PopArt 值头）；Actor / Critic 使用独立学习率（默认 `2.5e-4` / `4e-4`）并随全局进度线性衰减至 `30%`（`lr_scale = 1 - 0.70 * progress`）；梯度裁剪 `max_grad_norm = 0.5`。
 
 ---
 
@@ -54,7 +54,7 @@ $$L^{\text{clip}} = -\,\mathbb{E}\Big[\underbrace{\min\!\big(1, \tfrac{\pi_{\tex
 实现于 `combine_advantages_scaled`（[train_native_real.py](../oc2_rl/real_native/train_native_real.py)）与 `RealCampaignPLR.curiosity_coef`（[real_plr.py](../oc2_rl/real_native/real_plr.py)）：
 
 1. **分场景门控探索系数 $\beta_b$**：按轨迹主导场景的成功率 EMA $p(s_b)$（有 ≥ 1 次出餐的回合占比）线性退火：
-   $$\beta_b = \beta_{\text{start}} + (\beta_{\text{end}} - \beta_{\text{start}}) \cdot p(s_b), \qquad \beta_{\text{start}} = 0.35,\; \beta_{\text{end}} = 0.04$$
+   $$\beta_b = \beta_{\text{start}} + (\beta_{\text{end}} - \beta_{\text{start}}) \cdot p(s_b), \qquad \beta_{\text{start}} = 0.25,\; \beta_{\text{end}} = 0.04$$
 2. **回报尺度合成 + 单次批级标准化**（《Hands-on Modern RL》ch.10：GAE 后只做一次标准化）：
    $$A^{\text{raw}}_{t,b} = \frac{A^{\text{ext}}_{t,b}}{\sigma^{\text{PopArt}}_{\text{ext}}} + \beta_b \frac{A^{\text{int}}_{t,b}}{\sigma^{\text{PopArt}}_{\text{int}}}, \qquad A = \frac{A^{\text{raw}} - \mu}{\sigma}$$
    - 无奖励片段保留 critic 的 TD 自举信号（v4.1–v4.3 直接清零）；

@@ -190,15 +190,15 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 ### 5.1 Actor（`NativeV4PointerActor`）
 
 1. **`EgoTerrainResNet`**：输入 `(10, 9, 9)`，经 `Conv(10→32) → GroupNorm(8) → ResBlock2D(32) → Stride-2 Conv(32→64, 9×9→5×5) → GroupNorm(8) → ResBlock2D(64) → AdaptiveAvgPool(3×3) → Linear(576→192) → LN → GELU`。
-2. **实体编码与 Transformer**：`ent_proj (64 → 192 → 192)` 后过 **4 层 Pre-LN Transformer**（`d_model = 192, n_heads = 6, ffn = 384, dropout = 0.0`），使用 `key_padding_mask` 遮蔽无效槽位（`slot 0` 强制有效）。
-3. **全局条件注意力池化 + RL² GRU**：由 `glob_proj(32 → 192)` 作为 Query 对全部有效实体做缩放点积池化，拼接 `[cnn_feat, self_tok, pooled, glob_feat]`（`4 × 192 = 768`）经 `Linear → LN → GELU` 投影至 `256` 维，送入单层 `GRU(256)`；`forward_seq` 在回合边界 `resets` 处精确清零隐态，支持 Chunked BPTT。
-4. **Pointer Skill Head + Escape Head**：由 GRU 输出投影出 3 个 Skill Query（正交初始化 `gain = 0.01`），与 96 个实体 Key 做缩放点积并叠加实体技能偏置 `ent_skill_bias`，输出 `96 × 3 = 288` 维指针 logits，拼接 9 维 `escape_head` 输出共 `297` 维动作 logits。
+2. **实体编码与 QK-Norm Transformer**：`ent_proj (64 → 192 → 192)` 后过 **4 层 Pre-LN Transformer**（`d_model = 192, n_heads = 6, ffn = 384, dropout = 0.0`），每层自注意力内置**无仿射 QK-Norm**（`LayerNorm(head_dim, elementwise_affine=False)` + 有界头缩放 `[0.5, 3.0]`）与 FP32 掩码 `softmax`，残差出口 `out_proj / ffn[2]` 按 `1/√(2L)` 正交缩放，防止长跑注意力 1-hot 悬崖与残差流膨胀。
+3. **全局条件注意力池化 + 正交 RL² GRU**：由 `glob_proj(32 → 192)` 与实体经无仿射 QK-Norm 做缩放点积池化，拼接 `[cnn_feat, self_tok, pooled, glob_feat]`（`4 × 192 = 768`）经 `Linear → LN → GELU` 投影至 `256` 维，送入**正交初始化单层 `GRU(256)` + 后置 `LayerNorm(256)`**；`forward_seq` 在回合边界 `resets` 处精确清零隐态，支持 Chunked BPTT。
+4. **有界 Pointer Skill Head + Escape Head**：3 个 Skill Query 与 96 个实体 Key 均过无仿射 QK-Norm，配合有界缩放 `ptr_scale ∈ [0.1, 3.0]`（初值 `0.25`）并叠加实体技能偏置 `ent_skill_bias`、拼接 9 维 `escape_head` 后，全部 297 维动作 logits 经 **`15.0 * tanh(logits / 15.0)` soft-cap** 封顶，数学上杜绝长跑 logit 爆炸与单步 KL 毛刺。
 
 ### 5.2 独立 CTDE Critic（`NativeV4IndependentDualCritic`）
 
 - 与 Actor **零权重共享**，避免非平稳的内在价值梯度污染 Actor 的空间/实体表征。
-- 拥有独立的 `EgoTerrainResNet(10 → 80)`（分别编码双厨 `ego0, ego1`）与独立的 **2 层 Pre-LN Transformer**（`d_model = 160, n_heads = 4, ffn = 320, dropout = 0.0`，消费 Chef 0 的完整实体视图 `ent0`）。
-- 通过两个独立注意力池化头提取 `g_pool1, g_pool2`，拼接 `[p0_tok, p1_tok, g_pool1, g_pool2, c0, c1, g0, g1]`（`160 × 5 + 32 × 2 = 864` 维），经两层 `Linear(256) → LN → GELU` 躯干后，由两套完全独立的保输出 **`PopArtValueHead`** 分别输出外在价值 `V_ext`（`beta = 0.01, min_std = 0.1`）与内在价值 `V_int`（`beta = 0.02, min_std = 0.1`）。
+- 拥有独立的 `EgoTerrainResNet(10 → 80)`（分别编码双厨 `ego0, ego1`）与独立的 **2 层 QK-Norm Pre-LN Transformer**（`d_model = 160, n_heads = 4, ffn = 320, dropout = 0.0`，残差出口 `1/√(2L)` 缩放，消费 Chef 0 的完整实体视图 `ent0`）。
+- 通过两个独立注意力池化头（`15.0 * tanh(w / 15.0)` 有界打分）提取 `g_pool1, g_pool2`，拼接 `[p0_tok, p1_tok, g_pool1, g_pool2, c0, c1, g0, g1]`（`160 × 5 + 32 × 2 = 864` 维），经两层 `Linear(256) → LN → GELU` 躯干后，由两套完全独立的保输出 **`PopArtValueHead`** 分别输出外在价值 `V_ext`（`beta = 0.01, min_std = 0.1`）与内在价值 `V_int`（`beta = 0.02, min_std = 0.1`）。
 
 ### 5.3 混合精度（AMP）关键路径 FP32 保护
 
