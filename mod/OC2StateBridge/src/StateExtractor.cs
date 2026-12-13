@@ -403,7 +403,7 @@ namespace OC2StateBridge
                 float dG = Mathf.Sqrt((wx - goalPos.x) * (wx - goalPos.x) + (wz - goalPos.z) * (wz - goalPos.z));
                 if (Mathf.Abs(cy - goalPos.y) <= 1.3f && dG <= maxR)
                 {
-                    bool acrossChasm = (!walkOntoGoal && IsPointOpenChasm(new Vector3(0.5f * (wx + goalPos.x), cy, 0.5f * (wz + goalPos.z)), cy, lmR, omR));
+                    bool acrossChasm = (!walkOntoGoal && IsGoalAcrossOpenChasm(new Vector3(wx, cy, wz), goalPos, lmR, omR));
                     if (!acrossChasm)
                     {
                         if (dG <= tightR)
@@ -1053,6 +1053,92 @@ namespace OC2StateBridge
         /// narrow coplanar collider seams (<=0.35m each side, < chef 0.80m capsule diameter) between docked
         /// platforms (e.g. s_balloon_1_5 at x~15.8) so they never become invisible walls!
         /// </summary>
+        private static bool HasSolidObstacleAt(Vector3 pt, float refY, int obstacleMask)
+        {
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.10f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-GC distance along unit `dirXZ` from `origin` to the nearest solid blocking barrier (wall/counter/railing,
+        /// excluding triggers, floor-level ledges <= refY+0.22, and players/items/portals/respawns).
+        /// Returns `maxDist + 1f` if no solid barrier blocks the ray within `maxDist`.
+        /// </summary>
+        public static float DistanceToSolidBarrier(Vector3 origin, Vector3 dirXZ, float maxDist, float refY, int obstacleMask)
+        {
+            Vector3 ro = new Vector3(origin.x, refY + 0.58f, origin.z);
+            int nHits = Physics.RaycastNonAlloc(ro, dirXZ, _rayHits, maxDist, obstacleMask, QueryTriggerInteraction.Ignore);
+            float best = maxDist + 1f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                Collider col = h.collider;
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                if (h.distance < best) best = h.distance;
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Pure-geometry check whether an uncrossable open chasm (>= 0.90m contiguous floor-and-counter-free void
+        /// or a RespawnCollider hazard) separates standing cell `standPos` from station/item `goalPos`.
+        /// Distinguishes true >= 1.20m mine trenches / rivers from narrow <= 0.65m docking seams (e.g. s_balloon_2_2
+        /// docked shuttle counters) that Unity's native pickup/placement range legitimately reaches across.
+        /// </summary>
+        public static bool IsGoalAcrossOpenChasm(Vector3 standPos, Vector3 goalPos, int landscapeMask, int obstacleMask)
+        {
+            float dx = goalPos.x - standPos.x;
+            float dz = goalPos.z - standPos.z;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            if (dist < 0.95f) return false;
+            float invD = 1f / dist;
+            float ux = dx * invD;
+            float uz = dz * invD;
+            float refY = standPos.y;
+            const float ds = 0.16f;
+            float voidRun = 0f;
+            for (float s = 0.20f; s <= dist - 0.20f; s += ds)
+            {
+                Vector3 q = new Vector3(standPos.x + ux * s, refY, standPos.z + uz * s);
+                float fy;
+                bool hasFloor = HasExactFloorPoint(q, refY, landscapeMask, out fy);
+                float baseY = hasFloor ? fy : refY;
+                if (_cachedHazardMask != 0)
+                {
+                    int nTrig = Physics.OverlapSphereNonAlloc(new Vector3(q.x, baseY + 0.30f, q.z), 0.22f, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
+                    for (int i = 0; i < nTrig; i++)
+                    {
+                        Collider hc = _overlapCols[i];
+                        if (hc == null) continue;
+                        Travelator dummy;
+                        if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
+                    }
+                }
+                if (hasFloor || HasSolidObstacleAt(q, refY, obstacleMask))
+                {
+                    voidRun = 0f;
+                }
+                else
+                {
+                    voidRun += ds;
+                    if (voidRun >= 0.90f) return true;
+                }
+            }
+            return false;
+        }
+
         public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
         {
             float fy;

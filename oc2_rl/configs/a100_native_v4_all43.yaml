@@ -4,9 +4,9 @@ infer_device: auto
 seed: 42
 runs_root: runs
 total_steps: 12000000
-save_every_updates: 25
+save_every_updates: 20
 archive_dir: runs/native_v4_archive
-archive_every_updates: 10
+archive_every_updates: 15
 
 model:
   d_model: 192
@@ -19,14 +19,14 @@ model:
 
 env:
   game_dir: /home/coder/oc2_linux
-  num_envs: 32
+  num_envs: 64
   base_port: 8810
-  port_max: 9600
+  port_max: 10410
   max_skill_dt: 1.8
   skill_timescale: 2.0
   async_mode: true
   use_subproc: true
-  num_proc_shards: 8
+  num_proc_shards: 16
   max_batch_wait_ms: 1.5
   max_steps: 2500
   d4_augment: true
@@ -81,10 +81,10 @@ env:
 
 ppo:
   rollout_steps: 96
-  batch_trajs: 32
+  batch_trajs: 64
   max_policy_lag: 4
   chunk_len: 16
-  batch_chunks: 96
+  batch_chunks: 128
   ppo_epochs: 4
   lr_actor: 0.00025
   lr_critic: 0.0004

@@ -690,13 +690,24 @@ namespace OC2StateBridge
                     }
 
                     // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target (with cliff guard!)
-                    // If the straight line toward target hits an open chasm (e.g. target sits 1.3m away across a
-                    // mine trench in s_mine_2_4 / s_mine_2_5), fall through to NavigateToward to route around the gap!
+                    // If a true >=0.90m open chasm separates us from the target (e.g. mine trench in s_mine_2_4 / 2_5),
+                    // fall through to NavigateToward to route around the gap! Across a narrow docking seam (<0.90m,
+                    // e.g. s_balloon_2_2 docked shuttle), turn gently if immediate 0.45m step is solid floor/rail.
                     if (!IsSafeStepDirection(pPos, dir, false))
                     {
                         if (highlighted)
                         {
                             StopStalled(idx, t);
+                            return;
+                        }
+                        int clm, com;
+                        StateExtractor.GetPhysicsMasks(out clm, out com);
+                        Vector3 nearPt = new Vector3(pPos.x + dir.x * 0.45f, pPos.y, pPos.z + dir.z * 0.45f);
+                        if (!StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
+                            !IsOpenChasmPoint(nearPt, pPos.y, clm, com))
+                        {
+                            InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, false, false);
+                            CheckStall(t, pPos, dt);
                             return;
                         }
                         // Fall through to NavigateToward (which enforces the exact same cliff guard if no detour exists!)
@@ -729,7 +740,9 @@ namespace OC2StateBridge
 
         /// <summary>
         /// Multi-point zero-radius pure-geometry cliff guard accounting for 6 m/s momentum & chef body radius!
-        /// Checks centerline (0.50m, 0.85m, plus 1.25m for fast nav) + lateral shoulders (+-0.32m at 0.60m & 0.95m).
+        /// Checks centerline (0.50m, 0.85m, plus 1.25m & 1.50m for fast nav) + lateral shoulders (+-0.32m at 0.60m & 0.95m).
+        /// Truncates each ray at the nearest solid wall/counter/railing so exterior voids BEHIND a solid barrier
+        /// (e.g. balloon deck railings / perimeter counters) never trigger false cliff stalls.
         /// </summary>
         internal static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav)
         {
@@ -737,23 +750,31 @@ namespace OC2StateBridge
             int lm, om;
             StateExtractor.GetPhysicsMasks(out lm, out om);
             Vector3 perp = new Vector3(-dir.z, 0f, dir.x);
-            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.50f, pPos.y, pPos.z + dir.z * 0.50f), pPos.y, lm, om))
+            float maxC = fastNav ? 1.50f : 0.85f;
+            float maxS = fastNav ? 0.95f : 0.60f;
+            float wallC = StateExtractor.DistanceToSolidBarrier(pPos, dir, maxC, pPos.y, om);
+            Vector3 pL = new Vector3(pPos.x + perp.x * 0.32f, pPos.y, pPos.z + perp.z * 0.32f);
+            Vector3 pR = new Vector3(pPos.x - perp.x * 0.32f, pPos.y, pPos.z - perp.z * 0.32f);
+            float wallL = StateExtractor.DistanceToSolidBarrier(pL, dir, maxS, pPos.y, om);
+            float wallR = StateExtractor.DistanceToSolidBarrier(pR, dir, maxS, pPos.y, om);
+
+            if (0.50f <= wallC && IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.50f, pPos.y, pPos.z + dir.z * 0.50f), pPos.y, lm, om))
                 return false;
-            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.60f + perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.60f + perp.z * 0.32f), pPos.y, lm, om))
+            if (0.60f <= wallL && IsOpenChasmPoint(new Vector3(pL.x + dir.x * 0.60f, pPos.y, pL.z + dir.z * 0.60f), pPos.y, lm, om))
                 return false;
-            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.60f - perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.60f - perp.z * 0.32f), pPos.y, lm, om))
+            if (0.60f <= wallR && IsOpenChasmPoint(new Vector3(pR.x + dir.x * 0.60f, pPos.y, pR.z + dir.z * 0.60f), pPos.y, lm, om))
                 return false;
-            if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.85f, pPos.y, pPos.z + dir.z * 0.85f), pPos.y, lm, om))
+            if (0.85f <= wallC && IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.85f, pPos.y, pPos.z + dir.z * 0.85f), pPos.y, lm, om))
                 return false;
             if (fastNav)
             {
-                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.95f + perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.95f + perp.z * 0.32f), pPos.y, lm, om))
+                if (0.95f <= wallL && IsOpenChasmPoint(new Vector3(pL.x + dir.x * 0.95f, pPos.y, pL.z + dir.z * 0.95f), pPos.y, lm, om))
                     return false;
-                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 0.95f - perp.x * 0.32f, pPos.y, pPos.z + dir.z * 0.95f - perp.z * 0.32f), pPos.y, lm, om))
+                if (0.95f <= wallR && IsOpenChasmPoint(new Vector3(pR.x + dir.x * 0.95f, pPos.y, pR.z + dir.z * 0.95f), pPos.y, lm, om))
                     return false;
-                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.25f, pPos.y, pPos.z + dir.z * 1.25f), pPos.y, lm, om))
+                if (1.25f <= wallC && IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.25f, pPos.y, pPos.z + dir.z * 1.25f), pPos.y, lm, om))
                     return false;
-                if (IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.50f, pPos.y, pPos.z + dir.z * 1.50f), pPos.y, lm, om))
+                if (1.50f <= wallC && IsOpenChasmPoint(new Vector3(pPos.x + dir.x * 1.50f, pPos.y, pPos.z + dir.z * 1.50f), pPos.y, lm, om))
                     return false;
             }
             return true;
@@ -983,7 +1004,7 @@ namespace OC2StateBridge
             int bestNode = sIdx;
             float bestDist = 1e9f;
             float startGoalDist = (goalPos - startPos).XZ().magnitude;
-            if (walkOntoGoal || startGoalDist > 1.95f || !IsOpenChasmPoint(0.5f * (startPos + goalPos), startPos.y, lm, om))
+            if (walkOntoGoal || startGoalDist > 2.35f || !StateExtractor.IsGoalAcrossOpenChasm(startPos, goalPos, lm, om))
                 bestDist = startGoalDist;
             int expanded = 0;
 
@@ -1008,8 +1029,8 @@ namespace OC2StateBridge
                     startPos.y,
                     startPos.z + (cz - GRID_R) * CELL_SZ);
                 float dGoal = (goalPos - curWorld).XZ().magnitude;
-                bool acrossChasm = (!walkOntoGoal && dGoal <= 1.95f &&
-                    IsOpenChasmPoint(0.5f * (curWorld + goalPos), startPos.y, lm, om));
+                bool acrossChasm = (!walkOntoGoal && dGoal <= 2.35f &&
+                    StateExtractor.IsGoalAcrossOpenChasm(curWorld, goalPos, lm, om));
                 if (!acrossChasm && dGoal < bestDist)
                 {
                     bestDist = dGoal;
@@ -1094,9 +1115,11 @@ namespace OC2StateBridge
             t.WaypointCount = len;
             t.WaypointIdx = 0;
             // Mark whether local A* actually reached goal proximity (or clipped cleanly at local 15x15 window edge for distant goals!)
+            // Allow half-cell quantization margin (REACH_INTERACT_R 1.95m + 0.30m) when non-chasm so exterior
+            // railing targets (e.g. s_balloon_2_2 docked shuttle at 1.64m) never stall at grid-quantized ~2.0m.
             float totalGoalDist = (goalPos - startPos).XZ().magnitude;
             bool clippedAtWindow = (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
-            t.PathReachedGoal = (bestDist <= 1.85f) || clippedAtWindow;
+            t.PathReachedGoal = (bestDist <= (walkOntoGoal ? 1.15f : 2.25f)) || clippedAtWindow;
         }
 
         private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)
