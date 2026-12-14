@@ -23,7 +23,7 @@ namespace OC2StateBridge
                 float ang = i * 45f * Mathf.Deg2Rad;
                 Vector3 dir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
                 bool ok = true;
-                try { ok = SkillExecutor.IsSafeStepDirection(pos, dir, true); } catch { ok = true; }
+                try { ok = SkillExecutor.IsSafeStepDirection(pos, dir, true, pgo); } catch { ok = true; }
                 if (ok) bits |= (1 << i);
             }
             return bits;
@@ -47,11 +47,20 @@ namespace OC2StateBridge
         {
             if (pgo == null) return false;
             if (IsChefTeleporting(pgo)) return false;
+            // Engine-authoritative respawn state: ClientPlayerRespawnBehaviour.DeactivateAndMove() teleports
+            // the invisible chef (Collider.enabled=false) back to spawn y=0 while retaining large downward vy
+            // before RunSpawnAtSpawnPoint() finishes. Checking m_bRespawning / IsRespawning prevents false
+            // recovery frames (double-counted falls & bogus is_piloting=true).
+            PlayerControls pc = pgo.GetComponent<PlayerControls>();
+            if (pc != null && pc.m_bRespawning) return true;
+            ClientPlayerRespawnBehaviour cprb = pgo.GetComponent<ClientPlayerRespawnBehaviour>();
+            if (cprb != null && cprb.IsRespawning) return true;
             Vector3 p = pgo.transform.position;
             if (!float.IsNaN(_sceneMinFloorY) && p.y < _sceneMinFloorY - 2.5f) return true;
             Rigidbody rb = pgo.GetComponent<Rigidbody>();
             if (rb != null && rb.velocity.y < -3.5f)
             {
+                if (rb.velocity.y < -18f) return true;
                 GroundCast gc = pgo.GetComponent<GroundCast>();
                 bool grounded = false;
                 try { grounded = (gc != null && gc.HasGroundContact()); } catch { }
@@ -59,9 +68,9 @@ namespace OC2StateBridge
                 {
                     int lm, om;
                     GetPhysicsMasks(out lm, out om);
-                    float fy;
-                    // Running down steep arched stairs (e.g. s_wizard_3_1) can briefly exceed -3.5 m/s with floor <1.2m below!
-                    if (TrySnapToFloor(p, lm, out fy) && (p.y - fy) <= 1.25f) return false;
+                    // Running over/down steep arched stairs (e.g. s_wizard_3_1, s_wizard_5_5) can briefly launch
+                    // the chef 0.6-1.5m above the landing and exceed -3.5 m/s before touchdown on safe floor!
+                    if (HasSafeFloorBeneath(p, lm, 2.25f)) return false;
                     return true;
                 }
             }
@@ -148,7 +157,9 @@ namespace OC2StateBridge
                 if (held == null && st.Kind == "counter" && st.AttachStation != null && !st.AttachStation.HasItem())
                     continue;
 
-                bool reachInt = IsReachableFor(pi, tp, isPt, -0.55f, maxDyInt);
+                bool reachInt = (st.Portal != null && st.AcceptsPlayer)
+                    ? IsPlayerPortalReachableFor(pi, tp, true)
+                    : IsReachableFor(pi, tp, isPt, -0.55f, maxDyInt);
                 bool reachThr = (held != null && _chefCanThrow[pi]) && IsThrowReachableFor(pi, tpt, -0.55f, maxDyThr);
                 if (!reachInt && !reachThr) continue;
 

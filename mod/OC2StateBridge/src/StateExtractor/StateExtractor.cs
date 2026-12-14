@@ -586,7 +586,8 @@ namespace OC2StateBridge
                 bool isInteracting = false;
                 int interactingId = 0;
                 bool isTeleporting = IsChefTeleporting(go);
-                bool isPiloting = (pc != null && !pc.enabled && !isTeleporting);
+                bool isIncap = IsChefIncapacitated(go);
+                bool isPiloting = (pc != null && !pc.enabled && !isTeleporting && !isIncap);
                 if (pc != null)
                 {
                     try
@@ -603,8 +604,8 @@ namespace OC2StateBridge
                 w.Value(isInteracting);
                 w.Key("interacting_id"); w.Value(interactingId);
                 w.Key("is_piloting"); w.Value(isPiloting);
-                w.Key("incap"); w.Value(IsChefIncapacitated(go));
-                w.Key("raw_ok"); w.Value(ComputeRawMoveOk(go, isPiloting));
+                w.Key("incap"); w.Value(isIncap);
+                w.Key("raw_ok"); w.Value(isIncap ? 0 : ComputeRawMoveOk(go, isPiloting));
 
                 w.Key("held");
                 GameObject held = null;

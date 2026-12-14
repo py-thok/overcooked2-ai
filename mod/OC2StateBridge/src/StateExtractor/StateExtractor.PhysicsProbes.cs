@@ -364,12 +364,95 @@ namespace OC2StateBridge
             return HasExactFloorPoint(pt, refY, landscapeMask, out fy);
         }
 
-        private static bool HasExactFloorPoint(Vector3 pt, float refY, int landscapeMask, out float fy)
+        private static void UpdateDynamicGridVelocities(float nowT)
+        {
+            int nGrids = GridManager.GetActiveCount();
+            if (nGrids <= 1)
+            {
+                _dynGridVel.Clear();
+                _dynGridPrevTime = nowT;
+                return;
+            }
+            float dt = (_dynGridPrevTime >= 0f) ? (nowT - _dynGridPrevTime) : 0f;
+            if (_dynGridPrevTime >= 0f && dt <= 1e-3f) return;
+            bool validDt = (dt > 1e-3f && dt < 2.0f);
+            _dynGridPrevTime = nowT;
+            for (int i = 0; i < nGrids; i++)
+            {
+                GridManager gm = GridManager.GetActive(i);
+                if (gm == null || !gm.gameObject.activeInHierarchy) continue;
+                int gid = gm.GetInstanceID();
+                Vector3 curPos = gm.transform.position;
+                Vector3 prevPos;
+                if (validDt && _dynGridPrevPos.TryGetValue(gid, out prevPos))
+                {
+                    float vx = Mathf.Clamp((curPos.x - prevPos.x) / dt, -12f, 12f);
+                    float vz = Mathf.Clamp((curPos.z - prevPos.z) / dt, -12f, 12f);
+                    if (vx * vx + vz * vz > 0.04f)
+                        _dynGridVel[gid] = new Vector2(vx, vz);
+                    else
+                        _dynGridVel.Remove(gid);
+                }
+                _dynGridPrevPos[gid] = curPos;
+            }
+        }
+
+        private static int GetColliderGridId(Collider col)
+        {
+            if (col == null) return 0;
+            int cid = col.GetInstanceID();
+            int gid;
+            if (_colGridIdCache.TryGetValue(cid, out gid)) return gid;
+            GridManager gm = col.GetComponentInParent<GridManager>();
+            gid = (gm != null) ? gm.GetInstanceID() : 0;
+            _colGridIdCache[cid] = gid;
+            return gid;
+        }
+
+        public static Vector2 GetGridVelocityXZ(int gridId)
+        {
+            if (gridId == 0) return Vector2.zero;
+            Vector2 v;
+            return _dynGridVel.TryGetValue(gridId, out v) ? v : Vector2.zero;
+        }
+
+        public static void GetChefFloorMotion(GameObject pgo, out int selfGridId, out Vector2 selfFloorVel)
+        {
+            selfGridId = 0;
+            selfFloorVel = Vector2.zero;
+            if (pgo == null || GridManager.GetActiveCount() <= 1) return;
+            try
+            {
+                GroundCast gc = pgo.GetComponent<GroundCast>();
+                Collider gcol = (gc != null && gc.HasGroundContact()) ? gc.GetGroundCollider() : null;
+                if (gcol != null)
+                {
+                    selfGridId = GetColliderGridId(gcol);
+                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                    return;
+                }
+                GridManager pgm = pgo.transform.GetComponentInParent<GridManager>();
+                if (pgm != null)
+                {
+                    selfGridId = pgm.GetInstanceID();
+                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                }
+            }
+            catch { }
+        }
+
+        public static bool HasActiveMovingFloors()
+        {
+            return _dynGridVel.Count > 0;
+        }
+
+        private static bool HasExactFloorPointWithCol(Vector3 pt, float refY, int landscapeMask, out float fy, out Collider bestCol)
         {
             Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
             int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.25f, landscapeMask, QueryTriggerInteraction.Ignore);
             bool hasFloor = false;
             fy = refY;
+            bestCol = null;
             float bestY = -1e9f;
             for (int i = 0; i < nHits; i++)
             {
@@ -385,22 +468,32 @@ namespace OC2StateBridge
                 {
                     bestY = h.point.y;
                     fy = h.point.y;
+                    bestCol = h.collider;
                     hasFloor = true;
                 }
             }
             return hasFloor;
         }
 
+        private static bool HasExactFloorPoint(Vector3 pt, float refY, int landscapeMask, out float fy)
+        {
+            Collider dummy;
+            return HasExactFloorPointWithCol(pt, refY, landscapeMask, out fy, out dummy);
+        }
+
         private static bool IsBridgedNarrowSeam(Vector3 pt, float refY, int landscapeMask)
         {
-            // Scan both X and Z axes with 4 asymmetric steps {0.18, 0.36, 0.54, 0.72}m on each side.
-            // Max bridged gap <= 0.90m (< 1.20m minimum 1-tile chasm); requires coplanar solid floor on BOTH sides.
+            // Pure capsule geometry (Overcooked! 2 chef CapsuleCollider radius = 0.40m, diameter = 0.80m):
+            // Scan both X and Z axes with fine 0.10m steps {0.10, 0.20, 0.30, 0.40}m on each side.
+            // Max bridged gap <= 0.52m: keeps static hemispherical drop <= 0.09m (safe across docked rafts/platforms
+            // like s_balloon_1_5 ~0.25-0.36m and docked Raft1<->Raft2 ~0.44m) while strictly rejecting wider
+            // 0.61-0.65m river gaps where the hemispherical capsule bottom sags >=0.16m onto a 53-deg lip into KillPlaneWater!
             for (int axis = 0; axis < 2; axis++)
             {
                 float dNeg = -1f, fyNeg = 0f;
                 for (int s = 1; s <= 4; s++)
                 {
-                    float d = s * 0.18f;
+                    float d = s * 0.10f;
                     Vector3 q = (axis == 0) ? new Vector3(pt.x - d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z - d);
                     float fy;
                     if (HasExactFloorPoint(q, refY, landscapeMask, out fy))
@@ -412,10 +505,10 @@ namespace OC2StateBridge
                 }
                 if (dNeg < 0f) continue;
 
-                float maxPos = 0.90f - dNeg + 0.01f;
+                float maxPos = 0.52f - dNeg + 0.005f;
                 for (int s = 1; s <= 4; s++)
                 {
-                    float d = s * 0.18f;
+                    float d = s * 0.10f;
                     if (d > maxPos) break;
                     Vector3 q = (axis == 0) ? new Vector3(pt.x + d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z + d);
                     float fy;
@@ -451,11 +544,13 @@ namespace OC2StateBridge
 
         /// <summary>
         /// Zero-GC distance along unit `dirXZ` from `origin` to the nearest solid blocking barrier (wall/counter/railing,
-        /// excluding triggers, floor-level ledges <= refY+0.22, and players/items/portals/respawns).
+        /// excluding triggers, floor-level ledges <= refY+0.22, and players/items/portals/respawns), also returning
+        /// the horizontal hit normal so CliffGuard can check wall-slide tangent trajectories around cliff corners.
         /// Returns `maxDist + 1f` if no solid barrier blocks the ray within `maxDist`.
         /// </summary>
-        public static float DistanceToSolidBarrier(Vector3 origin, Vector3 dirXZ, float maxDist, float refY, int obstacleMask)
+        public static float DistanceToSolidBarrier(Vector3 origin, Vector3 dirXZ, float maxDist, float refY, int obstacleMask, out Vector3 hitNormalXZ)
         {
+            hitNormalXZ = Vector3.zero;
             Vector3 ro = new Vector3(origin.x, refY + 0.58f, origin.z);
             int nHits = Physics.RaycastNonAlloc(ro, dirXZ, _rayHits, maxDist, obstacleMask, QueryTriggerInteraction.Ignore);
             float best = maxDist + 1f;
@@ -467,9 +562,20 @@ namespace OC2StateBridge
                 if (col.bounds.max.y <= refY + 0.22f) continue;
                 Travelator dummy;
                 if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
-                if (h.distance < best) best = h.distance;
+                if (h.distance < best)
+                {
+                    best = h.distance;
+                    hitNormalXZ = new Vector3(h.normal.x, 0f, h.normal.z);
+                }
             }
+            if (hitNormalXZ.sqrMagnitude > 1e-4f) hitNormalXZ.Normalize();
             return best;
+        }
+
+        public static float DistanceToSolidBarrier(Vector3 origin, Vector3 dirXZ, float maxDist, float refY, int obstacleMask)
+        {
+            Vector3 dummyN;
+            return DistanceToSolidBarrier(origin, dirXZ, maxDist, refY, obstacleMask, out dummyN);
         }
 
         /// <summary>
@@ -547,6 +653,73 @@ namespace OC2StateBridge
                 return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Pure Galilean-kinematics moving-floor chasm check (zero cost when no animated GridManager is moving).
+        /// When stepping onto a DIFFERENT floor moving at `hitVel` (e.g. boarding a +/-3 m/s sliding raft),
+        /// verifies the landing spot will still have floor `lookaheadSec` later (`pt - hitVel * lookaheadSec`)
+        /// so chefs never step onto a departing trailing edge. Symmetrically, when stepping OFF a moving floor
+        /// (`selfFloorVel`), verifies the carried landing point (`pt + selfFloorVel * lookaheadSec`) is safe.
+        /// </summary>
+        public static bool IsPointOpenChasmMoving(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
+            int selfGridId, Vector2 selfFloorVel, float lookaheadSec)
+        {
+            if (IsPointOpenChasm(pt, refY, landscapeMask, obstacleMask)) return true;
+            if (_dynGridVel.Count == 0 || lookaheadSec <= 0.01f) return false;
+            float fy;
+            Collider hitCol;
+            bool hasEx = HasExactFloorPointWithCol(pt, refY, landscapeMask, out fy, out hitCol);
+            if (hasEx && hitCol != null)
+            {
+                int hitGid = GetColliderGridId(hitCol);
+                if (hitGid != selfGridId)
+                {
+                    Vector2 hitVel = GetGridVelocityXZ(hitGid);
+                    // Relative motion of target floor wrt chef's frame: if target floor is sliding away,
+                    // `pt` in target floor's coordinates shifts by `(selfFloorVel - hitVel) * lookaheadSec`!
+                    Vector2 relShift = (selfFloorVel - hitVel) * lookaheadSec;
+                    if (relShift.sqrMagnitude > 0.01f)
+                    {
+                        Vector3 ptFuture = new Vector3(pt.x + relShift.x, fy, pt.z + relShift.y);
+                        if (IsPointOpenChasm(ptFuture, fy, landscapeMask, obstacleMask))
+                            return true;
+                    }
+                }
+            }
+            else if (!hasEx && selfFloorVel.sqrMagnitude > 0.25f)
+            {
+                // Bridged seam right off a moving platform: verify carried position stays safe too!
+                Vector3 ptCarried = new Vector3(pt.x + selfFloorVel.x * lookaheadSec, refY, pt.z + selfFloorVel.y * lookaheadSec);
+                if (IsPointOpenChasm(ptCarried, refY, landscapeMask, obstacleMask))
+                    return true;
+            }
+            return false;
+        }
+
+        public static bool HasSafeFloorBeneath(Vector3 pos, int landscapeMask, float maxDrop)
+        {
+            Vector3 origin = new Vector3(pos.x, pos.y + 0.35f, pos.z);
+            int nHits = Physics.SphereCastNonAlloc(origin, 0.18f, Vector3.down, _rayHits, maxDrop + 0.35f, landscapeMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(h.collider.GetInstanceID())) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                if (h.point.y > pos.y + 0.15f) continue;
+                if (pos.y - h.point.y > maxDrop) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (HasHazardTriggerAt(new Vector3(pos.x, h.point.y + 0.30f, pos.z), 0.25f)) continue;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool HasSolidObstacleAtPublic(Vector3 pt, float refY, int obstacleMask)
+        {
+            return HasSolidObstacleAt(pt, refY, obstacleMask);
         }
 
     }

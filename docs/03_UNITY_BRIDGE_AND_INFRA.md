@@ -1,7 +1,7 @@
 # 03 — C# Mod 协议、Linux A100 部署与运维
 
-> **当前基础设施版本**：v4.9（实时对齐当前生产代码；Bridge Mod 已按职责域拆分为 18 个模块）
-> **更新日期**：2026-12-14
+> **当前基础设施版本**：v4.11（实时对齐当前生产代码；Bridge Mod 已按职责域拆分为 18 个模块，完成全战役 0 分关与 `s_dynamic_stage_02` 纯几何闭环修复）
+> **更新日期**：2026-12-15
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) · **历史演进**：[05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)
 
 ---
@@ -24,14 +24,14 @@
 | [StateExtractor/StateExtractor.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.cs) | V4 热路径入口（零 PhysX `GET_STATUS`、`CollectLevelInfoSafe`、`CollectStepV4`）与回合、厨师、活体站点（含 `is_dyn / is_lift / vy / ever_reach_core / mate_thr`）、移动平台、`9×9 ego_grids`、水槽、火源、订单序列化 |
 | [StateExtractor/StateExtractor.Items.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.Items.cs) | 地面物品（`WriteItems`）与手持物品（`WriteItem`）序列化：**共享唯一 `WriteUtensilCookMixFields()`** 杜绝手持/地面厨具进度漂移；`_knownItemIds` 零盲窗即时重扫新生/切好物品；精确物理宿主 `host_id / host_kind` 与真实 `on_cooker`（空锅保持 `true`，非空锅查 `ServerCookingStation.m_isTurnedOn` / `ServerMixingStation.m_bMixerOn`） |
 | [StateExtractor/StateExtractor.SceneRegistry.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.SceneRegistry.cs) | 全场景静态缓存、结构体（`CachedStationInfo / CachedPlatformInfo / CachedItemComps`）、统一 `Time.realtimeSinceStartup` 计时器、自动垂直电梯与下沉地板追踪（`UpdateAutomaticLiftTracking`，`spanY >= 0.55m` + 双层站点拓扑判别）、站点运动速度、服务端优先宿主表 `RefreshItemHostMap` 与**唯一集中式 `InvalidateSceneCache()`** |
-| [StateExtractor/StateExtractor.PhysicsProbes.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.PhysicsProbes.cs) | 零 GC PhysX 层掩码（含 `Attachments` 抛掷遮挡掩码）、危险触发区与角色缓存、`ProbeCellFast`（`0.24m`）、`TrySnapToFloor`、零半径窄缝桥接悬崖探针 `IsPointOpenChasm`（双侧共面总跨 `≤ 0.90m`）、障碍射线 `DistanceToSolidBarrier` 与移动/下沉地板检测 |
-| [StateExtractor/StateExtractor.Reachability.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.Reachability.cs) | 逐厨师实时 PhysX 地面泛洪（`0.6m` 格，`p_int / p_wrk ≤ 1.95m`、`p_thr 1.2–7.6m`，跟随传送门）、传送门路由、抛掷站位搜索、传送带感知全局 Dijkstra 兜底 `TryPlanReachPath` 与单调高水位 `UpdateEverReachCore` |
-| [StateExtractor/StateExtractor.ActionMasks.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.ActionMasks.cs) | **服务端权威动作掩码**（`ComputeStationMasks` / `ComputeItemMasks` / `ComputeRawMoveOk`）：优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch` / `CanHandleThrow` 消除 Client 1 帧同步滞后；幽灵/预留/堆内子盘过滤（`IsGhostOrStackedItem`）；瞬移与坠落失能判定 |
+| [StateExtractor/StateExtractor.PhysicsProbes.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.PhysicsProbes.cs) | 零 GC PhysX 层掩码（含 `Attachments` 抛掷遮挡掩码）、危险触发区与角色缓存、`ProbeCellFast`（`0.24m`）、`TrySnapToFloor`、`HasSafeFloorBeneath`（`0.18m` 球扫向下 `2.25m` 消除陡楼梯腾空误判）、`0.52m` 精确窄缝桥接 `IsPointOpenChasm` + 伽利略动态地板前瞻 `IsPointOpenChasmMoving`、障碍射线（含法线）`DistanceToSolidBarrier` 与移动/下沉地板速度追踪 |
+| [StateExtractor/StateExtractor.Reachability.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.Reachability.cs) | 逐厨师实时 PhysX 地面泛洪（`0.6m` 格，`p_int / p_wrk ≤ 1.95m` 且开启跨鸿沟校验 `!IsGoalAcrossOpenChasm`、`p_thr 1.2–7.6m`，传送门实墙直通门控 `FindWalkablePortalEntryCell`）、传送门路由、抛掷站位搜索、统一零 PhysX 居中裕度 + 传送带感知全局 Dijkstra `TryPlanReachPath` 与单调高水位 `UpdateEverReachCore` |
+| [StateExtractor/StateExtractor.ActionMasks.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.ActionMasks.cs) | **服务端权威动作掩码**（`ComputeStationMasks` / `ComputeItemMasks` / `ComputeRawMoveOk`）：优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch` / `CanHandleThrow` 消除 Client 1 帧同步滞后；传送门实墙可达单一真源 `IsPlayerPortalReachableFor`；幽灵/预留/堆内子盘过滤（`IsGhostOrStackedItem`）；接入引擎权威 `m_bRespawning / IsRespawning` 与 `HasSafeFloorBeneath` 的瞬移/坠落失能判定 |
 | [StateExtractor/StateExtractor.Legacy.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.Legacy.cs) · [StateExtractor/StateExtractor.Reflection.cs](../mod/OC2StateBridge/src/StateExtractor/StateExtractor.Reflection.cs) | 历史全量快照与静态站点/配方/可行走性导出（与 V4 热路径隔离）；缓存反射访问器（`GetField / GetProp`）与名称/标量工具 |
 | [SkillExecutor/SkillExecutor.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.cs) | 宏步生命周期（`Cancel` / `StartSkillStep` / `InitTask` / `Tick`）：`ClientTime` 同步、拾取冷却检查、**`Phase 1/2` 结算宽限 `+0.35s`**（禁止 `_maxDt` 或队友 `EarlyStop` 截断刚触发的 `PICKUP/USE/THROW`）、3D 位移与操盘平台实际移动判定的 `ComputeChanged` |
-| [SkillExecutor/SkillExecutor.StepChef.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.StepChef.cs) | 逐厨师状态机：`WAIT`、非操盘/操盘 `RAW_MOVE`（操盘最长 `0.85s`、撞轨道端点 `0.24s` 早停 `stalled`）、自动垂直电梯乘梯等待、传送门走入、`THROW_AT`（真实抛物线 `1.1–7.6m`）、`WORK`（含 `≤ 2.3m` 灭火与完成早停）、近场原生高亮闭环伺服及 `Server*` 优先持物/进度辅助 |
-| [SkillExecutor/SkillExecutor.CliffGuard.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.CliffGuard.cs) | **统一纯几何防坠护栏**（供 `OP_RAW_MOVE`、近距伺服、`NavigateToward` 共用）：多点零半径探地、`IsSafeEffectiveMove`（在高速传送带上校验真实合速度 `resDir`）、**共享 `ComputeTravelatorCompensatedMove`**（按 `Clamp01(cm/runSpd)` 精确缩放油门并限速 `4.2 m/s`）、速度自适应动量急停（高速前瞻 `2.0m`）、`6.6m × 2.2m` 冲刺包络、下沉地板逃逸与空闲/卡死防坠保护 |
-| [SkillExecutor/SkillExecutor.Navigation.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.Navigation.cs) | 零 GC `15×15`（`0.85m`、上限 140 扩展）动态局部 PhysX A\*、Pure-Pursuit `NavigateToward`（高速传送带远距/本地失败回退全局可达图 `TryPlanReachPath`）、抛掷视线 `HasClearThrowLOS` 与抛掷站位搜索 |
+| [SkillExecutor/SkillExecutor.StepChef.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.StepChef.cs) | 逐厨师状态机：`WAIT`、非操盘/操盘 `RAW_MOVE`（操盘最长 `0.85s`、撞轨道端点 `0.24s` 早停 `stalled`）、跨宏步传送完成追踪（`_wasTeleporting / _teleportStartPos`）、自动垂直电梯乘梯等待、传送门走入、`THROW_AT`（真实抛物线 `1.1–7.6m`）、`WORK`（含 `≤ 2.3m` 灭火与完成早停）、近场原生高亮闭环伺服及 `Server*` 优先持物/进度辅助 |
+| [SkillExecutor/SkillExecutor.CliffGuard.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.CliffGuard.cs) | **统一纯几何防坠护栏**（供 `OP_RAW_MOVE`、近距伺服、`NavigateToward` 共用）：多点零半径探地 + 2D 墙壁切向滑行守卫 + 伽利略移动地板前瞻、`IsSafeEffectiveMove`（在高速传送带上校验真实合速度 `resDir`）、**共享 `ComputeTravelatorCompensatedMove`**（精确油门缩放并限速 `4.2 m/s`）、伽利略相对速度**阻尼动量刹车**（双侧悬崖/非紧急态零速停稳，消除窄楼梯 `±6 m/s` 极限环震荡）、`6.6m × 2.2m` 带坡度守卫冲刺包络、下沉地板逃逸与空闲/卡死防坠保护 |
+| [SkillExecutor/SkillExecutor.Navigation.cs](../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.Navigation.cs) | 零 GC `15×15`（`0.85m`、上限 140 扩展）动态局部 PhysX A\*、Pure-Pursuit `NavigateToward`（未直达目标优先回退全局居中 Dijkstra `TryPlanReachPath`，取消 `clippedAtWindow` 贪心抢占；`StallTimer >= 0.18s` 时启用 `±0.30m` 胶囊肩宽无遮挡拐角脱困滑行）、抛掷视线 `HasClearThrowLOS` 与抛掷站位搜索 |
 | [JsonParser.cs](../mod/OC2StateBridge/src/JsonParser.cs) / [JsonWriter.cs](../mod/OC2StateBridge/src/JsonWriter.cs) | 零第三方依赖、低分配轻量 JSON 编解码（配合预分配 `StringBuilder`） |
 
 ### 1.2 TCP 协议指令集
@@ -55,6 +55,11 @@
 > - **垂直电梯、操盘与高速带物理闭环**：导出 `is_lift / vy / ever_reach_core`；3D `ComputeChanged()` 与操盘平台实测位移早停；`SkillExecutor.CliffGuard` 统一精确油门缩放的传送带前馈（修复单位化导致 11 m/s 甩出）与下沉/移动地板防坠。
 > - **单一真值源模块化拆分**：`StateExtractor/`（8 文件）与 `SkillExecutor/`（4 文件）已分目录拆分为 `partial` 模块，`InvalidateSceneCache()` 集中于 `StateExtractor/StateExtractor.SceneRegistry.cs` 并统一使用 `Time.realtimeSinceStartup`。
 
+> **v4.11 Bridge 纯几何防坠、全局寻路与控制阻尼修复要点**（详见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md) 与 [05](./05_HISTORY_AND_EVOLUTION.md) B46–B53）：
+> - **动态裂地防坠（`s_dynamic_stage_02` 275 坠落 → 0 坠落）**：窄缝桥接上限由 `0.90m` 收紧至胶囊安全阈值 `≤ 0.52m`；新增 `GridManager` 速度追踪与伽利略相对位移前瞻 `IsPointOpenChasmMoving`；`IsSafeStepDirection` 新增 2D 墙壁切向滑行角守卫；跨拼接缝中段跳过反推刹车；`IsChefIncapacitated` 接入引擎权威 `m_bRespawning / IsRespawning`。
+> - **全 0 分关寻路与掩码同源**：移除局部 A\* `clippedAtWindow` 贪心覆盖，未达目标优先走全局居中裕度 Dijkstra（`+0.85 * miss4 + 0.20 * missDiag`，消除 `s_wizard_school_3_4` 20 步错侧楼梯死循环与 `s_space_6_2` 桥边弹墙）；传送门新增 `FindWalkablePortalEntryCell` 实墙直通校验（`s_wizard_school_3_4` 墙后 3 门精准置 0）；`IsReachableFor` 统一开启 `!IsGoalAcrossOpenChasm`（`MovingPlatform3` 隔沟拒斥与掩码同源）；跨宏步追踪 `_wasTeleporting`（`s_wizard_3_3` 零折返）。
+> - **控制阻尼与陡楼梯防误判**：`TryApplyMomentumBrake` 改为伽利略相对速度阻尼刹车（双侧悬崖/非紧急态零速停稳 `(0,0)`，消除 2m 窄楼梯 `±6 m/s` 极限环震荡）；`IsSafeDashPath` 增加坡度守卫；`NavigateToward` 增加 `±0.30m` 胶囊肩宽拐角滑行脱困；`HasSafeFloorBeneath`（`0.18m` 球扫向下 `2.25m`）消除陡楼梯冲顶自然腾空误报 `falling`（`s_wizard_5_5` 0 误报）。
+
 | 类别 | 指令 | 返回 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **连通与计时** | `PING` / `TIMING` | `PONG` / JSON | 存活检测与单步耗时统计 |
@@ -70,7 +75,7 @@
 
 ### 2.1 硬件规格与资产部署
 
-- **训练主机（`ssh a100`）**：`64` 核 CPU 配额（Xeon Platinum 8358P）、**`64.0 GiB` 容器内存上限**、`2× NVIDIA A100-SXM4-80GB`、`3.6 TB` NVMe、`/dev/shm` **硬限 `64 MB`**。
+- **训练主机（`ssh a100`）**：`128` 核 CPU（Xeon Platinum 8358P）、**`128.0 GiB` 容器 cgroup 内存上限**、`2× NVIDIA A100-SXM4-80GB`、`3.6 TB` NVMe、`/dev/shm` **硬限 `64 MB`**。
 - **游戏部署目录**：`~/oc2_linux`。全 44 关资产经 AssetBundle 依赖闭包裁剪 + 纹理降采 + 音频清空压缩至 **`1.02 GB`**，单进程常驻 RSS `480–750 MB`，切关耗时约 `2.3s`。
 - **ELF 与离线环境**：
   - `Overcooked2.x86_64` 已修补 ELF `e_entry` 指向 glibc `_start`（`0x46d1e0`），绕过原版 `.bind` stub；
@@ -92,16 +97,16 @@
 
 ## 3. 异步双卡系统配置与资源画像
 
-当前 32 路标准生产架构（`8 OS 分片 × 4 独立 Unity 线程`，`T = 64`，`n_slots = 2E + 16 = 80`，`max_skill_dt = 1.8s`）：
+当前全战役 72 路高吞吐生产配置（`oc2_rl/configs/a100_native_v4_all43.yaml`：`18 OS 分片 × 4 独立 Unity 线程`，`T = 96`，`B_TRAJ = 64`，`n_slots = 160`，`max_skill_dt = 1.8s`，`max_rss_mb = 1600`）：
 
-| 维度 | 当前标准规格 / 稳态区间 |
+| 维度 | 当前 72 路标准规格 / 稳态区间 |
 | :--- | :--- |
-| **并发拓扑** | `num_envs = 32`、`num_proc_shards = 8`（每进程 4 个完全无屏障独立 env 线程，零跨 env reset/crash 阻塞） |
-| **GPU 分工** | `cuda:0`（Learner，bf16 前向 + FP32 关键损失，约 `8–9 GiB VRAM`）+ `cuda:1`（合并微批推理服务，`max_batch_wait_ms = 1.5`，满 8/16 即刷，约 `< 100 MiB VRAM`） |
-| **策略滞后控制** | `max_policy_lag = 4`（超限陈旧轨迹仅记录回合分与 PLR、同步重置 NGU 记忆后丢弃，不污染 PPO 更新） |
-| **内存稳态** | 32 路总容器匿名内存稳定在 `~28–32 GiB / 64 GiB`（预留 `> 30 GiB` 安全余量） |
-| **CPU 稳态** | 约 `26 / 64` 核（零 cgroup 限流） |
-| **有效吞吐与视界** | `~230–270 macro/s`（等效 `~200–240× RT`），单次 `T = 64` 轨迹有效决策视界 `55–80s` 游戏时间，单轮 PPO 更新耗时 `~1.1–1.3s` |
+| **并发拓扑** | `num_envs = 72`、`num_proc_shards = 18`（每进程 4 个完全无屏障独立 env 线程，端口池 `8810..10610`） |
+| **GPU 分工** | `cuda:0`（Learner，bf16 前向 + FP32 关键损失）+ `cuda:1`（合并微批推理服务，`max_batch_wait_ms = 1.5`） |
+| **策略滞后控制** | `max_policy_lag = 6`（Decoupled PPO `π_prox` + 重要度截断，超限陈旧轨迹仅记分与 PLR 后丢弃） |
+| **内存稳态** | 72 路总容器内存稳定在 `~55–80 GiB / 128 GiB`（警戒线 `105 GiB / 128 GiB`） |
+| **CPU 稳态** | 约 `55–80 / 128` 核（`liboc2_cpucap.so` 限核 `OC2_FAKE_NPROCS = 2`，含原生 C 启动/孤儿看门狗） |
+| **有效吞吐与视界** | 稳态 `~650–1200 macro/s`（`~500–900× RT`），单次 `T = 96` 轨迹有效决策视界 `~60–90s` 游戏时间，单轮 PPO 更新耗时 `~1.4–1.9s` |
 
 ---
 

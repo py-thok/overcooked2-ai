@@ -1,9 +1,9 @@
 # 04 — 全 44 关机制覆盖、架构不变量与发版门禁
 
-> **当前门禁基准**：v4.9（基于 `data/levels/*` 全部 44 关导出数据、Bridge 模块化重构与真机闭环验收）
-> **更新日期**：2026-12-14
-> **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)
-> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B44`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
+> **当前门禁基准**：v4.11（基于 `data/levels/*` 全部 44 关导出数据、Bridge 模块化重构与 12/12 真机全量闭环验收）
+> **更新日期**：2026-12-15
+> **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md) · [learn/03_zero_score_bridge_geometry_audit.md](./learn/03_zero_score_bridge_geometry_audit.md)
+> **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B53`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
 
 ---
 
@@ -36,7 +36,7 @@
 2. **零冻结开局 & 零延迟输入钩子**：`round_active = flow.InRound && !TimeManager.IsPaused(Main)` 配合 `TickIntroSkip`；场景切换瞬间零延迟 `ForceRehook` 重挂 `ControlSchemeData`。
 3. **切关零 PhysX 轮询**：场景卸载/加载等待期仅允许调用零 PhysX 的 `GET_STATUS`，严禁触发射线查询。
 4. **物理时钟、结算宽限与服务端零滞后同步**：`SkillExecutor` 每帧同步推进 `ClientTime.m_fLocalRunningTime` 匹配游戏 `dt`，已触发交互的 `Phase 1/2` 享有 `+0.35s` 结算宽限且不被队友早停截断（固定 `2` settle 帧 = `0.16s` 再采样）；状态提取与掩码统一优先查 `ServerAttachStation` / `ServerInteractable` / `ServerPlayerAttachmentCarrier` 并配合 `_knownItemIds` 即时重扫，杜绝 Client 1 帧滞后与 0.3s 新生食材盲窗。
-5. **全域纯几何防坠护栏（单一真值源）**：`SkillExecutor/SkillExecutor.CliffGuard.cs` 统一向 `NavigateToward`、近距伺服与非操盘 `OP_RAW_MOVE` 提供零半径 `IsPointOpenChasm` 探地、精确油门缩放的传送带前馈（`ComputeTravelatorCompensatedMove` + 合速度 `resDir` 校验）、速度自适应动量急停、`6.6m×2.2m` 真朝向冲刺保护与下沉地板逃逸，禁止 `wp = goalPos` 跨深渊盲走回退。*（注：`ApplyIdleSurvivalOrStop` 属于纯几何低层运动稳定反射，不含任何菜谱或关卡策略经验。）*
+5. **全域纯几何防坠护栏（单一真值源，v4.11 升级）**：`SkillExecutor/SkillExecutor.CliffGuard.cs` 统一向 `NavigateToward`、近距伺服与非操盘 `OP_RAW_MOVE` 提供 `0.52m` 精确窄缝探地 + 2D 墙壁切向滑行守卫 + 伽利略移动地板前瞻 `IsPointOpenChasmMoving`、精确油门缩放的传送带前馈（`ComputeTravelatorCompensatedMove` + 合速度 `resDir` 校验）、伽利略相对速度**阻尼动量刹车**（双侧悬崖/非紧急态输出零速停稳，根除窄楼梯 `±6 m/s` 极限环震荡）、带坡度守卫的 `6.6m×2.2m` 真朝向冲刺包络与下沉地板逃逸，禁止 `wp = goalPos` 跨深渊盲走回退。*（注：`ApplyIdleSurvivalOrStop` 属于纯几何低层运动稳定反射，不含任何菜谱或关卡策略经验。）*
 6. **原生高亮交互对齐**：持物仅匹配 `m_iHandlePlacement`，`ClientPlateStation` 与冲突高亮禁用 `fallbackClose`，高速（`> 1.8 m/s`）交互前先刹车 1 帧；`SwitchStation / ClientSessionInteractable` 优先按 `USE`；`TeleportalPlayerSender` 走入中心点。
 
 ### 2.2 观测与动作掩码不变量
@@ -74,11 +74,12 @@
     - 执行器报 `stalled` 的目标进入冷却掩码（3s 或移动 3m 后解除；INTERACT/WORK 共用可达性，THROW 单独计）。
     - A\* 避让队友失败时必须不避让重规划一次。
 19. **同步指令一问一答**：每条同步指令使用独立的 `SyncRequest`；超时请求标记 `Abandoned`，不得执行；客户端不得把错误回复当作状态解析。
-20. **物理可达性是合法性的一部分（v4.5，v4.6 校准）**：
-    - `p_int / p_wrk` 要求目标 **1.95m** 内有该厨师可达的站位格（执行器近场闭环 `1.85m`）；`p_thr` 要求目标 **1.2–7.6m** 内有可达站位格，并优先 `≤ 5.8m` 的可靠落点。可达性由 C# 每次快照对 PhysX 地面做泛洪填充得出（跟随玩家传送门）。
-    - **单一真值源（v4.6）**：可达性探针（`ProbeCellFast`，半径 `0.24m`）与防坠崖探针（`IsPointOpenChasm`，零半径 + 窄缝桥接）必须对同一块地板给出一致结论；窄缝判据为"双侧共面、总跨 `≤ 0.90m`、`|Δy| ≤ 0.65m`"。
-    - 本地 `15×15` A\* 失败时允许回退到 `TryPlanReachPath` 全局 BFS（长吧台 / U 形房间，最长 32 个路径点）。
+20. **物理可达性是合法性的一部分（v4.5，v4.6/v4.11 校准）**：
+    - `p_int / p_wrk` 要求目标 **1.95m** 内有该厨师可达且不跨开放鸿沟（`!IsGoalAcrossOpenChasm`）的站位格（执行器近场闭环 `1.85m`）；玩家传送门额外要求 `1.35m` 内存在且 `DistanceToSolidBarrier` 无实心墙阻隔的走入格（`FindWalkablePortalEntryCell` 单一真源）；`p_thr` 要求目标 **1.2–7.6m** 内有可达站位格，并优先 `≤ 5.8m` 的可靠落点。
+    - **单一真值源（v4.6/v4.11）**：可达性探针（`ProbeCellFast`，半径 `0.24m`）与防坠崖探针（`IsPointOpenChasm`，零半径 + `0.52m` 精确窄缝桥接）对同一地板结论一致；窄缝判据为"双侧共面、总跨 `≤ 0.52m`、`|Δy| ≤ 0.65m`"，确保安全跨越停靠拼接缝同时 100% 拒绝 `0.61–0.65m` 浅水河缝。
+    - 本地 `15×15` A\* 未真正直达目标时，必须优先回退到 `TryPlanReachPath` 统一零 PhysX **居中裕度 + 传送带感知全局 Dijkstra**（严禁由 `clippedAtWindow` 贪心抢占；最长 32 个路径点），并配合 `StallTimer >= 0.18s` 的 `±0.30m` 胶囊肩宽拐角滑行脱困。
     - `RAW_MOVE` 按 C# 导出的 `raw_ok` 8 方向安全位做掩码，并做 D4 反解映射；操盘时不屏蔽，WAIT 永远合法。
+    - 坠落失能判定（`IsChefIncapacitated`）接入引擎权威 `m_bRespawning / IsRespawning` 与 `HasSafeFloorBeneath`（`0.18m` 球扫向下 `2.25m`），杜绝重生隐形假恢复与陡楼梯冲顶腾空假 `falling`。
     - stall 冷却只作为残余兜底（处理移动中的目标、队友碰撞），不得承担主要的合法性判定。
 21. **执行器与掩码同源（v4.6）**：`mask(a) = true` 必须蕴含执行器在有限时间内成功；若执行器判定不可达，必须立即返回 `invalid`，而不是先跑 `0.42s` 再报 `stalled`。任何"掩码放行但执行器 stall"的组合都视为回归缺陷，必须由真机回放测试拦截，不得靠调常数掩盖。
 22. **网络增益有界（v4.6）**：Actor 的 297 维动作 logit 必须经 `15.0 * tanh(x / 15.0)` 封顶；attention / 全局池化 / 指针头的 QK 路径必须使用无仿射 LayerNorm 与有界缩放（`clamp` 区间内）；GRU 必须正交初始化、带后置 LayerNorm，且 `W_hh` 受 weight decay 约束。任何改动导致 `logit_absmax > 15`、`W_hh` 谱范数 `> 2` 或单步 `approx_kl > 0.05` 均视为回归（原理详见 [learn/01](./learn/01_lipschitz_kl_explosion.md)）。
@@ -99,15 +100,17 @@
 4. **逐厨师承诺与网络/RL 数学**：验证 1-hot 承诺锁定（含同 ID 多槽匹配）与精确 `logp == 0`；验证零 Dropout、Critic 对 Actor 零梯度泄漏、Chunked BPTT 与逐步推理等价、AMP `bfloat16` 下精确 FP32 `logp`；验证 `terminated` vs `truncated` 精确 GAE、连续时间 Semi-MDP 无时间膨胀套利、零出餐熵守卫、分场景门控探索、轨迹均衡与真 PLR 算力聚焦、SHM / 异步环形池 8 字节对齐零重叠。
 5. **v4.6 可达性、投掷与长跑数值稳定性契约**：验证 `mate_thr` 门控的队友 `THROW_AT`（`INTERACT / WORK` 恒假、Token 携带真实 Unity `id`）、动态摆渡台面在 8 个更近的静态台面下仍被保留、跨岛仅抛掷台面（`p_thr = 1, p_int = 0`，`d = 9m`）进入 Token 且只开放 `THROW_AT`、空台面总数严格 `≤ MAX_EMPTY_COUNTERS + MAX_THROW_COUNTERS`；验证无仿射 QK-Norm + GRU 后置 LN + `15.0 * tanh` logit soft-cap 在 50× 极端输入/权重下严格有界且单步 `AdamW` 更新 `approx_kl < 0.05`，且 `PopArt` 头不施加权重衰减。
 
-### Gate B：A100 真机 7 大高风险关卡机械验收（每次重编 `OC2StateBridge.dll` 后必测）
+### Gate B：A100 真机高风险与全 0 分关机械验收（每次重编 `OC2StateBridge.dll` 后必测；v4.11 已 12/12 PASS）
 
-1. **`MovingPlatform2`（深渊防跳崖 + 浮桥可观测）**：点击对岸中线台面均报 `stalled` 且 `min(y) > -0.5m`（0 跳崖）；进控制台 + `RAW_MOVE` 滑动浮桥后 `platforms[]` 位移 `> 1.5m` 且 `curiosity[46..47]` 非零变化。
-2. **`s_sushi_1_4`（长链煮饭合盘 + 上菜对齐 + `on_cooker`）**：2P 端到端煮米 + 切鱼 + 海苔 + 合盘 + 出餐稳定拿到 `score >= 60, deliveries == 1`；校验灶上锅 `on_cooker == True`、普通台面锅 `on_cooker == False`。
-3. **`s_sushi_4_5`（83 格传送带零溢出 + 方向开关 `SwitchStation`）**：`OP_INTERACT(SwitchStation)` 成功翻转传送带流向；`entity_mask.sum() <= 96` 且全部核心功能站完整。
-4. **`s_wizard_3_3`（玩家传送门走入）**：`OP_INTERACT(Teleportal)` 引导厨师走入传送点，单步瞬移 `> 3.0m` 且报 `done`。
-5. **`s_balloon_6_4`（两阶段 `Mixer → Oven`）**：搅拌碗在搅拌机上导出 `host_kind = "mixing_station", on_cooker = True`，普通台面为 `False`，入烤炉后导出 `host_kind = "cooker_oven", on_cooker = True`。
-6. **`s_balloon_2_2`（摆渡台面停靠交互）**：双厨师走到南侧栏杆极限（`z ≈ 6.44m`）时，对停靠中的 `Server_Balloon` 执行 `OP_INTERACT` 必须成功（`p_int` 不再整局为 0），且 `TryFindThrowStand` 能在 `≤ 7.6m` 内找到可达站位。
-7. **`s_rapids_2_1`（跨河投掷）**：`P0` 站在下筏北沿对 `P1` 或对岸台面 `OP_THROW_AT` 必须命中（真实射程 `≥ 6.8m`）且无 `stalled`；分岛且队友空手时 `mate_thr = 1`。
+1. **`MovingPlatform2`（深渊防跳崖 + 浮桥渡船）**：P0 登船 + P1 操盘 SE 终端 `-Z` 渡至西南岛成功拿料，`erc=[10,0]→[14,0]`，**0 坠落**。
+2. **`MovingPlatform3 / 4 / 5`（隔沟拒斥 + 齐平停靠取料）**：`MP3` 隔 1.5m 鸿沟 `Cheese` 必须 `p_int=0`，`+Z` 齐平停靠后 1 步拿起 `Bun`；`MP4` 拿 `SushiRice`、`MP5` 拿 `Mushroom`，均 **0 坠落**。
+3. **`s_wizard_school_3_4`（墙后传送门屏蔽 + 双层楼梯往返混合）**：3 个墙后传送门全 `p_int=0`；3 步上楼拿 `Flour` → 下楼进搅拌碗与 `Egg` 混合（`mix_prog > 0.8`），**0 坠落 0 卡顿**。
+4. **`s_space_6_2`（22m 消失桥居中过桥）**：5–6 步居中直穿消失桥拿到 `Carrot`，**0 坠落**。
+5. **`s_sushi_5_1`（4 方向传送带 + 方向开关 + 移动带混合）**：4 方向传送带可观测，北开关 `done`，从传送带拾取 `Flour+Egg` 完成混合（`ent[58]=0.5`）。
+6. **`s_balloon_6_4` & `s_balloon_2_2`（两阶段 `Mixer → Oven` & 双向摆渡台传递）**：`6_4` 搅拌碗正常混合且 `on_cooker` 精准；`2_2` P0 放盘 → 自动摆渡 → P1 取盘全通。
+7. **`s_wizard_3_3` & `s_wizard_5_5`（真传送门跨步完成 & 陡楼梯零误报）**：`3_3` 跨 `max_dt` 落地二楼 `[14.4, 2.02, -4.1]` 报 `done` 零折返；`5_5` 爬陡楼梯零震荡零假 `falling` 并完成传送。
+8. **`s_dynamic_stage_02`（动态裂地防坠回归）**：180 步随机合法策略 `falls <= 4` 且 `incap_pct <= 8%`（v4.11 实测 **`falls = 0, incap_pct = 0.00%`**）。
+9. **`s_sushi_1_4` & `s_rapids_2_1`（长链煮饭合盘 & 跨河双向投掷）**：`1_4` 端到端出餐 `score >= 60`；`2_1` 双筏跨河抛掷（`≤ 7.6m`）与 `THROW_AT(teammate)` 命中无 `stalled`。
 
 ### Gate C：开训早检跳闸红线（对照 `[Scene Audit]` 日志）
 
@@ -119,4 +122,4 @@
 - 零出餐阶段 `ent_coef` 异常下降或策略熵 `ent` 提前坍缩 → 检查零出餐熵守卫；
 - 多关训练中已掌握高分关（`EMA > 200`）采样占比 `samp% > 20%` → 检查异步分片 PLR 概率广播；
 - v4.4 `diag` 行：`kl_lag > 0.05` 持续 → 策略滞后过大（下调 `max_policy_lag`）；`incap > 0.1` 或单关 `incap% > 15%` → 检查悬崖护栏/动态地面；`stl > 0.25` 持续 → 检查 A\* 与可达性；`intDead > 16/32` → 检查 NGU 调制；`clip > 0.3` → 学习率偏高；
-- 容器 `rss_gb` 持续逼近或超过 `42 GiB / 64 GiB` → 下调 `max_rss_mb`。
+- 容器 `rss_gb` 持续逼近或超过 `105 GiB / 128 GiB`（或旧 `64 GiB` 容器逼近 `42 GiB`）→ 下调 `max_rss_mb`。

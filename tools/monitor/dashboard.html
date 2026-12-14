@@ -48,12 +48,18 @@
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: middle; }
   .dot.live { background: var(--good); box-shadow: 0 0 6px var(--good); }
   .dot.stale { background: var(--bad); }
+  .dot.archive { background: var(--warn); }
   .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-left: auto; }
-  button, select {
+  button, select, a.nav-btn {
     background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer;
+    border-radius: 6px; padding: 4px 10px; font-size: 12px; cursor: pointer; text-decoration: none;
   }
-  button:hover { border-color: var(--accent); }
+  button:hover, a.nav-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); background: var(--panel-2); }
+  .badge.archive { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .badge.ver { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  th.sortable { cursor: pointer; user-select: none; }
+  th.sortable:hover { color: var(--accent); }
   .progress { height: 6px; background: var(--panel-2); border-radius: 3px; overflow: hidden; margin: 4px 0 14px; }
   .progress > div { height: 100%; background: var(--accent); width: 0; transition: width .4s ease; }
   .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
@@ -89,9 +95,11 @@
 </head>
 <body>
 <header>
-  <h1>OC2 v4 Training Monitor</h1>
+  <h1 id="page-title">OC2 v4.11 Training Monitor</h1>
+  <span class="badge ver" id="run-badge">加载中…</span>
   <span id="status"><span class="dot" id="dot"></span><span id="status-text">连接中…</span></span>
   <div class="toolbar">
+    <span id="archive-links" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;"></span>
     <select id="window" title="显示窗口">
       <option value="100">最近 100 轮</option>
       <option value="300" selected>最近 300 轮</option>
@@ -106,6 +114,7 @@
 <div id="alarms"></div>
 <div class="grid" id="charts">
   <div class="card"><h2>出餐 / 得分（近 50 局）</h2><div class="chart-wrap"><canvas id="c-deliv"></canvas></div></div>
+  <div class="card"><h2>烹饪漏斗（%）</h2><div class="chart-wrap"><canvas id="c-funnel"></canvas></div></div>
   <div class="card"><h2>Tier 出餐成功率</h2><div class="chart-wrap"><canvas id="c-tier"></canvas></div></div>
   <div class="card"><h2>Tier 分数 EMA</h2><div class="chart-wrap"><canvas id="c-tier-ema"></canvas></div></div>
   <div class="card"><h2>吞吐 / 等待</h2><div class="chart-wrap"><canvas id="c-speed"></canvas></div></div>
@@ -119,11 +128,16 @@
   <div class="card"><h2>分关卡出餐 / 局（历史）</h2><div class="chart-wrap"><canvas id="c-scene-deliv"></canvas></div></div>
   <div class="card"><h2>分关卡采样占比（历史）</h2><div class="chart-wrap"><canvas id="c-scene-samp"></canvas></div></div>
 </div>
-<footer>数据源：当前 run 的 <code>metrics.jsonl</code>（每轮）与训练日志的 <code>[Scene Audit]</code>（每 20 轮）。全局指标每 5 秒刷新，分关卡每 10 秒刷新。红线口径见 docs/04 Gate C。</footer>
+<footer>数据源：<span id="footer-src">当前 run 的 <code>metrics.jsonl</code>（每轮）与训练日志的 <code>[Scene Audit]</code>（每 20 轮）。全局指标每 8 秒刷新，分关卡每 15 秒刷新。</span>红线口径见 docs/04 Gate C。</footer>
 
 <script>
 (() => {
+  const ARCHIVE_CFG = window.DASHBOARD_ARCHIVE || null;
+  const IS_ARCHIVE = !!ARCHIVE_CFG;
   let totalSteps = 22000000;
+  let runMeta = { run: '', log: '' };
+  let sortCol = 'samp';
+  let sortAsc = false;
   const BATCH_TRAJS = 64;
   const MEM_LIMIT_GB = 128;
   const RSS_ALARM_GB = 105;
@@ -221,6 +235,12 @@
       { key: 'deliv_50', label: '出餐/局', color: PALETTE[1] },
       { key: 'score_50', label: '得分', color: PALETTE[0], axis: 'y1' },
     ]],
+    ['c-funnel', [
+      { key: 'held_pct', label: 'held%', color: PALETTE[0] },
+      { key: 'chop_pct', label: 'chop%', color: PALETTE[2] },
+      { key: 'pot_pct', label: 'pot%', color: PALETTE[4] },
+      { key: 'plate_pct', label: 'plate%', color: PALETTE[1] },
+    ]],
     ['c-tier', [
       { key: 'tier0_succ', label: 'Tier 0', tier: 0, hideWhenLocked: true },
       { key: 'tier1_succ', label: 'Tier 1', tier: 1, hideWhenLocked: true },
@@ -287,13 +307,15 @@
     const tps = recent.length ? recent.reduce((a, b) => a + b, 0) / recent.length : 0;
     const remainH = tps > 0 ? Math.max(0, totalSteps - r.global_steps) / tps / 3600 : 0;
     const eta = remainH > 0 ? `${remainH.toFixed(1)} h` : '—';
+    const tiers = r.unlocked_tiers !== undefined ? `T${Math.round(r.unlocked_tiers)}` : '—';
+    const rt = r.game_speed_x !== undefined ? `${fmt(r.game_speed_x, 0)}× RT` : 'mstep/s';
     const items = [
       ['进度', `${pct.toFixed(1)}%`, `u${r.update} · ${(r.global_steps/1e6).toFixed(2)}M/${(totalSteps/1e6).toFixed(0)}M · ETA ${eta}`],
-      ['出餐/局', fmt(r.deliv_50, 2), '近 50 局'],
+      ['出餐/局', fmt(r.deliv_50, 2), `近 50 局 · PLR ${tiers}`],
       ['得分', fmt(r.score_50, 1), `最高 ${fmt(r.score_max, 0)}`],
       ['Tier0 成功率', fmt(r.tier0_succ * 100, 1) + '%', `EMA ${fmt(r.tier0_ema, 1)}`],
-      ['吞吐', fmt(r.macro_tps, 0), 'mstep/s'],
-      ['cdMask', fmt(r.cd_masked * 100, 1) + '%', '被剪枝动作步占比'],
+      ['吞吐', fmt(r.macro_tps, 0), `mstep/s · ${rt}`],
+      ['stall / incap', `${fmt(r.stall_frac * 100, 1)}% / ${fmt(r.incap_frac * 100, 1)}%`, `cdMask ${fmt(r.cd_masked * 100, 1)}%`],
       ['RSS', fmt(r.rss_gb, 1) + ' G', `进程合计 · 限额 ${MEM_LIMIT_GB} G`],
     ];
     $('kpis').innerHTML = items.map(([l, v, s]) =>
@@ -333,18 +355,47 @@
       $('scene-hint').textContent = '';
       return;
     }
-    $('scene-hint').textContent = `upd ${last.upd} · ${Object.keys(last.scenes).length} 关`;
-    const rows = Object.values(last.scenes).sort((a, b) => b.samp - a.samp);
-    const head = '<thead><tr><th>关卡</th><th>采样</th><th>分数 EMA</th><th>出餐/局</th><th>成功率</th><th>局数</th><th>stl</th><th>cdMask</th><th>dt</th></tr></thead>';
-    const body = rows.map(s => {
+    const vals = Object.values(last.scenes);
+    const zeroCnt = vals.filter(s => (s.deliv || 0) < 0.05).length;
+    const totFalls = vals.reduce((a, s) => a + (s.fall || 0), 0);
+    $('scene-hint').textContent = `upd ${last.upd} · ${vals.length} 关 · 0 出餐 ${zeroCnt} 关 · 窗口总坠落 ${totFalls.toFixed(0)}（点击表头排序）`;
+    const sorted = vals.slice().sort((a, b) => {
+      const av = sortCol === 'name' ? SHORT(a.name) : (a[sortCol] ?? -1e9);
+      const bv = sortCol === 'name' ? SHORT(b.name) : (b[sortCol] ?? -1e9);
+      if (sortCol === 'name') return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+      return sortAsc ? av - bv : bv - av;
+    });
+    const cols = [
+      ['name', '关卡'], ['samp', '采样'], ['ema', '分数 EMA'], ['deliv', '出餐/局'],
+      ['succ', '成功率'], ['eps', '局数'], ['fall', '坠落'], ['incap', '失能'],
+      ['stl', 'stl'], ['cd', 'cdMask'], ['dt', 'dt']
+    ];
+    const head = '<thead><tr>' + cols.map(([k, lbl]) => {
+      const arrow = sortCol === k ? (sortAsc ? ' ▲' : ' ▼') : '';
+      return `<th class="sortable" data-col="${k}">${lbl}${arrow}</th>`;
+    }).join('') + '</tr></thead>';
+    const body = sorted.map(s => {
       const cls = s.deliv < 0.05 ? 'zero' : s.deliv < 1 ? 'mid' : '';
+      const fallCls = (s.fall || 0) >= 15 ? 'zero' : (s.fall || 0) > 0 ? 'mid' : 'dim';
+      const incCls = (s.incap || 0) >= 5 ? 'zero' : (s.incap || 0) >= 2 ? 'mid' : '';
       const succ = (s.succ === null || s.succ === undefined) ? '—' : (s.succ * 100).toFixed(0) + '%';
-      const pct = (v) => (v === undefined ? '—' : v.toFixed(0) + '%');
+      const pct = (v) => (v === undefined ? '—' : v.toFixed(1) + '%');
+      const pct0 = (v) => (v === undefined ? '—' : v.toFixed(0) + '%');
       return `<tr><td>${SHORT(s.name)}</td><td>${s.samp.toFixed(1)}%</td><td>${s.ema.toFixed(0)}</td>`
         + `<td class="${cls}">${s.deliv.toFixed(2)}</td><td class="${cls}">${succ}</td><td>${s.eps}</td>`
-        + `<td>${pct(s.stl)}</td><td>${pct(s.cd)}</td><td>${s.dt === undefined ? '—' : s.dt.toFixed(2) + 's'}</td></tr>`;
+        + `<td class="${fallCls}">${s.fall === undefined ? '—' : s.fall.toFixed(0)}</td>`
+        + `<td class="${incCls}">${pct(s.incap)}</td>`
+        + `<td>${pct0(s.stl)}</td><td>${pct0(s.cd)}</td><td>${s.dt === undefined ? '—' : s.dt.toFixed(2) + 's'}</td></tr>`;
     }).join('');
     table.innerHTML = head + '<tbody>' + body + '</tbody>';
+    table.querySelectorAll('th.sortable').forEach(th => {
+      th.addEventListener('click', () => {
+        const c = th.getAttribute('data-col');
+        if (sortCol === c) sortAsc = !sortAsc;
+        else { sortCol = c; sortAsc = (c === 'name'); }
+        renderSceneTable();
+      });
+    });
   }
 
   function latestSceneList() {
@@ -395,18 +446,37 @@
     if (inFlightScenes) return;
     inFlightScenes = true;
     try {
-      const res = await fetch('scene_audit.json?t=' + Date.now(), { cache: 'no-store' });
+      const url = IS_ARCHIVE ? ARCHIVE_CFG.sceneAuditUrl : ('scene_audit.json?t=' + Date.now());
+      const res = await fetch(url, { cache: IS_ARCHIVE ? 'default' : 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const j = await res.json();
       if (j.total_steps && Number(j.total_steps) > 0) {
         totalSteps = Number(j.total_steps);
         if (rows.length) kpis(rows[rows.length - 1]);
       }
+      if (!IS_ARCHIVE && (j.run || j.log)) {
+        runMeta.run = j.run || '';
+        runMeta.log = j.log || '';
+        $('run-badge').textContent = runMeta.run || runMeta.log || 'Live';
+      }
       sceneAudits = j.audits || [];
       renderSceneTable();
       renderSceneCharts();
     } catch (e) { /* keep previous scene data */ }
     finally { inFlightScenes = false; }
+  }
+
+  async function loadArchives() {
+    if (IS_ARCHIVE) return;
+    try {
+      const res = await fetch('archives.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) return;
+      const j = await res.json();
+      const list = j.archives || [];
+      $('archive-links').innerHTML = list.map(a =>
+        `<a class="nav-btn" href="${a.href}" title="查看静态归档快照">📦 ${a.label}</a>`
+      ).join('');
+    } catch (e) { /* optional endpoint */ }
   }
 
   function setStatus(kind, text) {
@@ -419,7 +489,8 @@
     if (inFlightMetrics) return;
     inFlightMetrics = true;
     try {
-      const res = await fetch('metrics.jsonl?t=' + Date.now(), { cache: 'no-store' });
+      const url = IS_ARCHIVE ? ARCHIVE_CFG.metricsUrl : ('metrics.jsonl?t=' + Date.now());
+      const res = await fetch(url, { cache: IS_ARCHIVE ? 'default' : 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const text = await res.text();
       const lm = res.headers.get('Last-Modified');
@@ -433,8 +504,12 @@
       rows = parsed;
       lastOk = Date.now();
       const r = rows[rows.length - 1];
-      const age = lm ? Math.max(0, (Date.now() - Date.parse(lm)) / 1000) : null;
-      setStatus('live', `u${r.update} 已加载 ${rows.length} 行` + (age !== null ? ` · 数据 ${age.toFixed(0)}s 前` : ''));
+      if (IS_ARCHIVE) {
+        setStatus('archive', `静态快照 · u${r.update} · 共 ${rows.length} 行（已冻结）`);
+      } else {
+        const age = lm ? Math.max(0, (Date.now() - Date.parse(lm)) / 1000) : null;
+        setStatus('live', `u${r.update} 已加载 ${rows.length} 行` + (age !== null ? ` · 数据 ${age.toFixed(0)}s 前` : ''));
+      }
       kpis(r);
       alarms(r);
       updateCharts();
@@ -447,6 +522,18 @@
 
   function rebuild() { buildAll(); renderSceneCharts(); if (rows.length) { const r = rows[rows.length - 1]; kpis(r); alarms(r); updateCharts(); } }
 
+  if (IS_ARCHIVE) {
+    document.title = `OC2 静态归档 — ${ARCHIVE_CFG.label}`;
+    $('page-title').textContent = `OC2 Training Monitor（归档）`;
+    const rb = $('run-badge');
+    rb.className = 'badge archive';
+    rb.textContent = ARCHIVE_CFG.label;
+    $('window').value = '0';
+    $('refresh').style.display = 'none';
+    $('archive-links').innerHTML = `<a class="nav-btn" href="${ARCHIVE_CFG.liveHref || '../dashboard.html'}">← 返回实时训练面板</a>`;
+    $('footer-src').innerHTML = `静态冻结快照 <code>${ARCHIVE_CFG.label}</code>（不再自动刷新）。`;
+  }
+
   $('refresh').addEventListener('click', () => { load(); loadScenes(); });
   $('window').addEventListener('change', updateCharts);
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rebuild);
@@ -454,8 +541,11 @@
   buildAll();
   load();
   loadScenes();
-  setInterval(load, 8000);
-  setInterval(loadScenes, 15000);
+  if (!IS_ARCHIVE) {
+    loadArchives();
+    setInterval(load, 8000);
+    setInterval(loadScenes, 15000);
+  }
 })();
 </script>
 </body>

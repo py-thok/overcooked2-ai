@@ -16,6 +16,7 @@ namespace OC2StateBridge
         private const int GRID_N = 15; // 2*GRID_R + 1
         private const float CELL_SZ = 0.85f;
         private static readonly byte[] _gWalk = new byte[GRID_N * GRID_N];     // 0=unknown, 1=walkable, 2=blocked
+        private static readonly byte[] _gSeam = new byte[GRID_N * GRID_N];     // 1=bridged narrow seam (prefer solid floor)
         private static readonly float[] _gY = new float[GRID_N * GRID_N];
         private static readonly float[] _gTravX = new float[GRID_N * GRID_N];
         private static readonly float[] _gTravZ = new float[GRID_N * GRID_N];
@@ -58,15 +59,17 @@ namespace OC2StateBridge
                 if (!usedGlobalTrav)
                 {
                     Vector3 farMate = new Vector3(999f, 0f, 999f);
-                    PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : farMate, walkOntoGoal);
+                    bool localClipped = false;
+                    PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : farMate, walkOntoGoal, out localClipped);
                     // Teammate standing in a 1-cell corridor must not make the target "unreachable": replan through
                     // the teammate and let physics + CheckStall arbitrate (the teammate usually moves away).
                     if (mate != null && !t.PathReachedGoal && (!goalSameFloor || dGoalXZ > 1.85f))
                     {
-                        PlanLocalAStar(t, pPos, goalPos, farMate, walkOntoGoal);
+                        PlanLocalAStar(t, pPos, goalPos, farMate, walkOntoGoal, out localClipped);
                     }
-                    // v4.6 Global pathfinder fallback over StateExtractor._reachCells for long counter bars,
-                    // multi-story staircases around retaining walls (s_wizard_3_2), and fast travelator loops (s_mine_4_3).
+                    // Global pathfinder over StateExtractor._reachCells whenever local 15x15 A* did NOT genuinely
+                    // reach the goal: eliminates greedy Euclidean dead-end/multi-story oscillation (e.g. climbing
+                    // the wrong staircase on s_wizard_school_3_4 or U-shaped rooms outside the +-5.9m local window).
                     if (!t.PathReachedGoal && (!goalSameFloor || dGoalXZ > (walkOntoGoal ? 1.15f : 1.85f)))
                     {
                         int reachWpCount;
@@ -74,6 +77,11 @@ namespace OC2StateBridge
                         {
                             t.WaypointCount = reachWpCount;
                             t.WaypointIdx = 0;
+                            t.PathReachedGoal = true;
+                        }
+                        else if (localClipped)
+                        {
+                            // Last-resort fallback only when global reach-graph lacks a path (e.g. mid-motion platform).
                             t.PathReachedGoal = true;
                         }
                     }
@@ -149,18 +157,67 @@ namespace OC2StateBridge
             float moveScale = 1.0f;
             if (hasTravNow)
             {
-                ComputeTravelatorCompensatedMove(pPos, dir, tv, runSpd, true, out dir, out moveScale);
+                ComputeTravelatorCompensatedMove(pPos, dir, tv, runSpd, true, out dir, out moveScale, pgo);
             }
 
             bool dirSafe = onSinkingNow
                 ? IsSafeEscapeFromSinking(pPos, dir, lm, om)
-                : IsSafeEffectiveMove(pPos, dir, hasTravNow ? tv : Vector2.zero, runSpd, moveScale, true);
+                : IsSafeEffectiveMove(pPos, dir, hasTravNow ? tv : Vector2.zero, runSpd, moveScale, true, pgo);
+
+            // Pure-geometry capsule corner-snag unstick: if the 0.40m chef capsule makes <0.14m progress for >=0.18s
+            // while commanding full movement, something is physically blocking either its center or shoulder (even when
+            // a zero-radius center ray misses an oblique railing/counter post). Slide along a cliff-safe open steer angle!
+            if (dirSafe && !onSinkingNow && t.StallTimer >= 0.18f && dir.sqrMagnitude > 0.25f)
+            {
+                Vector3 clipN;
+                float clipW = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), dir, 0.55f, fy, om, out clipN);
+                Vector3 bestSlide = Vector3.zero;
+                if (clipW <= 0.55f && clipN.sqrMagnitude > 0.25f)
+                {
+                    float dn = dir.x * clipN.x + dir.z * clipN.z;
+                    Vector3 tang = new Vector3(dir.x - dn * clipN.x, 0f, dir.z - dn * clipN.z);
+                    if (tang.sqrMagnitude > 0.04f)
+                    {
+                        tang.Normalize();
+                        if (IsSafeEffectiveMove(pPos, tang, hasTravNow ? tv : Vector2.zero, runSpd, 1.0f, true, pgo) &&
+                            StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), tang, 0.55f, fy, om) > 0.55f)
+                        {
+                            bestSlide = tang;
+                        }
+                    }
+                }
+                if (bestSlide.sqrMagnitude < 0.25f)
+                {
+                    // Pick the first cliff-safe steer angle clear across the 0.30m capsule shoulders (starts at +-60/+-85 deg when snagged).
+                    float[] unstickDegs = new float[] { 60f, -60f, 85f, -85f, 30f, -30f };
+                    for (int si = 0; si < unstickDegs.Length; si++)
+                    {
+                        float rad = unstickDegs[si] * Mathf.Deg2Rad;
+                        float cs = Mathf.Cos(rad), sn = Mathf.Sin(rad);
+                        Vector3 sDir = new Vector3(dir.x * cs - dir.z * sn, 0f, dir.x * sn + dir.z * cs);
+                        Vector3 sPerp = new Vector3(-sDir.z, 0f, sDir.x);
+                        if (IsSafeEffectiveMove(pPos, sDir, hasTravNow ? tv : Vector2.zero, runSpd, 1.0f, true, pgo) &&
+                            StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), sDir, 0.65f, fy, om) > 0.65f &&
+                            StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x + sPerp.x * 0.30f, fy, pPos.z + sPerp.z * 0.30f), sDir, 0.55f, fy, om) > 0.55f &&
+                            StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x - sPerp.x * 0.30f, fy, pPos.z - sPerp.z * 0.30f), sDir, 0.55f, fy, om) > 0.55f)
+                        {
+                            bestSlide = sDir;
+                            break;
+                        }
+                    }
+                }
+                if (bestSlide.sqrMagnitude > 0.25f)
+                {
+                    dir = bestSlide;
+                    moveScale = 1.0f;
+                }
+            }
 
             if (!dirSafe)
             {
                 bool foundSteer = false;
                 if (!onSinkingNow && (desiredDir != dir || moveScale < 0.99f) &&
-                    IsSafeEffectiveMove(pPos, desiredDir, hasTravNow ? tv : Vector2.zero, runSpd, 1.0f, true))
+                    IsSafeEffectiveMove(pPos, desiredDir, hasTravNow ? tv : Vector2.zero, runSpd, 1.0f, true, pgo))
                 {
                     dir = desiredDir;
                     moveScale = 1.0f;
@@ -168,6 +225,12 @@ namespace OC2StateBridge
                 }
                 if (!foundSteer)
                 {
+                    // Prefer a cliff-safe steering direction that is ALSO unobstructed by an immediate solid wall
+                    // (<0.55m ahead), so chefs grazing a bridge/stair railing smoothly slide into the open lane
+                    // instead of ramming sideways into the railing until CheckStall fires!
+                    Vector3 fallbackDir = Vector3.zero;
+                    float fallbackScale = 1.0f;
+                    bool hasFallback = false;
                     for (int si = 0; si < _steerDegs.Length; si++)
                     {
                         float rad = _steerDegs[si] * Mathf.Deg2Rad;
@@ -177,18 +240,34 @@ namespace OC2StateBridge
                         float sScale = 1.0f;
                         if (hasTravNow)
                         {
-                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale);
+                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale, pgo);
                         }
                         bool sOk = onSinkingNow
                             ? IsSafeEscapeFromSinking(pPos, sDir, lm, om)
-                            : IsSafeEffectiveMove(pPos, effSDir, hasTravNow ? tv : Vector2.zero, runSpd, sScale, true);
+                            : IsSafeEffectiveMove(pPos, effSDir, hasTravNow ? tv : Vector2.zero, runSpd, sScale, true, pgo);
                         if (sOk)
                         {
-                            dir = effSDir;
-                            moveScale = sScale;
-                            foundSteer = true;
-                            break;
+                            float wClear = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), effSDir, 0.55f, fy, om);
+                            if (wClear > 0.55f)
+                            {
+                                dir = effSDir;
+                                moveScale = sScale;
+                                foundSteer = true;
+                                break;
+                            }
+                            if (!hasFallback)
+                            {
+                                fallbackDir = effSDir;
+                                fallbackScale = sScale;
+                                hasFallback = true;
+                            }
                         }
+                    }
+                    if (!foundSteer && hasFallback)
+                    {
+                        dir = fallbackDir;
+                        moveScale = fallbackScale;
+                        foundSteer = true;
                     }
                 }
                 if (!foundSteer)
@@ -233,8 +312,9 @@ namespace OC2StateBridge
         }
 
 
-        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos, bool walkOntoGoal)
+        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos, bool walkOntoGoal, out bool clippedAtWindow)
         {
+            clippedAtWindow = false;
             int lm, om;
             StateExtractor.GetPhysicsMasks(out lm, out om);
 
@@ -242,6 +322,7 @@ namespace OC2StateBridge
             for (int i = 0; i < total; i++)
             {
                 _gWalk[i] = 0;
+                _gSeam[i] = 0;
                 _gScore[i] = 1e9f;
                 _fScore[i] = 1e9f;
                 _parent[i] = -1;
@@ -381,6 +462,8 @@ namespace OC2StateBridge
                         _gWalk[nIdx] = walk ? (byte)1 : (byte)2;
                         if (walk)
                         {
+                            float exFy;
+                            _gSeam[nIdx] = StateExtractor.TryGetFloorY(new Vector3(nWorld.x, fy, nWorld.z), fy, lm, out exFy) ? (byte)0 : (byte)1;
                             _gY[nIdx] = fy;
                             _gTravX[nIdx] = tv.x;
                             _gTravZ[nIdx] = tv.y;
@@ -391,6 +474,9 @@ namespace OC2StateBridge
 
                     float vAlong = _dx4[d] * cTvX + _dz4[d] * cTvZ;
                     float stepCost = (vAlong < -2.0f) ? 6.0f : ((vAlong > 2.0f) ? 0.6f : 1.0f);
+                    // Pure-geometry seam penalty: crosses bridged seams cleanly perpendicular in 1 step
+                    // instead of walking lengthwise along a crack above shallow water!
+                    if (_gSeam[nIdx] != 0) stepCost += 3.5f;
                     float tentG = _gScore[cur] + stepCost;
                     if (tentG < _gScore[nIdx])
                     {
@@ -430,11 +516,12 @@ namespace OC2StateBridge
             }
             t.WaypointCount = len;
             t.WaypointIdx = 0;
-            // Mark whether local A* actually reached goal proximity ON THE GOAL'S FLOOR (or clipped cleanly at local 15x15 window edge!).
-            // Standing underneath a raised platform (e.g. s_wizard_3_2 Y=0 under Y=1.0 Oven) has bestYOk=false -> falls through to global TryPlanReachPath!
+            // Mark PathReachedGoal ONLY when local A* genuinely reached goal proximity on the goal's floor!
+            // Greedy window-edge progress (`clippedAtWindow`) is returned separately so NavigateToward always
+            // prefers the exact global reach-graph BFS over local Euclidean dead-ends.
             float totalGoalDist = (goalPos - startPos).XZ().magnitude;
-            bool clippedAtWindow = bestYOk && (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
-            t.PathReachedGoal = (bestYOk && (bestDist <= (walkOntoGoal ? 1.15f : 2.25f))) || clippedAtWindow;
+            clippedAtWindow = bestYOk && (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
+            t.PathReachedGoal = (bestYOk && (bestDist <= (walkOntoGoal ? 1.15f : 2.25f)));
         }
 
         private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)

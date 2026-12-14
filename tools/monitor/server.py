@@ -310,12 +310,54 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return
             self._send_bytes(raw, gz, "application/json", last_mod=last_mod)
             return
+        if path == "/archives.json":
+            arch_dir = os.path.join(MON, "archive")
+            items = []
+            if os.path.isdir(arch_dir):
+                for fp in sorted(glob.glob(os.path.join(arch_dir, "*.html")), key=os.path.getmtime, reverse=True):
+                    base = os.path.basename(fp)
+                    aid = base[:-5]
+                    label = aid
+                    meta_p = os.path.join(arch_dir, f"{aid}_meta.json")
+                    if os.path.isfile(meta_p):
+                        try:
+                            meta = json.load(open(meta_p, "r", encoding="utf-8"))
+                            label = str(meta.get("label") or label)
+                        except Exception:
+                            pass
+                    items.append({"id": aid, "label": label, "href": f"archive/{base}", "mtime": int(os.path.getmtime(fp))})
+            self._send_json({"archives": items})
+            return
+        if path.startswith("/archive/") and (path.endswith(".jsonl") or path.endswith(".json")):
+            arch_root = os.path.realpath(os.path.join(MON, "archive"))
+            rel = path[len("/archive/"):]
+            target = os.path.realpath(os.path.join(arch_root, rel))
+            if not target.startswith(arch_root + os.sep) or not os.path.isfile(target):
+                self.send_error(404, "archive not found")
+                return
+            try:
+                raw, gz, last_mod = _get_cached(
+                    "arch:" + rel,
+                    lambda: (open(target, "rb").read(), os.path.getmtime(target)),
+                )
+            except OSError as exc:
+                self.send_error(500, str(exc))
+                return
+            ctype = "application/json; charset=utf-8" if path.endswith(".json") else "application/json"
+            self._send_bytes(raw, gz, ctype, last_mod=last_mod)
+            return
         if path == "/scene_audit.json":
             mpath = newest_metrics()
             try:
                 def _build_sa():
                     log_name, audits = stitched_audits(mpath)
-                    payload = {"log": log_name, "audits": audits, "total_steps": read_total_steps(mpath)}
+                    run_name = os.path.basename(os.path.dirname(mpath)) if mpath else None
+                    payload = {
+                        "run": run_name,
+                        "log": log_name,
+                        "audits": audits,
+                        "total_steps": read_total_steps(mpath),
+                    }
                     return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
 
                 raw, gz, _ = _get_cached("scene_audit", _build_sa)

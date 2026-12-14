@@ -2,7 +2,7 @@
 
 > **定位**：这里是"从一次真实故障里学到的原理"的专题档案，不是架构规范，也不是历史版本记录。
 > 架构规范见 [01](../01_SYSTEM_ARCHITECTURE.md)–[04](../04_DESIGN_AUDIT_AND_INVARIANTS.md)，版本与 Bug 档案见 [05](../05_HISTORY_AND_EVOLUTION.md)。
-> **最后更新**：2026-12-14
+> **最后更新**：2026-12-15
 
 ---
 
@@ -30,6 +30,7 @@
 | :--- | :--- | :--- | :--- |
 | [01](./01_lipschitz_kl_explosion.md) | 网络 Lipschitz 常数爆炸与 KL 假阳性早停 | `B43` | 策略变尖 → 注意力 1-hot 悬崖 + GRU 混沌 + 指针头放大 → 单步 `Δlogp=22` → k3 估计器把 KL 算成 20 万 → 77.6% 更新被早停，进入"高敏感、零有效步长"的伪停滞 |
 | [02](./02_raw_move_entropy_arbitrage.md) | RAW_MOVE 扁平 Softmax 熵套利 | `Gate C` / 候选 `B45` | 297 维扁平 softmax 的链式熵含 `Q·H_dir`，给总移动概率 `+ln 8` 补贴；`RAW_MOVE` 0.40s 短步且不承诺，熵奖励按决策步而非游戏秒计，`op[M]` 26% 击穿红线；`Q.detach()` 已修，`dt` 归一化待验证 |
+| [03](./03_zero_score_bridge_geometry_audit.md) | 全战役 0 分关与动态裂地 275 坠落纯几何根因审计报告 | `B46`–`B53` | 实机深挖 `s_dynamic_stage_02`（275 坠落→0 坠落）与全部 9 个 0 分关，定位并修复伽利略动地板/0.52m 窄缝/墙滑角/窗口截断死循环/墙后传送门/居中 Dijkstra/阻尼刹车/楼梯腾空误判，最终版 DLL 12/12 全过 |
 
 ---
 

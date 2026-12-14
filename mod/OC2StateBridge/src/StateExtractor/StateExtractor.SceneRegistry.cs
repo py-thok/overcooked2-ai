@@ -84,6 +84,7 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMinY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftPrevY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4LiftInitXZ = new System.Collections.Generic.Dictionary<int, Vector2>(64);
         private static float _v4LiftPrevTime = -1f;
         private static readonly System.Collections.Generic.Dictionary<int, Collider> _v4LiftColById = new System.Collections.Generic.Dictionary<int, Collider>(8);
         private static readonly System.Collections.Generic.HashSet<int> _v4LiftIds = new System.Collections.Generic.HashSet<int>();
@@ -140,6 +141,14 @@ namespace OC2StateBridge
             new System.Collections.Generic.Dictionary<int, byte>(512);
         private static readonly System.Collections.Generic.Dictionary<int, Travelator> _colTravCache =
             new System.Collections.Generic.Dictionary<int, Travelator>(32);
+        // Zero-GC animated moving-floor (GridManager) world velocity tracking for Galilean cliff prediction
+        private static readonly System.Collections.Generic.Dictionary<int, int> _colGridIdCache =
+            new System.Collections.Generic.Dictionary<int, int>(512);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector3> _dynGridPrevPos =
+            new System.Collections.Generic.Dictionary<int, Vector3>(16);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _dynGridVel =
+            new System.Collections.Generic.Dictionary<int, Vector2>(16);
+        private static float _dynGridPrevTime = -1f;
 
         public static float LastCollectMs;
 
@@ -171,6 +180,7 @@ namespace OC2StateBridge
             _v4LiftMinY.Clear();
             _v4LiftMaxY.Clear();
             _v4LiftPrevY.Clear();
+            _v4LiftInitXZ.Clear();
             _v4LiftPrevTime = -1f;
             _v4LiftColById.Clear();
             _v4LiftIds.Clear();
@@ -187,6 +197,10 @@ namespace OC2StateBridge
             _liveFires.Clear();
             _colRoleCache.Clear();
             _colTravCache.Clear();
+            _colGridIdCache.Clear();
+            _dynGridPrevPos.Clear();
+            _dynGridVel.Clear();
+            _dynGridPrevTime = -1f;
             _itemCompCache.Clear();
             _hazardCols.Clear();
             _hazardBounds.Clear();
@@ -358,6 +372,7 @@ namespace OC2StateBridge
             }
             bool hasDt = (dtLift > 1e-3f && dtLift < 5.0f);
             _v4LiftPrevTime = nowT;
+            UpdateDynamicGridVelocities(nowT);
             _v4SinkingColIds.Clear();
             for (int i = 0; i < _v4LiftCandCols.Count; i++)
             {
@@ -389,10 +404,19 @@ namespace OC2StateBridge
                 if (spanY < 0.55f || spanY > 6.5f) continue;
 
                 // Pure-physics distinction:
-                //   - Connects 2+ station elevations (spanY >= 0.80m) -> rideable automatic vertical lift (e.g. s_city_h3)
+                //   - Connects 2+ station elevations vertically (spanY >= 0.80m, compact station-less pad <= 6.5m,
+                //     not part of a station-carrying GridManager raft/section, AND stationary XZ shaft < 1.0m drift)
+                //     -> rideable automatic vertical lift (e.g. s_city_h3)
                 //   - Sinks into empty void (no stations at lower elevation, e.g. s_space_6_2 disappearing bridges) ->
                 //     mark immediately as retracting/sinking non-walkable hazard!
-                bool bothElev = (spanY >= 0.80f) && HasStationsAtBothElevations(minY, maxY);
+                Vector2 initXZ;
+                bool driftedHoriz = _v4LiftInitXZ.TryGetValue(id, out initXZ) &&
+                    ((b.center.x - initXZ.x) * (b.center.x - initXZ.x) + (b.center.z - initXZ.y) * (b.center.z - initXZ.y) > 1.0f);
+                if (driftedHoriz) continue;
+                GridManager liftGm = col.GetComponentInParent<GridManager>();
+                bool isStationKitchenFloor = (liftGm != null && liftGm.GetComponentInChildren<ClientAttachStation>() != null);
+                bool compactPad = (b.size.x <= 6.5f && b.size.z <= 6.5f);
+                bool bothElev = !isStationKitchenFloor && compactPad && (spanY >= 0.80f) && HasStationsAtBothElevations(minY, maxY);
                 if (!bothElev)
                 {
                     if ((topY < maxY - 0.18f) || (topY < maxY - 0.06f && vy < -0.18f))
@@ -612,10 +636,15 @@ namespace OC2StateBridge
                 _v4LiftMinY.Clear();
                 _v4LiftMaxY.Clear();
                 _v4LiftPrevY.Clear();
+                _v4LiftInitXZ.Clear();
                 _v4LiftPrevTime = -1f;
                 _v4LiftColById.Clear();
                 _v4LiftIds.Clear();
                 _v4SinkingColIds.Clear();
+                _colGridIdCache.Clear();
+                _dynGridPrevPos.Clear();
+                _dynGridVel.Clear();
+                _dynGridPrevTime = -1f;
                 _everReachCore0.Clear();
                 _everReachCore1.Clear();
                 _everReachCoreUnion.Clear();
@@ -916,6 +945,7 @@ namespace OC2StateBridge
                         _v4LiftCandCols.Add(col);
                         _v4LiftMinY[cid] = b.max.y;
                         _v4LiftMaxY[cid] = b.max.y;
+                        _v4LiftInitXZ[cid] = new Vector2(b.center.x, b.center.z);
                     }
                 }
                 catch { }

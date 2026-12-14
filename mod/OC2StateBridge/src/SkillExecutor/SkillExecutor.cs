@@ -33,6 +33,7 @@ namespace OC2StateBridge
             public Vector3 StallRefPos;
             public Vector3 StartPos;
             public Vector3 PrevPos;
+            public Vector3 WorldVelXZ;
 
             public int InitHeldId;
             public float InitWorkProg;
@@ -61,6 +62,8 @@ namespace OC2StateBridge
         private static readonly ChefTask[] _tasks = new ChefTask[2] { new ChefTask(), new ChefTask() };
         private static readonly int[] _activeLiftTid = new int[2] { 0, 0 };
         private static readonly float[] _activeLiftOriginY = new float[2] { 0f, 0f };
+        private static readonly bool[] _wasTeleporting = new bool[2] { false, false };
+        private static readonly Vector3[] _teleportStartPos = new Vector3[2];
         private static bool _active = false;
         private static float _maxDt = 1.0f;
         private static float _elapsed = 0f;
@@ -126,6 +129,8 @@ namespace OC2StateBridge
             _activeLiftTid[1] = 0;
             _activeLiftOriginY[0] = 0f;
             _activeLiftOriginY[1] = 0f;
+            _wasTeleporting[0] = false;
+            _wasTeleporting[1] = false;
             InputInjector.ZeroAllInputs();
         }
 
@@ -206,6 +211,7 @@ namespace OC2StateBridge
                 _activeLiftTid[idx] = 0;
             }
             t.PrevPos = t.StartPos;
+            t.WorldVelXZ = Vector3.zero;
             t.StallRefPos = t.StartPos;
             t.PathReachedGoal = false;
             t.InitHeldId = GetHeldId(pgo);
@@ -222,7 +228,7 @@ namespace OC2StateBridge
             if (op == OP_RAW_MOVE && pgo != null)
             {
                 PlayerControls pcInit = pgo.GetComponent<PlayerControls>();
-                if (pcInit != null && !pcInit.enabled && !StateExtractor.IsChefTeleporting(pgo))
+                if (pcInit != null && !pcInit.enabled && !StateExtractor.IsChefTeleporting(pgo) && !StateExtractor.IsChefIncapacitated(pgo))
                 {
                     t.IsPilotingTask = true;
                     StateExtractor.TryGetNearestPilotedPlatform(t.StartPos, out t.PilotedPlatObj, out t.InitPlatPos, out t.InitPlatRotY);

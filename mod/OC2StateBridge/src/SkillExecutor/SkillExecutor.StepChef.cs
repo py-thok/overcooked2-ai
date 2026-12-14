@@ -29,6 +29,12 @@ namespace OC2StateBridge
 
             GameObject mate = (players.Length > 1 && players[1 - idx] != null) ? players[1 - idx] : null;
             t.Elapsed += dt;
+            if (dt > 0.005f)
+            {
+                Vector3 dWorld = pgo.transform.position - t.PrevPos;
+                dWorld.y = 0f;
+                t.WorldVelXZ = (dWorld.sqrMagnitude < 6.25f) ? (dWorld / dt) : Vector3.zero;
+            }
 
             // Chef fell off the kitchen (chasm / void / river) and is waiting for the native respawn:
             // release all inputs and become a passive WAIT WITHOUT early-stopping (otherwise every macro step
@@ -44,6 +50,7 @@ namespace OC2StateBridge
             // OP_WAIT (with pure-geometry survival reflex against fast travelators & sinking bridges!)
             if (t.Op == OP_WAIT)
             {
+                t.PrevPos = pgo.transform.position;
                 ApplyIdleSurvivalOrStop(idx, pgo, pc);
                 t.Status = "done";
                 return;
@@ -52,12 +59,13 @@ namespace OC2StateBridge
             // OP_RAW_MOVE (supports normal walking AND piloting moving platforms!)
             if (t.Op == OP_RAW_MOVE)
             {
+                t.PrevPos = pgo.transform.position;
                 float mag = Mathf.Sqrt(t.RawDx * t.RawDx + t.RawDz * t.RawDz);
                 float mx = mag > 1e-4f ? (t.RawDx / mag) : 0f;
                 float mz = mag > 1e-4f ? (t.RawDz / mag) : 0f;
                 // When walking on foot (NOT piloting a moving platform/cannon), enforce the exact same pure-geometry
                 // cliff guard, momentum brake, and scaled travelator feedforward as NavigateToward!
-                bool isPiloting = (pc != null && !pc.enabled && !StateExtractor.IsChefTeleporting(pgo));
+                bool isPiloting = (pc != null && !pc.enabled && !StateExtractor.IsChefTeleporting(pgo) && !StateExtractor.IsChefIncapacitated(pgo));
                 if (!isPiloting && mag > 1e-4f)
                 {
                     Vector3 pPosRaw = pgo.transform.position;
@@ -76,11 +84,11 @@ namespace OC2StateBridge
                     float rawScale = 1.0f;
                     if (rawHasTrav)
                     {
-                        ComputeTravelatorCompensatedMove(pPosRaw, rawDir, rTv, rRunSpd, true, out rawDir, out rawScale);
+                        ComputeTravelatorCompensatedMove(pPosRaw, rawDir, rTv, rRunSpd, true, out rawDir, out rawScale, pgo);
                     }
                     bool rawSafe = rawOnSinking
                         ? IsSafeEscapeFromSinking(pPosRaw, rawDir, rlm, rom)
-                        : IsSafeEffectiveMove(pPosRaw, rawDir, rawHasTrav ? rTv : Vector2.zero, rRunSpd, rawScale, true);
+                        : IsSafeEffectiveMove(pPosRaw, rawDir, rawHasTrav ? rTv : Vector2.zero, rRunSpd, rawScale, true, pgo);
                     if (!rawSafe)
                     {
                         StopStalled(idx, t);
@@ -130,14 +138,34 @@ namespace OC2StateBridge
 
             // If currently mid-teleport (TeleportalPlayerSender disabled PlayerControls during suction/landing):
             // NEVER treat as piloting a platform (do NOT press USE or early-stop every 0.08s)! Let the teleport finish smoothly,
-            // preserving t.PrevPos so the landing frame cleanly triggers the >2.5m teleport-complete check below.
+            // tracking `_teleportStartPos[idx]` across macro-step boundaries so teleports straddling max_dt still finish cleanly!
             if (StateExtractor.IsChefTeleporting(pgo))
             {
+                if (!_wasTeleporting[idx])
+                {
+                    _wasTeleporting[idx] = true;
+                    _teleportStartPos[idx] = t.PrevPos;
+                }
                 InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
                 t.Status = "moving";
                 t.StallTimer = 0f;
                 t.StallRefPos = pgo.transform.position;
                 return;
+            }
+            if (_wasTeleporting[idx])
+            {
+                _wasTeleporting[idx] = false;
+                Vector3 landPos = pgo.transform.position;
+                if ((landPos - _teleportStartPos[idx]).XZ().magnitude > 2.5f || Mathf.Abs(landPos.y - _teleportStartPos[idx].y) > 1.2f)
+                {
+                    bool isPlPt = (t.TargetObj != null && t.TargetObj.GetComponent<TeleportalPlayerSender>() != null);
+                    t.PrevPos = landPos;
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.Status = (t.Op == OP_INTERACT && isPlPt) ? "done" : "moving";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                    return;
+                }
             }
 
             // If currently piloting a moving platform / cannon and given a new INTERACT/WORK/THROW target, exit session first!
@@ -231,7 +259,7 @@ namespace OC2StateBridge
                 if (dLift <= 1.35f && dyLift <= 0.65f)
                 {
                     Vector3 lDir = dLift > 1e-3f ? (toLift / dLift) : pgo.transform.forward;
-                    if (!IsSafeStepDirection(pPos, lDir, false))
+                    if (!IsSafeStepDirection(pPos, lDir, false, pgo))
                     {
                         StopStalled(idx, t);
                         return;
@@ -297,7 +325,7 @@ namespace OC2StateBridge
                 if (distPt <= 1.35f && dyPt >= -0.45f && dyPt <= 1.45f)
                 {
                     Vector3 pDir = distPt > 1e-3f ? (toPt / distPt) : pgo.transform.forward;
-                    if (!IsSafeStepDirection(pPos, pDir, false))
+                    if (!IsSafeStepDirection(pPos, pDir, false, pgo))
                     {
                         StopStalled(idx, t);
                         return;
@@ -357,7 +385,7 @@ namespace OC2StateBridge
                 Vector3 throwStand;
                 bool hasReachStand = StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand);
                 Vector3 dirToTgt = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
-                bool atBankEdge = (distXZ > 2.0f) && !IsSafeStepDirection(pPos, dirToTgt, false);
+                bool atBankEdge = (distXZ > 2.0f) && !IsSafeStepDirection(pPos, dirToTgt, false, pgo);
                 bool atBestBank = (!hasReachStand) || ((throwStand - pPos).XZ().magnitude <= 0.85f) || atBankEdge;
                 bool clearThrow = (dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos)) && (
                     (distXZ >= 1.1f && distXZ <= 6.2f) ||
@@ -365,6 +393,12 @@ namespace OC2StateBridge
                 );
                 if (clearThrow)
                 {
+                    int tlm, tom;
+                    StateExtractor.GetPhysicsMasks(out tlm, out tom);
+                    if (!StateExtractor.IsPointOnSinkingFloor(pPos, tlm) && TryApplyMomentumBrake(idx, t, pgo, pPos, tlm, tom, dt))
+                    {
+                        return;
+                    }
                     Vector3 dir = dirToTgt;
                     float cosAng = Vector2.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
                     if (cosAng > 0.94f)
@@ -497,7 +531,7 @@ namespace OC2StateBridge
                     float cRunSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
                     Rigidbody cSpdRb = pgo.GetComponent<Rigidbody>();
                     float cCurSpd = (cSpdRb != null) ? new Vector2(cSpdRb.velocity.x, cSpdRb.velocity.z).magnitude : 0f;
-                    bool servoSafe = IsSafeEffectiveMove(pPos, dir, ((cFl0 & 16) != 0) ? cTv0 : Vector2.zero, cRunSpd, (distXZ < 1.00f) ? 0.30f : 0.70f, cCurSpd > 1.8f);
+                    bool servoSafe = IsSafeEffectiveMove(pPos, dir, ((cFl0 & 16) != 0) ? cTv0 : Vector2.zero, cRunSpd, (distXZ < 1.00f) ? 0.30f : 0.70f, cCurSpd > 1.8f, pgo);
                     // If a true >=0.90m open chasm separates us from the target (e.g. mine trench in s_mine_2_4 / 2_5),
                     // fall through to NavigateToward to route around the gap! Across a narrow docking seam (<0.90m,
                     // e.g. s_balloon_2_2 docked shuttle), turn gently if immediate 0.45m step is solid floor/rail.
@@ -527,7 +561,8 @@ namespace OC2StateBridge
                             CheckStall(t, pPos, dt);
                             return;
                         }
-                        // Active reverse brake if momentum is carrying us toward an open platform edge!
+                        // Active reverse brake ONLY if current momentum actually heads into an open chasm
+                        // AND reversing does NOT throw the chef backwards over a cliff behind them!
                         Rigidbody cRb = pgo.GetComponent<Rigidbody>();
                         if (cRb != null)
                         {
@@ -535,9 +570,15 @@ namespace OC2StateBridge
                             if (cv.magnitude > 1.2f && Vector3.Dot(cv, dir) > 0.6f)
                             {
                                 Vector3 cvDir = cv / cv.magnitude;
-                                InputInjector.ApplyWorldMove(idx, -cvDir.x, -cvDir.z, false, false, false);
-                                CheckStall(t, pPos, dt);
-                                return;
+                                Vector3 revDir = new Vector3(-cvDir.x, 0f, -cvDir.z);
+                                Vector3 fwdCheck = new Vector3(pPos.x + cvDir.x * 0.65f, pPos.y, pPos.z + cvDir.z * 0.65f);
+                                Vector3 revCheck = new Vector3(pPos.x + revDir.x * 0.65f, pPos.y, pPos.z + revDir.z * 0.65f);
+                                if (IsOpenChasmPoint(fwdCheck, pPos.y, clm, com) && !IsOpenChasmPoint(revCheck, pPos.y, clm, com))
+                                {
+                                    InputInjector.ApplyWorldMove(idx, revDir.x, revDir.z, false, false, false);
+                                    CheckStall(t, pPos, dt);
+                                    return;
+                                }
                             }
                         }
                         // Fall through to NavigateToward (which enforces the exact same cliff guard if no detour exists!)

@@ -1,6 +1,6 @@
-# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.6 生产主线）
+# CLAUDE.md — Overcooked! 2 RL 项目运行与架构总览（v4.11 生产主线）
 
-> **最后更新**：2026-12-14（全仓已精简为纯 v4 原生真机架构；Bridge C# Mod 已按职责域拆分为 18 个高内聚模块，见 [mod/README.md](./mod/README.md)）
+> **最后更新**：2026-12-15（全仓为纯 v4 原生真机架构；Bridge C# Mod 已拆分为 18 个高内聚模块，完成全战役 0 分关与 `s_dynamic_stage_02` 纯几何闭环修复并 12/12 真机验收，见 [mod/README.md](./mod/README.md) 与 [docs/learn/03_zero_score_bridge_geometry_audit.md](./docs/learn/03_zero_score_bridge_geometry_audit.md)）
 
 ---
 
@@ -12,8 +12,8 @@
 2. **[docs/02_RL_ALGORITHM_AND_CURRICULUM.md](./docs/02_RL_ALGORITHM_AND_CURRICULUM.md)** — 连续时间 Semi-MDP 双头 GAE、分场景 EMA 门控探索与轨迹均衡、零出餐熵守卫、48 维纯里程碑好奇心（离散门控 + 零回访 NGU）与 43 关 PLR 课程。
 3. **[docs/03_UNITY_BRIDGE_AND_INFRA.md](./docs/03_UNITY_BRIDGE_AND_INFRA.md)** — Unity C# Mod 协议与模块契约、Linux A100 部署、Seccomp 沙箱六条约束与运维/评测命令。
 4. **[docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](./docs/04_DESIGN_AUDIT_AND_INVARIANTS.md)** — 全 44 关 10 大极限机制覆盖矩阵、不可违背的架构不变量清单与三级发版门禁。
-5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.6）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B44`）与已废弃设计记录。
-6. **[docs/learn/](./docs/learn/README.md)** — 专题学习笔记：从真实故障中沉淀的原理（如 [网络 Lipschitz 爆炸与 KL 假阳性早停](./docs/learn/01_lipschitz_kl_explosion.md)），按"现象 → 复现 → 数学 → 级联 → 修复 → 验收 → 残留风险"组织。
+5. **[docs/05_HISTORY_AND_EVOLUTION.md](./docs/05_HISTORY_AND_EVOLUTION.md)** — 独立历史档案：代际演进（v1 → v4.11）、版本变更录、历史吞吐对照、历史 Bug 根因库（`B01`–`B53`）与已废弃设计记录。
+6. **[docs/learn/](./docs/learn/README.md)** — 专题学习笔记：从真实故障中沉淀的原理与审计报告（[01 Lipschitz KL 爆炸](./docs/learn/01_lipschitz_kl_explosion.md) · [02 RAW_MOVE 熵套利](./docs/learn/02_raw_move_entropy_arbitrage.md) · [03 全 0 分关与动态裂地 275 坠落审计](./docs/learn/03_zero_score_bridge_geometry_audit.md)）。
 
 *(本地 `docs/hands-on-modern-rl/` 与 `work/decomp/` 为离线参考书与反编译参考目录，已在 `.gitignore` 忽略不入库。)*
 

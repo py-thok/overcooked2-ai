@@ -23,9 +23,9 @@
 | `StateExtractor/StateExtractor.cs` | V4 热路径入口（`CollectStepV4` / `CollectStatus` / `CollectLevelInfoSafe`）及回合、厨师、活体站点、移动平台、9×9 Ego 网格、水槽、火源、订单序列化 |
 | `StateExtractor/StateExtractor.Items.cs` | 地面物品（`WriteItems`）与手持物品（`WriteItem`）序列化，**共享唯一 `WriteUtensilCookMixFields()`**（杜绝手持与地面厨具字段漂移），并负责 `_knownItemIds` 零盲窗新物品即时重扫与真实 `on_cooker`（查 `ServerCookingStation.m_isTurnedOn` / `ServerMixingStation.m_bMixerOn`） |
 | `StateExtractor/StateExtractor.SceneRegistry.cs` | 全场景静态缓存、数据结构、统一 `Time.realtimeSinceStartup` 扫描计时器、站点/自动垂直电梯/下沉地板/运动速度/宿主映射维护，以及**唯一集中式 `InvalidateSceneCache()`** |
-| `StateExtractor/StateExtractor.PhysicsProbes.cs` | 零 GC PhysX 掩码、危险触发区、碰撞体角色缓存、`ProbeCellFast`、`TrySnapToFloor`、窄缝桥接悬崖判定 `IsPointOpenChasm`、障碍射线与移动/下沉地板探测 |
-| `StateExtractor/StateExtractor.Reachability.cs` | 逐厨师实时 PhysX 地面泛洪可达性、传送门路由、抛掷站位搜索、传送带感知全局 Dijkstra 兜底路径规划与单调高水位 `ever_reach_core` |
-| `StateExtractor/StateExtractor.ActionMasks.cs` | 服务端权威合法性掩码（优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch`）、幽灵/堆内子盘过滤、传送与坠落失能判定 |
+| `StateExtractor/StateExtractor.PhysicsProbes.cs` | 零 GC PhysX 掩码、危险触发区、碰撞体角色缓存、`ProbeCellFast`、`TrySnapToFloor`、`HasSafeFloorBeneath`（陡楼梯腾空守卫）、`0.52m` 精确窄缝 `IsPointOpenChasm` + 伽利略动态地板前瞻 `IsPointOpenChasmMoving`、障碍射线（含法线）与移动/下沉地板速度追踪 |
+| `StateExtractor/StateExtractor.Reachability.cs` | 逐厨师实时 PhysX 地面泛洪可达性（开启 `!IsGoalAcrossOpenChasm` 跨沟校验与 `FindWalkablePortalEntryCell` 实墙直通校验）、传送门路由、抛掷站位搜索、统一居中裕度 + 传送带感知全局 Dijkstra `TryPlanReachPath` 与单调高水位 `ever_reach_core` |
+| `StateExtractor/StateExtractor.ActionMasks.cs` | 服务端权威合法性掩码（优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch`）、传送门实墙可达单一真源 `IsPlayerPortalReachableFor`、幽灵/堆内子盘过滤、接入 `m_bRespawning / IsRespawning` 与 `HasSafeFloorBeneath` 的瞬移/坠落失能判定 |
 | `StateExtractor/StateExtractor.Legacy.cs` | 历史全量快照（`Collect` / `CollectStep`）与静态站点/关卡配方/可行走性导出（`CollectStations` / `CollectLevelInfo`），与 V4 热路径彻底隔离 |
 | `StateExtractor/StateExtractor.Reflection.cs` | 缓存反射字段/属性访问器（`GetField` / `GetProp`）与名称/标量转换工具 |
 
@@ -34,9 +34,9 @@
 | 文件 | 职责与维护契约 |
 | :--- | :--- |
 | `SkillExecutor/SkillExecutor.cs` | 技能操作码、`ChefTask` 状态、宏步生命周期（`Cancel` / `StartSkillStep` / `InitTask` / `Tick` 含 `Phase 1/2` 结算宽限 `+0.35s` 防中断撤销）、`ClientTime` 同步、3D 与操盘平台 `ComputeChanged` |
-| `SkillExecutor/SkillExecutor.StepChef.cs` | 逐厨师状态机（`WAIT`、`RAW_MOVE` & 操盘驾驶、垂直电梯乘梯、传送门走入、`THROW_AT`、`WORK`、近场高亮闭环伺服）及 `Server*` 优先目标/持物读取工具 |
-| `SkillExecutor/SkillExecutor.CliffGuard.cs` | **唯一防坠与运动安全真值源**：`IsSafeStepDirection`、`IsSafeEffectiveMove`、**共享 `ComputeTravelatorCompensatedMove`**（`OP_RAW_MOVE` 与 `NavigateToward` 共用，精确油门缩放避免高速传送带甩出）、速度自适应动量刹车、6.6m 冲刺包络、下沉地板逃逸与空闲/卡死防坠保护 |
-| `SkillExecutor/SkillExecutor.Navigation.cs` | 零 GC 15×15 动态局部 PhysX A\*、Pure-Pursuit `NavigateToward`（含全局可达图 Dijkstra 回退）与抛掷视线/站位搜索 |
+| `SkillExecutor/SkillExecutor.StepChef.cs` | 逐厨师状态机（`WAIT`、`RAW_MOVE` & 操盘驾驶、跨宏步传送完成追踪 `_wasTeleporting`、垂直电梯乘梯、传送门走入、`THROW_AT`、`WORK`、近场高亮闭环伺服）及 `Server*` 优先目标/持物读取工具 |
+| `SkillExecutor/SkillExecutor.CliffGuard.cs` | **唯一防坠与运动安全真值源**：`IsSafeStepDirection`（含 2D 墙壁切向滑行角守卫与伽利略移动地板前瞻）、`IsSafeEffectiveMove`、**共享 `ComputeTravelatorCompensatedMove`**、伽利略相对速度**阻尼动量刹车**（消除窄楼梯 `±6 m/s` 极限环震荡）、带坡度守卫的 `6.6m` 冲刺包络、下沉地板逃逸与空闲/卡死防坠保护 |
+| `SkillExecutor/SkillExecutor.Navigation.cs` | 零 GC 15×15 动态局部 PhysX A\*、Pure-Pursuit `NavigateToward`（未直达目标优先回退全局居中 Dijkstra `TryPlanReachPath`，取消窗口截断抢占；`StallTimer >= 0.18s` 时启用 `±0.30m` 胶囊肩宽拐角脱困滑行）与抛掷视线/站位搜索 |
 
 ## 核心协议指令
 

@@ -34,7 +34,8 @@ Python RL Engine (oc2_rl/)
 - [docs/02_RL_ALGORITHM_AND_CURRICULUM.md](docs/02_RL_ALGORITHM_AND_CURRICULUM.md) — Semi-MDP MAPPO, zero-delivery entropy guard, discrete-milestone curiosity (zero-revisit NGU) & 43-level PLR
 - [docs/03_UNITY_BRIDGE_AND_INFRA.md](docs/03_UNITY_BRIDGE_AND_INFRA.md) — Unity C# Mod protocol, Linux A100 deployment, seccomp rules & ops commands
 - [docs/04_DESIGN_AUDIT_AND_INVARIANTS.md](docs/04_DESIGN_AUDIT_AND_INVARIANTS.md) — 44-level mechanics coverage, architecture invariants & 3-gate release checks
-- [docs/05_HISTORY_AND_EVOLUTION.md](docs/05_HISTORY_AND_EVOLUTION.md) — Standalone history archive: v1–v4.3 evolution, changelogs, throughput progression & bug postmortems (`B01`–`B27`)
+- [docs/05_HISTORY_AND_EVOLUTION.md](docs/05_HISTORY_AND_EVOLUTION.md) — Standalone history archive: v1–v4.11 evolution, changelogs, throughput progression & bug postmortems (`B01`–`B53`)
+- [docs/learn/03_zero_score_bridge_geometry_audit.md](docs/learn/03_zero_score_bridge_geometry_audit.md) — Postmortem & 12/12 real-Unity verification report for `s_dynamic_stage_02` falls and all 9 zero-score campaign levels
 
 ## Quick Start
 

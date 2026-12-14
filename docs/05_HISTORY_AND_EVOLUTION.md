@@ -1,7 +1,7 @@
 # 05 — 架构演进史、版本变更录与历史 Bug 根因档案库
 
-> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.6），不再混杂历史叙述。
-> **最后更新**：2026-12-13
+> **文档定位**：本文件集中保存项目的全部历史演进、版本变更记录、旧版缺陷分析、性能演进对照与历史 Bug 根因库。主线文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 始终仅描述当前最新架构（v4.11），不再混杂历史叙述。
+> **最后更新**：2026-12-15
 
 ---
 
@@ -18,7 +18,9 @@
 | **v4.3** | C# 原生服务端精确掩码（`p_int/p_wrk/p_thr`）+ 零翻转位/零烧焦/零火势里程碑指纹 + 严格零回访 NGU + 零出餐熵守卫 + FP32 关键路径 + 3D 距离与承诺防驱逐 | 掩码 100% 对齐 Unity 服务端真值；永久封死所有可逆往返与火势/烧焦 Noisy-TV；零出餐探索期熵不坍缩；支持本地有窗评测录屏 | 全 43 关 370 万步长跑停滞：Tier-1 被均分 EMA 提前解锁、异步 PLR 概率从未下发（实际均匀采样）、优势管线把无奖励片段清零并放大噪声、坠落厨师引发 0.08s 微步风暴、`stalled` 25–40% |
 | **v4.4** | Bridge 坠落/重生被动化 + A\* 队友回退 + 同步请求防错位；破冰解锁 + 可学习性 PLR（修复异步概率下发）；回报尺度单次标准化优势 + Decoupled PPO + 当前 critic 重估值；NGU 放大式调制 + 非回合内在流；`λ^{Δt}` 与成功率熵守卫；stall 冷却掩码 | 对照《Hands-on Modern RL》ch.9/10/14 与工业附录逐项审计后的系统性修复 | 动态分割地形下掩码不管"人能不能走到"：对岸目标仍被标成可交互，执行器 stall，冷却掩码接管探索 |
 | **v4.5** | 逐厨师 PhysX 泛洪可达性门控 `p_int / p_wrk / p_thr` + `raw_ok` 8 方向安全位 + PLR 步数归一化 + 训练监控面板 | `s_rapids_2_1` stall 31.5% → 3.9%，`s_balloon_2_2` 27.3% → 4.3%；RAW_MOVE 17–24% 被掩码 | 可达性阈值（`1.45m / 4.4m`）与防坠崖探针（零半径）在窄接缝上互相矛盾，形成空气墙；本地 A\* 窗口绕不过 9.6m 长吧台；投掷射程被截断在 4.4m；动态摆渡台面被挤出 Token |
-| **v4.6（当前）** | 可达性单一真值源（`1.85m / 7.6m`、`0.24m` 探针、窄缝桥接）+ 全局 BFS 兜底 + 真实抛物线投掷 + 队友投掷 + 动态摆渡台面保护 | 25 项离线回归全过；`s_balloon_1_5` 空气墙、`s_balloon_2_2` 摆渡交互、`s_rapids_2_1` 跨河投掷均已定位并修复 | 当前生产主线（详见文档 [01](./01_SYSTEM_ARCHITECTURE.md)–[04](./04_DESIGN_AUDIT_AND_INVARIANTS.md)） |
+| **v4.6** | 可达性单一真值源（`1.85m / 7.6m`、`0.24m` 探针、窄缝桥接）+ 全局 BFS 兜底 + 真实抛物线投掷 + 队友投掷 + QK-Norm/Soft-cap | 解决空气墙、跨河投掷、Lipschitz KL 爆炸与短视界信用分配 | 72 路扩容后暴露出 `RAW_MOVE` 扁平熵套利、Mono WAPI 僵死、Client 1 帧滞后与多关物理盲点 |
+| **v4.7–v4.9** | 分层去偏 `RAW_MOVE` 熵 + 原生 C 启动/孤儿看门狗 + `Monitor` 替换 WAPI + 服务端零滞后真值源 + `Phase 1/2` 结算宽限 + 自动垂直电梯/传送带缩放 + Bridge 18 模块拆分（`fcea6f3`） | 72 路长跑至 22M 步零僵尸残留；37 项单测全过；单大类拆分为 `StateExtractor/`（8）与 `SkillExecutor/`（4） | pre-`fcea6f3` 22M 训练仍留 `s_dynamic_stage_02` 275 坠落与 9 个 0 分关 |
+| **v4.11（当前）** | `0.52m` 精确窄缝 + 伽利略移动地板前瞻 + 2D 墙滑角守卫 + 全局居中 Dijkstra + 传送门实墙直通门控 + 跨鸿沟掩码同源 + 阻尼动量刹车 + 胶囊拐角脱困 + `HasSafeFloorBeneath` | 全 9 个 0 分关 + 3 个非回归关 **12/12 实机 PASS**；`s_dynamic_stage_02` 180 步随机策略由 275 坠落降至 **0 坠落（0.00% incap）** | 当前生产主线，进入全战役 43 关 72 路从零重训（详见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md)） |
 
 ---
 
@@ -144,6 +146,30 @@
 - **测试**：新增 `test_v46_teammate_throw_dynamic_shuttle_and_cross_gap_throw_counters` 与 `test_v46_lipschitz_stability_softcap_and_adamw_param_groups`，全套 **26 项**通过。
 - **训练**：因网络架构升级（QK-Norm / post-GRU LN / soft-cap）且避免旧权重分布偏移，**从零重训**（待容器内存扩容后按 64 路启动）。
 
+### 2.8 v4.6 → v4.9（`45d76a5`, `5c3da47`, `56b76f7`, `1094d22`, `fcea6f3`）
+
+- **算法与基础设施（v4.7–v4.8）**：修复 `RAW_MOVE` 扁平 Softmax 熵套利（`Q.detach()` 分层去偏，见 [learn/02](./learn/02_raw_move_entropy_arbitrage.md)）、静盘到空盘无操作过滤、自动垂直电梯追踪与跨步原点记忆、平台可达高水位 `ever_reach_core`；在 `liboc2_cpucap.c` 加入原生 C 启动/孤儿看门狗，并用 C# `Monitor` 替换 Mono WAPI `WaitHandle`，彻底解决 72 路长跑残留僵尸进程问题；容器扩容至 `128 GiB / 128 核`，稳定跑通 72 路 22M 步。
+- **服务端权威同步与 Bridge 模块化拆分（v4.9, `fcea6f3`）**：
+  - 掩码与状态提取统一优先查 `ServerAttachStation / ServerInteractable / ServerPlayerAttachmentCarrier`，配合 `_knownItemIds` 即时重扫，消灭 1 帧滞后与 0.3s 新生食材盲窗；
+  - `SkillExecutor.Tick` 为已按交互键的 `Phase 1/2` 提供 `+0.35s` 结算宽限且不被队友早停截断；
+  - 手持/地面厨具共享 `WriteUtensilCookMixFields()`，真实 `on_cooker` 查服务端加热/搅拌开关；
+  - `ComputeTravelatorCompensatedMove` 修正单位化油门导致的 11 m/s 甩出；
+  - 将 4398 行 `StateExtractor.cs` 与 1579 行 `SkillExecutor.cs` 按职责域拆分为 `src/StateExtractor/`（8 模块）与 `src/SkillExecutor/`（4 模块），单测增至 37 项全过。
+
+### 2.9 v4.9 → v4.11（当前版本：0 分关与动态裂地 275 坠落纯几何闭环）
+
+触发原因：对 pre-`fcea6f3` 22M 步训练中 `s_dynamic_stage_02` 单局 275 坠落以及全部 9 个长期 0 出餐关执行真实 headless Unity 逐关审计与 5 轮"假设 → 修复 → 复测"闭环（完整报告见 [learn/03](./learn/03_zero_score_bridge_geometry_audit.md)）：
+
+- **动态裂地防坠（`s_dynamic_stage_02` R1–R5 & F1–F3）**：
+  - 窄缝桥接上限由 `0.90m` 收紧至胶囊几何安全值 `≤ 0.52m`（0.10m 细步），拦住 `0.61–0.65m` 浅水河缝同时保留 docked 摆渡缝；
+  - 新增 `GridManager` 速度追踪 + 伽利略相对位移前瞻 `IsPointOpenChasmMoving` + 2D 墙壁切向滑行角守卫 + 缝中跳过反推刹车 + `m_bRespawning / IsRespawning` 权威判别。
+- **9 个 0 分关寻路、掩码与控制阻尼闭环**：
+  - 取消局部 A\* `clippedAtWindow` 贪心抢占，未达目标优先走统一零 PhysX 居中裕度 Dijkstra（`+0.85 * miss4 + 0.20 * missDiag`）；
+  - 新增 `FindWalkablePortalEntryCell` / `IsPlayerPortalReachableFor` 实墙直通校验；`IsReachableFor` 统一开启 `!IsGoalAcrossOpenChasm`；跨宏步维护 `_wasTeleporting`；
+  - `TryApplyMomentumBrake` 升级为伽利略相对速度阻尼刹车（消除 2m 窄楼梯 `±6 m/s` 极限环震荡）；`IsSafeDashPath` 加坡度守卫；`NavigateToward` 加 `±0.30m` 胶囊肩宽拐角滑行脱困；`HasSafeFloorBeneath` 消除陡楼梯冲顶自然腾空的假 `falling`。
+- **最终版 DLL 实机验收**：9 个 0 分关 + 3 个非回归关（`s_wizard_3_3`、`s_wizard_5_5`、`s_dynamic_stage_02`）**12/12 全通过**，其中 `s_dynamic_stage_02` 180 步随机合法策略降至 **`0` 坠落（`0.00%` incap）**。
+- **训练**：部署最新 Python 与 `OC2StateBridge.dll` 至 `a100`，72 路全战役 43 关**从零开始重训**并建立每小时自动巡检。
+
 ---
 
 ## 3. 历史性能与吞吐演进对照
@@ -163,7 +189,7 @@
 
 ---
 
-## 4. 历史 Bug 根因档案库（`B01` – `B44`）
+## 4. 历史 Bug 根因档案库（`B01` – `B53`）
 
 每一条历史灾难均已沉淀为 [04_DESIGN_AUDIT_AND_INVARIANTS.md](./04_DESIGN_AUDIT_AND_INVARIANTS.md) 中的永久性不变量与自动化回归测试：
 
@@ -213,6 +239,15 @@
 | **B42** | v4.5 | `s_balloon_2_2` 摆渡台面 `p_int` 整局为 0，动态台面被挤出 Token；抛掷被隐形围栏挡住 | 交互半径 `1.45m` 与执行器近场 `1.48/1.25/1.55m` 全部小于 `1.64m` 停靠距离；空台面按距离裁剪无动态保护；`HasClearThrowLOS` 用玩家障碍掩码 | v4.6：`REACH_INTERACT_R=1.95m` / 近场 `1.85m` + 站点导出 `is_dyn` 并预留 2 槽 + `GetThrowObstacleMask()` 改用 `Attachments` 层碰撞矩阵 + 动筏岸边判定 |
 | **B43** | v4.5 | `u2000+` 后长期平台期，`grad_norm` 涨 `4.3×`、`kl` 峰值 `199,165`、`77.6%` 更新被早停腰斩 | 无 QK-Norm 注意力形成 1-hot 悬崖、GRU 无正交初始化与权重衰减致隐态 `±1` 翻转、无界指针头 logit 膨至 `±71` 致单步 `1e-4` 扰动放大出 `Δlogp=22` | v4.6：无仿射 QK-Norm + `1/√(2L)` 残差初始化 + GRU 正交初始化与后置 LN + `15.0*tanh` logit soft-cap + 解耦 `AdamW(wd=1e-4)`（原理详见 [learn/01](./learn/01_lipschitz_kl_explosion.md)） |
 | **B44** | v4.5/v4.6 | `s_mine_2_4 / 2_5` 走到矿洞裂沟对侧仍反复 `stalled`；`T=64` 短视界 `89%` 切片无正外在分 | 近场伺服与 A\* 仅看欧氏距离 `≤1.85m`，未检查站位与台面中点是否隔着开放裂沟；`T=64` 视界偏短且 `int_coef_start=0.35` 牵引过度 | v4.6：A\* / 全局 BFS 拒绝中点为深渊的隔沟站位，近场遇深渊回退 `NavigateToward` 绕桥；`rollout_steps=96`、`int_coef_start=0.25` |
+| **B45** | v4.6/v4.7 | 非操盘 `op[M]` 突破 26% 红线，策略靠短步 `RAW_MOVE` 刷熵 | 297 维扁平 softmax 链式熵补贴 `Q·ln 8` 且短步无承诺 | v4.7：分层去偏熵 `Q.detach()`（详见 [learn/02](./learn/02_raw_move_entropy_arbitrage.md)） |
+| **B46** | v4.7–v4.9 | 刚放上菜板 1 帧 `p_wrk=0`、刚入烤炉被队友早停端出、高速传送带被甩出 11 m/s | Client 同步滞后 1 帧 + 0.3s 新生食材扫描间隔；`Phase 1/2` 缺少结算宽限；传送带前馈单位化丢失油门缩放 | v4.9（`fcea6f3`）：`Server*` 优先权威同步 + `_knownItemIds` 即时重扫 + `Phase 1/2` `+0.35s` 宽限 + `ComputeTravelatorCompensatedMove` 精确缩放 |
+| **B47** | v4.6–v4.9 | `s_dynamic_stage_02` 单局高达 275 次坠落 | 窄缝桥接 `0.90m` 放过 `0.61–0.65m` 真河缝；滑动浮筏缺伽利略前瞻；缺 2D 墙壁切向滑行角守卫；缝中反推刹车；未查 `m_bRespawning` 致隐形重生假恢复 | v4.11：窄缝收紧至 `≤ 0.52m` + `IsPointOpenChasmMoving` + 墙滑切向守卫 + 缝中免反推 + `m_bRespawning / IsRespawning`（180 步随机策略降至 **0 坠落**） |
+| **B48** | v4.6–v4.9 | `s_wizard_school_3_4` 去二楼面粉箱在西侧楼梯 20 步无限折返死循环 | `PlanLocalAStar` 窗口截断 `clippedAtWindow` 强行置 `PathReachedGoal=true`，屏蔽了全局可达图 `TryPlanReachPath` | v4.11：移除 `clippedAtWindow` 抢占，未达目标优先走全局 `TryPlanReachPath`（3 步直达二楼面粉箱） |
+| **B49** | v4.6–v4.9 | `s_wizard_school_3_4` 3 个墙后传送门标为 `p_int != 0`，选中即 0.08s 卡死 | 可达性泛洪与掩码仅查距离未查 `DistanceToSolidBarrier` 门口直通性 | v4.11：`FindWalkablePortalEntryCell` / `IsPlayerPortalReachableFor` 实墙校验单一真源（墙后 3 门精准置 0，真传送门无回归） |
+| **B50** | v4.11 *(复测拦截)* | `s_space_6_2` 过 22m 消失桥贴东侧悬崖边缘乒乓弹墙；`MovingPlatform3` 隔 1.5m 鸿沟 `Cheese` 仍报 `p_int != 0` | 全局无权 BFS 贴悬崖边走最短路；`IsReachableFor` 未开启 `checkChasm = true` | v4.11：统一零 PhysX 居中裕度 Dijkstra（`+0.85*miss4 + 0.20*missDiag`）+ `IsReachableFor` 开启 `!IsGoalAcrossOpenChasm` |
+| **B51** | v4.11 *(复测拦截)* | `s_wizard_3_3` 跨 `max_dt=1.0s` 边界传送落地后重新走回传送门 | `t.PrevPos` 随新宏步重置导致跨步瞬移位移丢失 | v4.11：跨宏步维护 `_wasTeleporting[2]` 与 `_teleportStartPos[2]`，落地正确报 `done` |
+| **B52** | v4.11 *(复测拦截)* | 2m 宽双侧悬崖楼梯上出现 `±6 m/s`（`0.48m`）25Hz 左右极限环剧烈震荡；下楼拐角偶发卡死 | Unity 速度给定环叠加 `-1.0` 全力反推刹车形成极限环；零半径中心射线漏检 `0.40m` 胶囊斜撞栏杆角 | v4.11：阻尼动量刹车（非紧急/双侧悬崖零速停稳 `(0,0)`）+ 陡坡禁 Dash + `StallTimer >= 0.18s` `±0.30m` 胶囊肩宽滑行脱困 |
+| **B53** | v4.11 *(复测拦截)* | `s_wizard_5_5` 陡楼梯冲顶健康落地却报 1 帧假 `ss=falling` | 爬陡楼梯垂直动量将厨师抛起 `0.6–1.3m`，落回 `y=2.0` 瞬间 `vy < -3.5`，零半径 `TrySnapToFloor(<=1.25m)` 漏检 | v4.11：`HasSafeFloorBeneath`（`0.18m` 球扫向下 `2.25m`，排除下沉板与 `RespawnCollider`） |
 
 ---
 
