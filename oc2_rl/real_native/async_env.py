@@ -510,7 +510,7 @@ class AsyncNativeV4Pool:
         fake_nprocs: int = 2,
         num_proc_shards: int = 0,
         max_batch_wait_ms: float = 1.5,
-        episodes_per_scene: int = 2,
+        episodes_per_scene: int = 1,
         seed: int = 42,
     ):
         self.num_envs = int(num_envs)

@@ -44,34 +44,79 @@ namespace OC2StateBridge
 
         private readonly object _actionLock = new object();
         private readonly Queue<string> _pendingActions = new Queue<string>();
-        private readonly AutoResetEvent _workEvent = new AutoResetEvent(false);
+        private readonly List<string> _drainActionsBuf = new List<string>(16);
+        private readonly List<SyncRequest> _drainSyncBuf = new List<SyncRequest>(8);
 
+        /// <summary>
+        /// Pure managed Monitor wait (ZERO Mono 2.0 Linux WAPI AutoResetEvent/ManualResetEvent handles!).
+        /// Under GC_DONT_GC=1 + MONO_DISABLE_SHM=1, WAPI WaitHandles leaked and deadlocked TCP threads!
+        /// </summary>
         public void WaitForWork(int timeoutMs)
         {
-            if (!_running || HasPendingWork) return;
-            try { _workEvent.WaitOne(timeoutMs); } catch { }
+            if (!_running) return;
+            lock (_actionLock)
+            {
+                if (_running && _pendingActions.Count == 0 && _pendingSync.Count == 0)
+                {
+                    try { Monitor.Wait(_actionLock, timeoutMs); } catch { }
+                }
+            }
         }
 
         private void EnqueueAction(string cmd)
         {
-            lock (_actionLock) { _pendingActions.Enqueue(cmd); }
-            try { _workEvent.Set(); } catch { }
+            lock (_actionLock)
+            {
+                _pendingActions.Enqueue(cmd);
+                Monitor.PulseAll(_actionLock);
+            }
         }
 
         private void EnqueueSync(SyncRequest req)
         {
-            lock (_actionLock) { _pendingSync.Enqueue(req); }
-            try { _workEvent.Set(); } catch { }
+            lock (_actionLock)
+            {
+                _pendingSync.Enqueue(req);
+                Monitor.PulseAll(_actionLock);
+            }
         }
 
         public class SyncRequest
         {
             public string Command;
             public string Response;
-            public ManualResetEvent Done = new ManualResetEvent(false);
             // Set by the TCP thread when it gave up waiting: the main thread must NOT start executing it
             // (otherwise a stale STEP/STATUS would run later and its reply could be mistaken for the next one).
             public volatile bool Abandoned;
+            private readonly object _doneLock = new object();
+            private bool _done;
+
+            public void Complete(string response)
+            {
+                lock (_doneLock)
+                {
+                    Response = response;
+                    _done = true;
+                    Monitor.PulseAll(_doneLock);
+                }
+            }
+
+            public bool WaitDone(int timeoutMs)
+            {
+                lock (_doneLock)
+                {
+                    if (_done) return true;
+                    long deadline = DateTime.UtcNow.Ticks + (long)timeoutMs * 10000L;
+                    while (!_done)
+                    {
+                        int remMs = (int)((deadline - DateTime.UtcNow.Ticks) / 10000L);
+                        if (remMs <= 0) return _done;
+                        try { Monitor.Wait(_doneLock, remMs); }
+                        catch { return _done; }
+                    }
+                    return true;
+                }
+            }
         }
         private readonly Queue<SyncRequest> _pendingSync = new Queue<SyncRequest>();
 
@@ -93,7 +138,10 @@ namespace OC2StateBridge
         public void Stop()
         {
             _running = false;
-            try { _workEvent.Set(); } catch { }
+            lock (_actionLock)
+            {
+                Monitor.PulseAll(_actionLock);
+            }
             try { if (_listener != null) _listener.Stop(); } catch { }
         }
 
@@ -114,34 +162,45 @@ namespace OC2StateBridge
 
         public void DrainSync(Action<SyncRequest> handle)
         {
+            _drainSyncBuf.Clear();
             lock (_actionLock)
             {
                 while (_pendingSync.Count > 0)
                 {
-                    SyncRequest req = _pendingSync.Dequeue();
-                    if (req.Abandoned) continue;
-                    try { handle(req); }
-                    catch (Exception e)
-                    {
-                        _log.LogError("[OC2Bridge] sync req failed: " + e.Message);
-                        req.Response = "{\"error\":\"" + e.Message.Replace("\"", "'") + "\"}";
-                        req.Done.Set();
-                    }
+                    _drainSyncBuf.Add(_pendingSync.Dequeue());
                 }
             }
+            for (int i = 0; i < _drainSyncBuf.Count; i++)
+            {
+                SyncRequest req = _drainSyncBuf[i];
+                if (req.Abandoned) continue;
+                try { handle(req); }
+                catch (Exception e)
+                {
+                    _log.LogError("[OC2Bridge] sync req failed: " + e.Message);
+                    req.Complete("{\"error\":\"" + e.Message.Replace("\"", "'") + "\"}");
+                }
+            }
+            _drainSyncBuf.Clear();
         }
 
         public void DrainActions(Action<string> apply)
         {
+            _drainActionsBuf.Clear();
             lock (_actionLock)
             {
                 while (_pendingActions.Count > 0)
                 {
-                    string line = _pendingActions.Dequeue();
-                    try { apply(line); }
-                    catch (Exception e) { _log.LogError("[OC2Bridge] action apply failed: " + e.Message); }
+                    _drainActionsBuf.Add(_pendingActions.Dequeue());
                 }
             }
+            for (int i = 0; i < _drainActionsBuf.Count; i++)
+            {
+                string line = _drainActionsBuf[i];
+                try { apply(line); }
+                catch (Exception e) { _log.LogError("[OC2Bridge] action apply failed: " + e.Message); }
+            }
+            _drainActionsBuf.Clear();
         }
 
         private void AcceptLoop()
@@ -168,11 +227,22 @@ namespace OC2StateBridge
 
             while (_running)
             {
-                TcpClient client;
-                try { client = _listener.AcceptTcpClient(); }
-                catch { break; }
+                TcpClient client = null;
+                try
+                {
+                    client = _listener.AcceptTcpClient();
+                }
+                catch (Exception e)
+                {
+                    if (!_running) break;
+                    _log.LogWarning("[OC2Bridge] AcceptTcpClient retry after error: " + e.GetType().Name + ": " + e.Message);
+                    Thread.Sleep(50);
+                    continue;
+                }
+                if (client == null) continue;
                 _log.LogInfo("[OC2Bridge] client connected");
-                Thread t = new Thread(delegate () { HandleClient(client); });
+                TcpClient accepted = client;
+                Thread t = new Thread(delegate () { HandleClient(accepted); });
                 t.IsBackground = true;
                 t.Start();
             }
@@ -234,7 +304,7 @@ namespace OC2StateBridge
                             // (and desynchronize) the reply slot of the following command.
                             SyncRequest req = new SyncRequest { Command = line };
                             EnqueueSync(req);
-                            bool ok = req.Done.WaitOne(15000);
+                            bool ok = req.WaitDone(15000);
                             string resp = ok ? req.Response : null;
                             if (!ok) req.Abandoned = true;
                             WriteLineFast(stream, enc, resp ?? "{\"error\":\"timeout\"}", ref txBuf);
@@ -297,7 +367,7 @@ namespace OC2StateBridge
             }
             catch (Exception e)
             {
-                _log.LogInfo("[OC2Bridge] client disconnected: " + e.Message);
+                _log.LogInfo("[OC2Bridge] client disconnected: " + e.GetType().Name + ": " + e.Message + " | " + (e.StackTrace != null ? e.StackTrace.Split('\n')[0].Trim() : ""));
             }
             finally
             {

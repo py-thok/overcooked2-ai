@@ -1712,8 +1712,47 @@ def test_hung_loading_screen_fast_fails_and_forces_port_rotation(monkeypatch):
     monkeypatch.setattr(ne.time, "sleep", _fake_sleep)
     with pytest.raises(RuntimeError, match="Hung on Loading screen"):
         env._load_or_reset_scene("s_wizard_3_1", timeout=22.0)
-    # Must fail around 11.2s (0.55s initial + 10.65s Loading), well before the 22s full timeout!
-    assert 10.5 < (fake_t[0] - 100.0) < 12.5
+    # Must fail around 11.8s (1.00s initial + 10.8s Loading), well before the 22s full timeout!
+    assert 11.0 < (fake_t[0] - 100.0) < 13.5
+
+
+def test_unresponsive_bridge_fast_fails_before_full_timeout(monkeypatch):
+    """Repeated get_status() socket timeouts during load must fail fast instead of burning 60-90s."""
+    import pytest
+    from oc2_rl.real_native import native_env as ne
+
+    env = ne.OC2NativeRealEnv(game_dir=".", port=9201, scenes=["s_sushi_1_4", "s_wizard_3_1"])
+    env._current_scene = "s_sushi_1_4"
+
+    class _FrozenCli:
+        def __init__(self):
+            self.timeouts = []
+            self.calls = 0
+        def set_timeout(self, t): self.timeouts.append(float(t))
+        def set_config(self, *a, **kw): pass
+        def set_paused(self, *a, **kw): pass
+        def set_timescale(self, *a, **kw): pass
+        def load_level(self, *a, **kw): pass
+        def reset_level(self, *a, **kw): pass
+        def close(self): pass
+        def get_status(self):
+            self.calls += 1
+            if self.calls == 1:
+                return {"scene": "s_sushi_1_4", "user_count": 2, "round_active": True, "time_elapsed": 5.0, "score": 0.0, "players": 2}
+            raise TimeoutError("timed out")
+
+    cli = _FrozenCli()
+    env._cli = cli
+    fake_t = [200.0]
+    monkeypatch.setattr(ne.time, "time", lambda: fake_t[0])
+    monkeypatch.setattr(ne.time, "sleep", lambda dt: fake_t.__setitem__(0, fake_t[0] + float(dt)))
+    monkeypatch.setattr(ne, "BridgeClient", lambda *a, **kw: cli)
+    cli.connect = lambda: cli
+
+    with pytest.raises(RuntimeError, match="Unresponsive bridge"):
+        env._load_or_reset_scene("s_wizard_3_1", timeout=60.0)
+    assert 5.0 in cli.timeouts and cli.timeouts[-1] == 20.0
+    assert (fake_t[0] - 200.0) < 5.0
 
 
 

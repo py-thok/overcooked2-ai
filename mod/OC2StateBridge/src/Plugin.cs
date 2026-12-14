@@ -193,23 +193,20 @@ namespace OC2StateBridge
             if (req.Command == "GET_STATUS")
             {
                 // Ultra-lightweight status probe: ZERO PhysX / ZERO FindObjectsOfType! Safe during scene unload!
-                req.Response = StateExtractor.CollectStatus();
-                req.Done.Set();
+                req.Complete(StateExtractor.CollectStatus());
             }
             else if (req.Command == "GET_LEVELINFO_FRESH")
             {
                 string li = StateExtractor.CollectLevelInfoSafe();
                 _server.PublishLevelInfo(li);
-                req.Response = li;
-                req.Done.Set();
+                req.Complete(li);
             }
             else if (req.Command == "GET_V4")
             {
                 InputInjector.ForceRehook(Logger);
                 string json = StateExtractor.CollectStepV4(null);
                 _server.PublishState(json);
-                req.Response = json;
-                req.Done.Set();
+                req.Complete(json);
             }
             else if (req.Command == "GET_FRESH")
             {
@@ -217,8 +214,7 @@ namespace OC2StateBridge
                 _server.PublishState(json);
                 _server.PublishStations(StateExtractor.StationsJson);
                 _server.PublishLevelInfo(StateExtractor.LevelInfoJson);
-                req.Response = json;
-                req.Done.Set();
+                req.Complete(json);
             }
             else if (req.Command.StartsWith("STEP_SKILL_2P "))
             {
@@ -242,8 +238,7 @@ namespace OC2StateBridge
                 SkillExecutor.StartSkillStep(op0, tid0, dx0, dz0, op1, tid1, dx1, dz1, maxDt, delegate (string json)
                 {
                     _server.PublishState(json);
-                    req.Response = json;
-                    req.Done.Set();
+                    req.Complete(json);
                 }, Logger);
             }
             else if (req.Command.StartsWith("STEP_SYNC "))
@@ -255,8 +250,7 @@ namespace OC2StateBridge
                 EnvControl.StartLockstep(dt, delegate (string json)
                 {
                     _server.PublishState(json);
-                    req.Response = json;
-                    req.Done.Set();
+                    req.Complete(json);
                 });
             }
             else if (req.Command.StartsWith("STEP_2P "))
@@ -283,29 +277,28 @@ namespace OC2StateBridge
                 EnvControl.StartLockstep(dt, delegate (string json)
                 {
                     _server.PublishState(json);
-                    req.Response = json;
-                    req.Done.Set();
+                    req.Complete(json);
                 });
             }
             else if (req.Command.StartsWith("REC_START "))
             {
                 string path = req.Command.Substring(10).Trim();
+                string recResp;
                 try
                 {
                     if (_recStream != null) { _recStream.Close(); _recStream = null; }
                     string dir = System.IO.Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) System.IO.Directory.CreateDirectory(dir);
                     _recStream = new System.IO.FileStream(path, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.Read, 1024 * 1024);
-                    req.Response = "OK";
+                    recResp = "OK";
                 }
-                catch (Exception e) { req.Response = "ERR " + e.Message; }
-                req.Done.Set();
+                catch (Exception e) { recResp = "ERR " + e.Message; }
+                req.Complete(recResp);
             }
             else if (req.Command == "REC_STOP")
             {
                 if (_recStream != null) { _recStream.Flush(); _recStream.Close(); _recStream = null; }
-                req.Response = "OK";
-                req.Done.Set();
+                req.Complete("OK");
             }
             else if (req.Command == "REC_FRAME")
             {
@@ -318,14 +311,14 @@ namespace OC2StateBridge
             }
             else
             {
-                req.Response = "{\"error\":\"unknown sync\"}";
-                req.Done.Set();
+                req.Complete("{\"error\":\"unknown sync\"}");
             }
         }
 
         private System.Collections.IEnumerator CaptureFrameCoroutine(StateServer.SyncRequest req, string singlePath)
         {
             yield return new WaitForEndOfFrame();
+            string capResp;
             try
             {
                 int w = Screen.width;
@@ -350,10 +343,10 @@ namespace OC2StateBridge
                 {
                     _recStream.Write(jpg, 0, jpg.Length);
                 }
-                req.Response = "OK " + w + " " + h + " " + jpg.Length;
+                capResp = "OK " + w + " " + h + " " + jpg.Length;
             }
-            catch (Exception e) { req.Response = "ERR " + e.Message; }
-            req.Done.Set();
+            catch (Exception e) { capResp = "ERR " + e.Message; }
+            req.Complete(capResp);
         }
 
         private void DispatchCommand(string cmd)

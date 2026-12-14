@@ -555,91 +555,111 @@ class OC2NativeRealEnv:
 
         if same_scene:
             self._cli.reset_level()
-            time.sleep(0.45)
+            time.sleep(0.85)
         else:
             self._cli.load_level(scene)
-            time.sleep(0.55)
+            time.sleep(1.00)
 
         t0 = time.time()
         last_retry = t0
         saw_reload = not same_scene
         loading_since: Optional[float] = None
         last_dbg = ""
-        while time.time() - t0 < eff_timeout:
-            time.sleep(0.15)
-            if self._proc is not None and self._proc.poll() is not None:
-                raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
-            try:
-                st_stat = self._cli.get_status()
-            except Exception as e:
+        consec_stat_errs = 0
+        max_consec_errs = 4 if from_cold_boot else 3
+        set_to = getattr(self._cli, "set_timeout", None)
+        if callable(set_to):
+            set_to(5.0)
+        try:
+            while time.time() - t0 < eff_timeout:
+                time.sleep(0.30)
                 if self._proc is not None and self._proc.poll() is not None:
-                    raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}") from e
-                # Cleanly reconnect TCP socket if a cold-boot scene stall timed out the previous read!
+                    raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
                 try:
-                    self._cli.close()
-                except Exception:
-                    pass
-                try:
-                    self._cli = BridgeClient(port=self.port, timeout=20.0).connect()
-                except Exception:
-                    pass
-                continue
+                    st_stat = self._cli.get_status()
+                    consec_stat_errs = 0
+                except Exception as e:
+                    if self._proc is not None and self._proc.poll() is not None:
+                        raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}") from e
+                    consec_stat_errs += 1
+                    if consec_stat_errs >= max_consec_errs:
+                        raise RuntimeError(
+                            f"Unresponsive bridge ({consec_stat_errs} consecutive status errors: {e}) "
+                            f"while loading {scene} on port {self.port} ({last_dbg})"
+                        ) from e
+                    # Cleanly reconnect TCP socket with short poll timeout (5s) so a frozen bridge fails fast!
+                    try:
+                        self._cli.close()
+                    except Exception:
+                        pass
+                    try:
+                        self._cli = BridgeClient(port=self.port, timeout=5.0).connect()
+                    except Exception:
+                        pass
+                    continue
 
-            cur_sc = st_stat.get("scene")
-            # C# EnvControl already defers and retries LOADLEVEL automatically while FrontendFlow boots;
-            # retrying at 4s collided with in-flight level loads and double-spawned pl=4 / flow=False scenes!
-            if cur_sc == "StartScreen" and (time.time() - last_retry) > 22.0:
-                last_retry = time.time()
-                try:
-                    self._cli.engage()
-                    time.sleep(0.5)
-                    self._cli.setup_2p()
-                    time.sleep(0.2)
-                    self._cli.load_level(scene)
-                except Exception:
-                    pass
-                continue
+                cur_sc = st_stat.get("scene")
+                # C# EnvControl already defers and retries LOADLEVEL automatically while FrontendFlow boots;
+                # retrying at 4s collided with in-flight level loads and double-spawned pl=4 / flow=False scenes!
+                if cur_sc == "StartScreen" and (time.time() - last_retry) > 22.0:
+                    last_retry = time.time()
+                    try:
+                        self._cli.engage()
+                        time.sleep(0.5)
+                        self._cli.setup_2p()
+                        time.sleep(0.2)
+                        self._cli.load_level(scene)
+                    except Exception:
+                        pass
+                    continue
 
-            round_active = bool(st_stat.get("round_active", False))
-            t_el = float(st_stat.get("time_elapsed", -1.0))
-            score = float(st_stat.get("score", 0.0) or 0.0)
-            n_pl = int(st_stat.get("players", 0) or 0)
-            n_users = int(st_stat.get("user_count", 0) or 0)
+                round_active = bool(st_stat.get("round_active", False))
+                t_el = float(st_stat.get("time_elapsed", -1.0))
+                score = float(st_stat.get("score", 0.0) or 0.0)
+                n_pl = int(st_stat.get("players", 0) or 0)
+                n_users = int(st_stat.get("user_count", 0) or 0)
 
-            if same_scene and not saw_reload:
-                if (
-                    (not round_active)
-                    or (t_el >= 0.0 and (prev_t_el < 0.0 or t_el < prev_t_el - 0.05))
-                    or (prev_t_el <= 0.05 and (time.time() - t0) >= 0.45 and cur_sc == scene and round_active)
-                ):
-                    saw_reload = True
+                if same_scene and not saw_reload:
+                    if (
+                        (not round_active)
+                        or (t_el >= 0.0 and (prev_t_el < 0.0 or t_el < prev_t_el - 0.05))
+                        or (prev_t_el <= 0.05 and (time.time() - t0) >= 0.45 and cur_sc == scene and round_active)
+                    ):
+                        saw_reload = True
 
-            last_dbg = (
-                f"cur={cur_sc} active={round_active} flow={st_stat.get('flow_in_round')} "
-                f"mp={st_stat.get('main_paused')} pl={n_pl} u={n_users} t_el={t_el:.2f} sc={score:.0f} saw={saw_reload}"
-            )
-            # Fail fast if a warm scene transition hangs on the Unity `Loading` screen >10.5s (normal load is 1.5-4.0s).
-            if not from_cold_boot:
-                if cur_sc == "Loading":
-                    if loading_since is None:
-                        loading_since = time.time()
-                    elif (time.time() - loading_since) > 10.5:
-                        raise RuntimeError(f"Hung on Loading screen >10.5s while loading {scene} on port {self.port} ({last_dbg})")
-                else:
-                    loading_since = None
-            # Fail fast if scene loaded into broken unengaged state (pl>=4, flow=False, active=False) after 18s
-            if cur_sc == scene and not round_active and not st_stat.get("flow_in_round") and n_pl >= 4 and (time.time() - t0) > 18.0:
-                raise RuntimeError(f"Broken unengaged load of {scene} on port {self.port} ({last_dbg})")
-            if saw_reload and cur_sc == scene and round_active and n_pl >= 2 and t_el < 12.0 and score == 0.0:
-                self._cli.set_paused(True)
-                self._cli.set_headless(not self.windowed)
-                self._cli.set_mode("drive")
-                self._cli.set_paused(True)
-                # 1 tiny 0.12s warmup tick at 25Hz so initial orders/utensils are 100% settled!
-                st_v4 = self._cli.step_skill_2p(OP_WAIT, 0, 0.0, 0.0, OP_WAIT, 0, 0.0, 0.0, 0.12)
-                li_json = self._cli.get_level_info_fresh()
-                self._current_scene = scene
-                return st_v4, li_json
+                last_dbg = (
+                    f"cur={cur_sc} active={round_active} flow={st_stat.get('flow_in_round')} "
+                    f"mp={st_stat.get('main_paused')} pl={n_pl} u={n_users} t_el={t_el:.2f} sc={score:.0f} saw={saw_reload}"
+                )
+                # Fail fast if a warm scene transition hangs on the Unity `Loading` screen >10.5s (normal load is 1.5-4.0s).
+                if not from_cold_boot:
+                    if cur_sc == "Loading":
+                        if loading_since is None:
+                            loading_since = time.time()
+                        elif (time.time() - loading_since) > 10.5:
+                            raise RuntimeError(f"Hung on Loading screen >10.5s while loading {scene} on port {self.port} ({last_dbg})")
+                    else:
+                        loading_since = None
+                # Fail fast if scene loaded into broken unengaged state (pl>=4, flow=False, active=False) after 18s
+                if cur_sc == scene and not round_active and not st_stat.get("flow_in_round") and n_pl >= 4 and (time.time() - t0) > 18.0:
+                    raise RuntimeError(f"Broken unengaged load of {scene} on port {self.port} ({last_dbg})")
+                if saw_reload and cur_sc == scene and round_active and n_pl >= 2 and t_el < 12.0 and score == 0.0:
+                    set_to_ok = getattr(self._cli, "set_timeout", None)
+                    if callable(set_to_ok):
+                        set_to_ok(20.0)
+                    self._cli.set_paused(True)
+                    self._cli.set_headless(not self.windowed)
+                    self._cli.set_mode("drive")
+                    self._cli.set_paused(True)
+                    # 1 tiny 0.12s warmup tick at 25Hz so initial orders/utensils are 100% settled!
+                    st_v4 = self._cli.step_skill_2p(OP_WAIT, 0, 0.0, 0.0, OP_WAIT, 0, 0.0, 0.0, 0.12)
+                    li_json = self._cli.get_level_info_fresh()
+                    self._current_scene = scene
+                    return st_v4, li_json
+        finally:
+            set_to_end = getattr(self._cli, "set_timeout", None)
+            if callable(set_to_end):
+                set_to_end(20.0)
 
         raise RuntimeError(f"Timeout loading/resetting {scene} on port {self.port} ({last_dbg})")
 
@@ -684,6 +704,9 @@ class OC2NativeRealEnv:
                     or "EOF from bridge" in err_s
                     or "exited early" in err_s
                     or "Hung on Loading" in err_s
+                    or "Unresponsive bridge" in err_s
+                    or "Broken unengaged load" in err_s
+                    or "Timeout loading/resetting" in err_s
                 ):
                     self._force_rotate_port = True
                 self.close(release_port=False, for_respawn=True)

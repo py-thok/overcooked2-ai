@@ -22,6 +22,14 @@ class BridgeClient:
         self._file = self._sock.makefile("rw", encoding="utf-8", newline="\n")
         return self
 
+    def set_timeout(self, timeout: float) -> None:
+        self.timeout = float(timeout)
+        if self._sock is not None:
+            try:
+                self._sock.settimeout(self.timeout)
+            except OSError:
+                pass
+
     def close(self) -> None:
         if self._file is not None:
             try:
