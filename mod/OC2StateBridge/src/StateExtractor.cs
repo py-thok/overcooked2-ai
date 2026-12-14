@@ -1572,21 +1572,20 @@ namespace OC2StateBridge
             }
         }
 
-        public static bool IsLiftObject(GameObject go)
+        public static bool IsLiftId(int id)
         {
-            return go != null && _v4LiftIds.Contains(go.GetInstanceID());
+            return _v4LiftIds.Contains(id);
         }
 
-        public static Vector3 GetLiftSurfacePos(GameObject go)
+        public static Vector3 GetLiftSurfacePosById(int id, GameObject fallbackGo)
         {
-            if (go == null) return Vector3.zero;
             Collider c;
-            if (_v4LiftColById.TryGetValue(go.GetInstanceID(), out c) && c != null)
+            if (_v4LiftColById.TryGetValue(id, out c) && c != null)
             {
                 Bounds b = c.bounds;
                 return new Vector3(b.center.x, b.max.y, b.center.z);
             }
-            return go.transform.position;
+            return fallbackGo != null ? fallbackGo.transform.position : Vector3.zero;
         }
 
         private static bool HasStationsAtBothElevations(float minY, float maxY)
@@ -1610,7 +1609,7 @@ namespace OC2StateBridge
             {
                 Collider col = _v4LiftCandCols[i];
                 if (col == null || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
-                int id = col.gameObject.GetInstanceID();
+                int id = col.GetInstanceID();
                 Bounds b = col.bounds;
                 float topY = b.max.y;
                 float minY, maxY;
@@ -1621,7 +1620,7 @@ namespace OC2StateBridge
 
                 if (_v4LiftIds.Contains(id)) continue;
                 float spanY = maxY - minY;
-                if (spanY < 0.80f || spanY > 6.0f) continue;
+                if (spanY < 0.80f || spanY > 6.5f) continue;
                 if (!HasStationsAtBothElevations(minY, maxY)) continue;
 
                 // Deduplicate multi-collider lifts sharing the same shaft (within 2.6m XZ)
@@ -2361,8 +2360,8 @@ namespace OC2StateBridge
                 catch { }
             }
 
-            // Scan ground-layer slab colliders once per scene to detect station-less vertical elevators (e.g. s_city_h3)
-            if (_v4LiftCandCols.Count == 0)
+            // Scan ground-layer slab colliders to detect station-less vertical elevators (e.g. s_city_h3)
+            if (_v4LiftCandCols.Count == 0 || _v4LiftIds.Count == 0)
             {
                 try
                 {
@@ -2375,10 +2374,10 @@ namespace OC2StateBridge
                         if (col == null || col.isTrigger || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
                         if (((1 << col.gameObject.layer) & glm) == 0) continue;
                         if (col.GetComponentInParent<PilotMovement>() != null) continue;
-                        if (col.GetComponent<AttachStation>() != null || col.GetComponentInChildren<AttachStation>() != null) continue;
+                        if (col.GetComponent<AttachStation>() != null) continue;
                         Bounds b = col.bounds;
-                        if (b.size.x < 1.0f || b.size.x > 8.5f || b.size.z < 1.0f || b.size.z > 8.5f || b.size.y > 3.5f) continue;
-                        int cid = col.gameObject.GetInstanceID();
+                        if (b.size.x < 0.4f || b.size.x > 16.0f || b.size.z < 0.4f || b.size.z > 16.0f) continue;
+                        int cid = col.GetInstanceID();
                         if (_v4LiftMinY.ContainsKey(cid)) continue;
                         _v4LiftCandCols.Add(col);
                         _v4LiftMinY[cid] = b.max.y;

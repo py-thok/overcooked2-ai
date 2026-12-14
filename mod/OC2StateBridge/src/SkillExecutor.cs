@@ -508,17 +508,19 @@ namespace OC2StateBridge
             }
 
             Vector3 pPos = pgo.transform.position;
-            if (t.Op == OP_INTERACT && StateExtractor.IsLiftObject(t.TargetObj))
+            if (t.Op == OP_INTERACT && StateExtractor.IsLiftId(t.TargetId))
             {
                 // Pure-physics automatic vertical elevator ride: walk onto the lift slab center and hold steady
-                // until carried to the other elevation (>=0.85m vertical travel) or _maxDt finishes cleanly.
-                Vector3 liftPos = StateExtractor.GetLiftSurfacePos(t.TargetObj);
+                // until carried to the other elevation (>=0.85m vertical travel AND lift has settled, |vy| < 0.25 m/s).
+                Vector3 liftPos = StateExtractor.GetLiftSurfacePosById(t.TargetId, t.TargetObj);
                 t.TargetFallbackPos = liftPos;
+                float vyLift = (t.Elapsed > 0.05f && dt > 1e-4f) ? Mathf.Abs(pPos.y - t.PrevPos.y) / dt : 99f;
+                t.PrevPos = pPos;
                 Vector3 toLift = liftPos - pPos;
                 toLift.y = 0f;
                 float dLift = toLift.magnitude;
                 float dyLift = Mathf.Abs(liftPos.y - pPos.y);
-                if (t.Elapsed >= 0.40f && Mathf.Abs(pPos.y - t.StartPos.y) >= 0.85f && dyLift <= 0.65f)
+                if (t.Elapsed >= 0.40f && Mathf.Abs(pPos.y - t.StartPos.y) >= 0.85f && dyLift <= 0.65f && vyLift < 0.25f)
                 {
                     InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
                     t.Status = "done";
