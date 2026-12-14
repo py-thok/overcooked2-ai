@@ -63,6 +63,14 @@ def read_total_steps(metrics_path):
     return None
 
 
+def newest_run_dir():
+    cfgs = glob.glob(os.path.join(ROOT, "runs", "*", "config.yaml"))
+    if cfgs:
+        return os.path.dirname(max(cfgs, key=os.path.getmtime))
+    m = newest_metrics()
+    return os.path.dirname(m) if m else None
+
+
 def newest_metrics():
     runs = glob.glob(os.path.join(ROOT, "runs", "*", "metrics.jsonl"))
     return max(runs, key=os.path.getmtime) if runs else None
@@ -147,12 +155,18 @@ def newest_log():
     return max(logs, key=os.path.getmtime) if logs else None
 
 
-def stitched_audits(latest_metrics_path, max_audits=60):
+def stitched_audits(latest_metrics_path, max_audits=60, active_run_dir=None):
     """Merge [Scene Audit] blocks across all logs belonging to the current resume chain."""
-    chain = metrics_chain(latest_metrics_path) if latest_metrics_path else []
+    chain = metrics_chain(latest_metrics_path) if (latest_metrics_path and os.path.isfile(latest_metrics_path)) else []
     min_mtime = 0.0
     if chain:
         first_cfg = os.path.join(os.path.dirname(chain[0]), "config.yaml")
+        try:
+            min_mtime = os.path.getmtime(first_cfg) - 10.0
+        except OSError:
+            min_mtime = 0.0
+    elif active_run_dir:
+        first_cfg = os.path.join(active_run_dir, "config.yaml")
         try:
             min_mtime = os.path.getmtime(first_cfg) - 10.0
         except OSError:
@@ -296,13 +310,17 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             threading.Thread(target=self.server.shutdown, daemon=True).start()
             return
         if path == "/metrics.jsonl":
-            path_ = newest_metrics()
-            if not path_:
-                self.send_error(404, "no metrics.jsonl under runs/")
+            rdir = newest_run_dir()
+            if not rdir:
+                self.send_error(404, "no runs under runs/")
+                return
+            path_ = os.path.join(rdir, "metrics.jsonl")
+            if not os.path.isfile(path_):
+                self._send_bytes(b"", None, "application/json")
                 return
             try:
                 raw, gz, last_mod = _get_cached(
-                    "metrics",
+                    "metrics:" + rdir,
                     lambda: (load_stitched_metrics(path_), os.path.getmtime(path_)),
                 )
             except OSError as exc:
@@ -347,20 +365,23 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self._send_bytes(raw, gz, ctype, last_mod=last_mod)
             return
         if path == "/scene_audit.json":
-            mpath = newest_metrics()
+            rdir = newest_run_dir()
+            mpath = os.path.join(rdir, "metrics.jsonl") if rdir else None
             try:
                 def _build_sa():
-                    log_name, audits = stitched_audits(mpath)
-                    run_name = os.path.basename(os.path.dirname(mpath)) if mpath else None
+                    log_name, audits = stitched_audits(mpath, active_run_dir=rdir)
+                    run_name = os.path.basename(rdir) if rdir else None
+                    booting = bool(rdir and not os.path.isfile(mpath))
                     payload = {
                         "run": run_name,
                         "log": log_name,
+                        "booting": booting,
                         "audits": audits,
-                        "total_steps": read_total_steps(mpath),
+                        "total_steps": read_total_steps(mpath) if rdir else None,
                     }
                     return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
 
-                raw, gz, _ = _get_cached("scene_audit", _build_sa)
+                raw, gz, _ = _get_cached("scene_audit:" + (rdir or ""), _build_sa)
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return

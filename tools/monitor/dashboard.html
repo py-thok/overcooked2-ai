@@ -500,7 +500,17 @@
         if (!s) continue;
         try { parsed.push(JSON.parse(s)); } catch (e) { /* skip torn line */ }
       }
-      if (!parsed.length) throw new Error('empty');
+      if (!parsed.length) {
+        if (!IS_ARCHIVE) {
+          rows = [];
+          setStatus('archive', '新训练启动中（正在拉起 72 路 Unity 实例，等待第 1 轮 PPO 更新…）');
+          $('alarms').innerHTML = alarmChip('启动中 · 等待首轮 metrics.jsonl 写入', 'warn');
+          $('kpis').innerHTML = `<div class="kpi"><div class="label">状态</div><div class="value">启动中</div><div class="sub">${runMeta.run || '新 run'} · 自动轮询中</div></div>`;
+          updateCharts();
+          return;
+        }
+        throw new Error('empty');
+      }
       rows = parsed;
       lastOk = Date.now();
       const r = rows[rows.length - 1];
