@@ -61,6 +61,8 @@ namespace OC2StateBridge
         }
 
         private static readonly ChefTask[] _tasks = new ChefTask[2] { new ChefTask(), new ChefTask() };
+        private static readonly int[] _activeLiftTid = new int[2] { 0, 0 };
+        private static readonly float[] _activeLiftOriginY = new float[2] { 0f, 0f };
         private static bool _active = false;
         private static float _maxDt = 1.0f;
         private static float _elapsed = 0f;
@@ -200,6 +202,18 @@ namespace OC2StateBridge
 
             GameObject pgo = (players != null && idx < players.Length) ? players[idx] : null;
             t.StartPos = pgo != null ? pgo.transform.position : Vector3.zero;
+            if (op == OP_INTERACT && StateExtractor.IsLiftId(tid))
+            {
+                if (_activeLiftTid[idx] != tid)
+                {
+                    _activeLiftTid[idx] = tid;
+                    _activeLiftOriginY[idx] = t.StartPos.y;
+                }
+            }
+            else
+            {
+                _activeLiftTid[idx] = 0;
+            }
             t.PrevPos = t.StartPos;
             t.StallRefPos = t.StartPos;
             t.PathReachedGoal = false;
@@ -520,8 +534,9 @@ namespace OC2StateBridge
                 toLift.y = 0f;
                 float dLift = toLift.magnitude;
                 float dyLift = Mathf.Abs(liftPos.y - pPos.y);
-                if (t.Elapsed >= 0.40f && Mathf.Abs(pPos.y - t.StartPos.y) >= 0.85f && dyLift <= 0.65f && vyLift < 0.25f)
+                if (t.Elapsed >= 0.08f && Mathf.Abs(pPos.y - _activeLiftOriginY[idx]) >= 0.85f && dyLift <= 0.65f && vyLift < 0.25f)
                 {
+                    _activeLiftTid[idx] = 0;
                     InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
                     t.Status = "done";
                     t.Phase = 3;
