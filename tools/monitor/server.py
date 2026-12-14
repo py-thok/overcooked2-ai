@@ -10,12 +10,14 @@ Bind is 127.0.0.1 only; reach it through an SSH tunnel:
     open http://127.0.0.1:8088/dashboard.html
 """
 import glob
+import gzip
 import http.server
 import json
 import os
 import re
 import sys
 import threading
+import time
 
 ROOT = os.path.expanduser("~/overcooked-agent")
 MON = os.path.join(ROOT, "monitor")
@@ -239,6 +241,24 @@ def parse_audits(path, max_audits=40):
     return audits[-max_audits:]
 
 
+_CACHE_LOCK = threading.Lock()
+_CACHE = {}  # key -> (ts, raw_bytes, gz_bytes, last_mod)
+_CACHE_TTL = 3.0
+
+
+def _get_cached(key, builder):
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry is not None and (now - entry[0]) < _CACHE_TTL:
+            return entry[1], entry[2], entry[3]
+    raw, last_mod = builder()
+    gz = gzip.compress(raw, compresslevel=4)
+    with _CACHE_LOCK:
+        _CACHE[key] = (time.monotonic(), raw, gz, last_mod)
+    return raw, gz, last_mod
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=MON, **kwargs)
@@ -246,14 +266,28 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):  # keep the console quiet
         pass
 
+    def _accepts_gzip(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+    def _send_bytes(self, raw, gz, content_type, last_mod=None):
+        use_gz = self._accepts_gzip() and gz is not None
+        body = gz if use_gz else raw
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        if last_mod is not None:
+            self.send_header("Last-Modified", self.date_time_string(last_mod))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json(self, payload):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        gz = gzip.compress(data, compresslevel=4) if len(data) > 512 else None
+        self._send_bytes(data, gz, "application/json; charset=utf-8")
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -267,26 +301,28 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(404, "no metrics.jsonl under runs/")
                 return
             try:
-                data = load_stitched_metrics(path_)
+                raw, gz, last_mod = _get_cached(
+                    "metrics",
+                    lambda: (load_stitched_metrics(path_), os.path.getmtime(path_)),
+                )
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(path_)))
-            self.end_headers()
-            self.wfile.write(data)
+            self._send_bytes(raw, gz, "application/json", last_mod=last_mod)
             return
         if path == "/scene_audit.json":
             mpath = newest_metrics()
             try:
-                log_name, audits = stitched_audits(mpath)
+                def _build_sa():
+                    log_name, audits = stitched_audits(mpath)
+                    payload = {"log": log_name, "audits": audits, "total_steps": read_total_steps(mpath)}
+                    return json.dumps(payload, ensure_ascii=False).encode("utf-8"), None
+
+                raw, gz, _ = _get_cached("scene_audit", _build_sa)
             except OSError as exc:
                 self.send_error(500, str(exc))
                 return
-            self._send_json({"log": log_name, "audits": audits, "total_steps": read_total_steps(mpath)})
+            self._send_bytes(raw, gz, "application/json; charset=utf-8")
             return
         super().do_GET()
 

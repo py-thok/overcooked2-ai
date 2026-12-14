@@ -390,7 +390,10 @@
     buildSceneChart('c-scene-samp', scenes, 'samp');
   }
 
+  let inFlightScenes = false;
   async function loadScenes() {
+    if (inFlightScenes) return;
+    inFlightScenes = true;
     try {
       const res = await fetch('scene_audit.json?t=' + Date.now(), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -403,6 +406,7 @@
       renderSceneTable();
       renderSceneCharts();
     } catch (e) { /* keep previous scene data */ }
+    finally { inFlightScenes = false; }
   }
 
   function setStatus(kind, text) {
@@ -410,7 +414,10 @@
     $('status-text').textContent = text;
   }
 
+  let inFlightMetrics = false;
   async function load() {
+    if (inFlightMetrics) return;
+    inFlightMetrics = true;
     try {
       const res = await fetch('metrics.jsonl?t=' + Date.now(), { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -433,20 +440,22 @@
       updateCharts();
     } catch (e) {
       setStatus('stale', `连接失败：${e.message}（保留上次数据，重试中）`);
+    } finally {
+      inFlightMetrics = false;
     }
   }
 
   function rebuild() { buildAll(); renderSceneCharts(); if (rows.length) { const r = rows[rows.length - 1]; kpis(r); alarms(r); updateCharts(); } }
 
-  $('refresh').addEventListener('click', load);
+  $('refresh').addEventListener('click', () => { load(); loadScenes(); });
   $('window').addEventListener('change', updateCharts);
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rebuild);
 
   buildAll();
   load();
   loadScenes();
-  setInterval(load, 5000);
-  setInterval(loadScenes, 10000);
+  setInterval(load, 8000);
+  setInterval(loadScenes, 15000);
 })();
 </script>
 </body>
