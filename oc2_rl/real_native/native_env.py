@@ -154,11 +154,17 @@ def _port_open(port: int, host: str = "127.0.0.1") -> bool:
 
 
 def _port_busy(port: int, host: str = "127.0.0.1") -> bool:
-    """True iff `port` is bound in the kernel (catches dead-accept-queue LISTEN zombies in <0.1ms!)."""
+    """True iff `port` has an active LISTEN socket in the kernel (catches dead-accept-queue zombies in <0.1ms!).
+
+    On Linux, `SO_REUSEADDR` allows rebinding transient 60s `TIME_WAIT` sockets after a clean restart or `rc=-11`
+    crash while STILL returning `EADDRINUSE` for any live/zombie `LISTEN` process on `(host, port)`.
+    """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((host, int(port)))
         return False
     except OSError:
@@ -397,15 +403,15 @@ class OC2NativeRealEnv:
             reason = "occupied/zombie" if busy else "boot-failure"
             print(f"[NativeEnv v4] Port {old_port} stuck ({reason}) -> rotating cleanly to port {new_port}", flush=True)
             self.port = new_port
-            if not busy:
-                self._port_pool.release(old_port)
+            # ALWAYS release `old_port` back out of `_in_use`: `acquire()` live-checks `_port_busy(p)` on every
+            # candidate, so real zombies remain skipped while transient TIME_WAIT ports recycle cleanly (zero leak!).
+            self._port_pool.release(old_port)
 
     def _spawn_process(self) -> None:
-        self.close(release_port=False)
-        if os.path.exists("/tmp/oc2_stop_all"):
-            raise RuntimeError("/tmp/oc2_stop_all detected — aborting spawn cleanly")
+        self.close(release_port=False, for_respawn=True)
+        if self._closing or os.path.exists("/tmp/oc2_stop_all"):
+            raise RuntimeError("Env closing or /tmp/oc2_stop_all detected — aborting spawn cleanly")
         self._rotate_port_if_stuck()
-        self._closing = False
         self._eps_since_spawn = 0
         self._spawn_time = time.time()
         is_linux = platform.system() == "Linux"
@@ -658,8 +664,7 @@ class OC2NativeRealEnv:
                     or "exited early" in err_s
                 ):
                     self._force_rotate_port = True
-                self.close(release_port=False)
-                self._closing = False
+                self.close(release_port=False, for_respawn=True)
                 time.sleep(0.35 * (attempt + 1))
             finally:
                 if acquired_sem:
@@ -889,8 +894,9 @@ class OC2NativeRealEnv:
         }
         return obs_pair, reward, terminated, truncated, info
 
-    def close(self, release_port: bool = True) -> None:
-        self._closing = True
+    def close(self, release_port: bool = True, for_respawn: bool = False) -> None:
+        if not for_respawn:
+            self._closing = True
         if self._cli is not None:
             try:
                 self._cli.quit()

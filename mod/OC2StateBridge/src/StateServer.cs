@@ -149,6 +149,13 @@ namespace OC2StateBridge
             try
             {
                 _listener = new TcpListener(IPAddress.Loopback, _port);
+                // On Linux, allow immediate rebinding of our own transient TIME_WAIT port after rc=-11 / RSS recycle
+                // (Linux STILL rejects binding a port actively held by a live/zombie LISTEN process with EADDRINUSE!).
+                int plat = (int)Environment.OSVersion.Platform;
+                if (plat == 4 || plat == 6 || plat == 128)
+                {
+                    _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                }
                 _listener.Start();
             }
             catch (Exception e)

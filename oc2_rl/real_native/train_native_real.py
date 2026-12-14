@@ -189,10 +189,12 @@ def compute_hierarchical_entropy(
     In flat PPO, `Q * H_dir` injects an artificial `+ln(8) ~= +2.08` nat gradient subsidy toward
     raising total RAW_MOVE probability Q on non-piloting steps.
 
-    When `is_piloting < 0.5`, replacing `Q * H_dir` with `Q.detach() * H_dir` eliminates the
-    spurious `+ln(8)` bias on Q while keeping all 8 RAW_MOVE directions legal and uniformly explored
-    whenever RAW_MOVE is used. When `is_piloting >= 0.5`, exact `H_flat` is preserved.
+    Replacing `Q * H_dir` with `Q.detach() * H_dir` eliminates the spurious `+ln(8)` bias on Q
+    in BOTH normal walking AND piloting states (preventing 8:1 entropy-subsidized terminal camping
+    on MovingPlatform2-5 where 1 exit action competes against 8 RAW_MOVE directions!), while keeping
+    all 8 RAW_MOVE directions legal and uniformly explored whenever driving/moving is chosen.
     """
+    _ = is_piloting  # kept in signature for caller compatibility
     raw_start = MAX_ENT * NUM_ENTITY_SKILLS + 1  # 289 (WAIT is 288)
     masked_logits = logits_f.masked_fill(~safe_am, -1e9)
     log_p = F.log_softmax(masked_logits, dim=-1)
@@ -222,8 +224,7 @@ def compute_hierarchical_entropy(
     h_dir = torch.where(has_raw2, h_dir, torch.zeros_like(h_dir))
 
     ent_hier = h_macro + q.detach() * h_dir
-    ent_for_bonus = torch.where(is_piloting > 0.5, ent_flat, ent_hier)
-    return ent_for_bonus, ent_flat
+    return ent_hier, ent_flat
 
 
 def build_ppo_optimizer(

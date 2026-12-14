@@ -508,6 +508,54 @@ namespace OC2StateBridge
             }
 
             Vector3 pPos = pgo.transform.position;
+            if (t.Op == OP_INTERACT && StateExtractor.IsLiftObject(t.TargetObj))
+            {
+                // Pure-physics automatic vertical elevator ride: walk onto the lift slab center and hold steady
+                // until carried to the other elevation (>=0.85m vertical travel) or _maxDt finishes cleanly.
+                Vector3 liftPos = StateExtractor.GetLiftSurfacePos(t.TargetObj);
+                t.TargetFallbackPos = liftPos;
+                Vector3 toLift = liftPos - pPos;
+                toLift.y = 0f;
+                float dLift = toLift.magnitude;
+                float dyLift = Mathf.Abs(liftPos.y - pPos.y);
+                if (t.Elapsed >= 0.40f && Mathf.Abs(pPos.y - t.StartPos.y) >= 0.85f && dyLift <= 0.65f)
+                {
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.Status = "done";
+                    t.Phase = 3;
+                    t.EarlyStopTrigger = true;
+                    return;
+                }
+                if (dLift <= 0.75f && dyLift <= 0.65f)
+                {
+                    // Standing safely on the elevator slab — hold position & wait for lift motion (never stall!)
+                    InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                    t.StallTimer = 0f;
+                    t.StallRefPos = pPos;
+                    return;
+                }
+                if (dyLift > 0.80f && dLift > 0.85f)
+                {
+                    // Elevator already departed to the other floor before we boarded -> abort cleanly!
+                    StopStalled(idx, t);
+                    return;
+                }
+                if (dLift <= 1.35f && dyLift <= 0.65f)
+                {
+                    Vector3 lDir = dLift > 1e-3f ? (toLift / dLift) : pgo.transform.forward;
+                    if (!IsSafeStepDirection(pPos, lDir, false))
+                    {
+                        StopStalled(idx, t);
+                        return;
+                    }
+                    InputInjector.ApplyWorldMove(idx, lDir.x * 0.65f, lDir.z * 0.65f, false, false, false);
+                    CheckStall(t, pPos, dt);
+                    return;
+                }
+                NavigateToward(idx, t, pgo, pc, liftPos, mate, dt, false, true);
+                return;
+            }
+
             Teleportal tpComp = t.TargetObj.GetComponent<Teleportal>();
             bool isPlayerPortal = (tpComp != null && t.TargetObj.GetComponent<TeleportalPlayerSender>() != null);
             bool isPortalTarget = (tpComp != null);
@@ -760,12 +808,34 @@ namespace OC2StateBridge
                         int clm, com;
                         StateExtractor.GetPhysicsMasks(out clm, out com);
                         Vector3 nearPt = new Vector3(pPos.x + dir.x * 0.45f, pPos.y, pPos.z + dir.z * 0.45f);
+                        Vector3 cPerp = new Vector3(-dir.z, 0f, dir.x);
+                        Vector3 nearL = new Vector3(nearPt.x + cPerp.x * 0.24f, pPos.y, nearPt.z + cPerp.z * 0.24f);
+                        Vector3 nearR = new Vector3(nearPt.x - cPerp.x * 0.24f, pPos.y, nearPt.z - cPerp.z * 0.24f);
+                        // Require genuine solid floor under `nearPt` AND both shoulders (never step onto an unguarded
+                        // moving-platform abyss edge just because an adjacent off-platform station collider is nearby!).
+                        float nearFy;
                         if (!StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
-                            !IsOpenChasmPoint(nearPt, pPos.y, clm, com))
+                            StateExtractor.TryGetFloorY(nearPt, pPos.y, clm, out nearFy) &&
+                            Mathf.Abs(nearFy - pPos.y) <= 0.65f &&
+                            !IsOpenChasmPoint(nearL, pPos.y, clm, com) &&
+                            !IsOpenChasmPoint(nearR, pPos.y, clm, com))
                         {
                             InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, false, false);
                             CheckStall(t, pPos, dt);
                             return;
+                        }
+                        // Active reverse brake if momentum is carrying us toward an open platform edge!
+                        Rigidbody cRb = pgo.GetComponent<Rigidbody>();
+                        if (cRb != null)
+                        {
+                            Vector3 cv = cRb.velocity; cv.y = 0f;
+                            if (cv.magnitude > 1.2f && Vector3.Dot(cv, dir) > 0.6f)
+                            {
+                                Vector3 cvDir = cv / cv.magnitude;
+                                InputInjector.ApplyWorldMove(idx, -cvDir.x, -cvDir.z, false, false, false);
+                                CheckStall(t, pPos, dt);
+                                return;
+                            }
                         }
                         // Fall through to NavigateToward (which enforces the exact same cliff guard if no detour exists!)
                     }
@@ -824,6 +894,15 @@ namespace OC2StateBridge
 
             float curY = baseY;
             float stepFy;
+            if (0.35f <= wallC)
+            {
+                Vector3 pt35 = new Vector3(pPos.x + dir.x * 0.35f, curY, pPos.z + dir.z * 0.35f);
+                if (IsOpenChasmPoint(pt35, curY, lm, om)) return false;
+            }
+            if (0.40f <= wallL && IsOpenChasmPoint(new Vector3(pL.x + dir.x * 0.40f, curY, pL.z + dir.z * 0.40f), curY, lm, om))
+                return false;
+            if (0.40f <= wallR && IsOpenChasmPoint(new Vector3(pR.x + dir.x * 0.40f, curY, pR.z + dir.z * 0.40f), curY, lm, om))
+                return false;
             if (0.50f <= wallC)
             {
                 Vector3 pt50 = new Vector3(pPos.x + dir.x * 0.50f, curY, pPos.z + dir.z * 0.50f);

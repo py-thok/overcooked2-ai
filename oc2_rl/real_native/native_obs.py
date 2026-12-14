@@ -526,7 +526,7 @@ class NativeObsBuilderV4:
           [36..39] : plated total ings, plates_1, plates_2 (>=2 ings), plates_3p (>=3 ings)
           [40..43] : dirty plates IN SINK (irreversible load), wash progress, reserved 0.0 (NO fire Noisy-TV!), deliveries
           [44..45] : multi-ingredient non-burnt pots (len>=2 on cooker/cooked), cooked/mixed ingredients inside clean plates
-          [46..47] : coarse 1.0m D4-invariant platform displacement / 30-deg rotation (up to 2 platforms)
+          [46..47] : reserved 0.0 (zero reversible platform-wiggle Noisy-TV!)
         """
         v = np.zeros(NATIVE_CURIOSITY_DIM, dtype=np.float32)
 
@@ -607,26 +607,32 @@ class NativeObsBuilderV4:
                 )
                 if not is_burnt:
                     on_cooker = self._is_item_on_cooker(it, cooker_xyz)
-                    is_done_cook = bool(it.get("is_cooked") or it.get("is_mixed"))
+                    is_cooked_done = bool(it.get("is_cooked"))
+                    is_mixed_done = bool(it.get("is_mixed"))
+                    is_done_any = is_cooked_done or is_mixed_done
                     # Preserve active_cook once cooking/mixing has actually started (>0.01s) so lifting or
-                    # pouring half-cooked contents into another pot NEVER flips cooking dims back to 0!
+                    # pouring half-cooked/mixed contents into an oven/pan NEVER flips cooking dims back to 0!
                     # Raw unstarted food (cp==0, mp==0) in an off-cooker dead pot still scores strictly 0 (B17).
                     has_started_cook = bool(cnts) and ((cp > 0.01) or (mp > 0.01))
-                    active_cook = on_cooker or is_done_cook or has_started_cook
-                    if active_cook and cnts:
-                        n_in_pots_active += len(cnts)
-                        if len(cnts) >= 2:
+                    active_cook = on_cooker or is_done_any or has_started_cook
+                    # Count flattened non-burnt ingredients so MixedCompositeAssembledNode poured into a FryingPan
+                    # keeps its true ingredient count (e.g. 2 for Egg+Flour) instead of collapsing to len(cnts)==1!
+                    clean_ut_items = [(ing, ic, im, ib) for (ing, ic, im, ib) in c_items if not ib]
+                    n_ing_ut = len(clean_ut_items) if clean_ut_items else len(cnts)
+                    if active_cook and n_ing_ut > 0:
+                        n_in_pots_active += n_ing_ut
+                        if n_ing_ut >= 2:
                             n_pots_multi += 1
-                        inc = 0.5 if is_done_cook else 0.25
-                        for ing, _, _, ib in c_items:
-                            if ib:
-                                continue
+                        # Distinguish actively cooking/mixing (+0.25) < mixed batter (+0.40) < truly baked/fried (+0.65)
+                        # so Mixer -> Oven (Cake) and Mixer -> FryingPan (Pancake) retain a clear novelty step!
+                        inc = 0.65 if is_cooked_done else (0.40 if is_mixed_done else 0.25)
+                        for ing, _, _, _ in clean_ut_items:
                             sl = self._slot_of(ing)
                             if sl >= 0:
                                 v[14 + sl] = min(v[14 + sl] + inc, 1.5)
-                    if is_done_cook and cnts:
-                        n_pots_cooked += 1
-                    if active_cook and cnts:
+                    if is_done_any and n_ing_ut > 0:
+                        n_pots_cooked += 1.0 if is_cooked_done else 0.5
+                    if active_cook and n_ing_ut > 0:
                         # Cap normalized cooking/mixing progress strictly at 1.0 (NEVER reward 100%->200% burning!)
                         cook_prog_sum += math.floor(min(max(cp, 0.0) / ct, 1.0) * 4.0) * 0.25
                         mix_prog_sum += math.floor(min(max(mp, 0.0) / mt, 1.0) * 4.0) * 0.25
@@ -682,18 +688,9 @@ class NativeObsBuilderV4:
         v[44] = min(n_pots_multi / 3.0, 2.0)
         v[45] = min(n_plated_cooked_ings / 4.0, 2.0)
 
-        # [46..47]: Coarse 1.0m D4-invariant platform displacement (zero reward for 0.16s jiggle!)
-        if platforms:
-            sorted_p = sorted(platforms, key=lambda p: int(p.get("id") or 0))
-            for pi, pl in enumerate(sorted_p[:2]):
-                pos = pl.get("pos") or [0.0, 0.0, 0.0]
-                ipos = pl.get("init_pos") or pos
-                dist = math.hypot(float(pos[0]) - float(ipos[0]), float(pos[2]) - float(ipos[2]))
-                q_dist = math.floor(dist / 1.0 + 0.5) * 1.0 / 4.0
-                rot_d = abs(float(pl.get("rot_y", 0.0) or 0.0) - float(pl.get("init_rot_y", 0.0) or 0.0))
-                rot_d = min(rot_d % 360.0, 360.0 - (rot_d % 360.0))
-                q_rot = math.floor(rot_d / 30.0 + 0.5) * 0.5
-                v[46 + pi] = _clip(q_dist + q_rot, 0.0, 3.0)
+        # [46..47]: Strictly 0.0 — reversible platform displacement is a Noisy-TV exploit (caused 79-94% terminal
+        # camping on MovingPlatform2-5!). Genuine downstream progress unlocked by docking platforms (new crates,
+        # chopping, cooking, plating) already drives RND x NGU cleanly without camping at the terminal!
         return v
 
     def _build_ego_grid(

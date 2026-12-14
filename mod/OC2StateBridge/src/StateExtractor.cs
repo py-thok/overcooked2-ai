@@ -74,6 +74,8 @@ namespace OC2StateBridge
             public bool AcceptsPlayer;
             public bool AcceptsItem;
             public bool IsDyn;
+            public bool IsLift;
+            public Collider LiftCol;
         }
         private struct CachedPlatformInfo
         {
@@ -90,6 +92,12 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4StationVel = new System.Collections.Generic.Dictionary<int, Vector2>(64);
         private static readonly System.Collections.Generic.HashSet<int> _v4StationDynNow = new System.Collections.Generic.HashSet<int>();
         private static float _v4MotionPrevTime = -1f;
+        // Pure-physics automatic vertical elevator registry (station-less ground-layer slabs connecting 2+ station floors)
+        private static readonly System.Collections.Generic.List<Collider> _v4LiftCandCols = new System.Collections.Generic.List<Collider>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMinY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, Collider> _v4LiftColById = new System.Collections.Generic.Dictionary<int, Collider>(8);
+        private static readonly System.Collections.Generic.HashSet<int> _v4LiftIds = new System.Collections.Generic.HashSet<int>();
         private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
         private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
         private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
@@ -1564,8 +1572,94 @@ namespace OC2StateBridge
             }
         }
 
+        public static bool IsLiftObject(GameObject go)
+        {
+            return go != null && _v4LiftIds.Contains(go.GetInstanceID());
+        }
+
+        public static Vector3 GetLiftSurfacePos(GameObject go)
+        {
+            if (go == null) return Vector3.zero;
+            Collider c;
+            if (_v4LiftColById.TryGetValue(go.GetInstanceID(), out c) && c != null)
+            {
+                Bounds b = c.bounds;
+                return new Vector3(b.center.x, b.max.y, b.center.z);
+            }
+            return go.transform.position;
+        }
+
+        private static bool HasStationsAtBothElevations(float minY, float maxY)
+        {
+            bool hasLow = false, hasHigh = false;
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.IsLift || st.Go == null || !st.Go.activeInHierarchy) continue;
+                float sy = st.Go.transform.position.y;
+                if (Mathf.Abs(sy - minY) <= 0.85f) hasLow = true;
+                if (Mathf.Abs(sy - maxY) <= 0.85f) hasHigh = true;
+                if (hasLow && hasHigh) return true;
+            }
+            return false;
+        }
+
+        private static void UpdateAutomaticLiftTracking()
+        {
+            for (int i = 0; i < _v4LiftCandCols.Count; i++)
+            {
+                Collider col = _v4LiftCandCols[i];
+                if (col == null || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
+                int id = col.gameObject.GetInstanceID();
+                Bounds b = col.bounds;
+                float topY = b.max.y;
+                float minY, maxY;
+                if (!_v4LiftMinY.TryGetValue(id, out minY)) { minY = topY; _v4LiftMinY[id] = topY; }
+                if (!_v4LiftMaxY.TryGetValue(id, out maxY)) { maxY = topY; _v4LiftMaxY[id] = topY; }
+                if (topY < minY) { minY = topY; _v4LiftMinY[id] = minY; }
+                if (topY > maxY) { maxY = topY; _v4LiftMaxY[id] = maxY; }
+
+                if (_v4LiftIds.Contains(id)) continue;
+                float spanY = maxY - minY;
+                if (spanY < 0.80f || spanY > 6.0f) continue;
+                if (!HasStationsAtBothElevations(minY, maxY)) continue;
+
+                // Deduplicate multi-collider lifts sharing the same shaft (within 2.6m XZ)
+                bool dup = false;
+                for (int k = 0; k < _v4Stations.Count; k++)
+                {
+                    if (_v4Stations[k].IsLift && _v4Stations[k].LiftCol != null)
+                    {
+                        Bounds ob = _v4Stations[k].LiftCol.bounds;
+                        float dx = b.center.x - ob.center.x;
+                        float dz = b.center.z - ob.center.z;
+                        if (dx * dx + dz * dz < 2.6f * 2.6f) { dup = true; break; }
+                    }
+                }
+                if (dup) continue;
+
+                _v4LiftIds.Add(id);
+                _v4LiftColById[id] = col;
+                CachedStationInfo li = new CachedStationInfo();
+                li.Go = col.gameObject;
+                li.Id = id;
+                li.Kind = "switch_portal";
+                li.Spawns = "";
+                li.CookerType = "";
+                li.AcceptsPlayer = true;
+                li.AcceptsItem = false;
+                li.IsDyn = true;
+                li.IsLift = true;
+                li.LiftCol = col;
+                _v4Stations.Add(li);
+                Vector3 lp = new Vector3(b.center.x, topY, b.center.z);
+                if (!_v4StationInitPos.ContainsKey(id)) _v4StationInitPos[id] = lp;
+            }
+        }
+
         private static void RefreshStationMotion(bool sceneChanged)
         {
+            UpdateAutomaticLiftTracking();
             float nowT = Time.time;
             float dt = (!sceneChanged && _v4MotionPrevTime >= 0f) ? (nowT - _v4MotionPrevTime) : 0f;
             if (sceneChanged)
@@ -1590,9 +1684,11 @@ namespace OC2StateBridge
             {
                 CachedStationInfo st = _v4Stations[i];
                 if (st.Go == null || !st.Go.activeInHierarchy) continue;
-                Vector3 pos = (st.Portal != null && st.Portal.m_teleportPoint != null)
-                    ? st.Portal.m_teleportPoint.position
-                    : st.Go.transform.position;
+                Vector3 pos = (st.IsLift && st.LiftCol != null)
+                    ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
+                    : ((st.Portal != null && st.Portal.m_teleportPoint != null)
+                        ? st.Portal.m_teleportPoint.position
+                        : st.Go.transform.position);
                 bool dynNow = st.IsDyn;
                 Vector3 ipos;
                 if (!dynNow && _v4StationInitPos.TryGetValue(st.Id, out ipos) && (pos - ipos).sqrMagnitude > 0.04f)
@@ -1755,6 +1851,12 @@ namespace OC2StateBridge
                         canInt = hasExit && (st.AcceptsPlayer || (held != null && st.AcceptsItem));
                         if (hasExit && held != null && _chefCanThrow[pi] && st.AcceptsItem) canThr = true;
                     }
+                    else if (st.IsLift && st.LiftCol != null)
+                    {
+                        // Pure physical automatic vertical elevator: chef can board (empty-handed OR carrying anything)
+                        // whenever the elevator slab is currently docked on their reachable floor!
+                        canInt = true;
+                    }
                     else if (st.Kind == "switch_portal")
                     {
                         if (held == null)
@@ -1851,14 +1953,16 @@ namespace OC2StateBridge
                 }
                 catch { }
 
-                // v4.6 physical reachability gate (dynamic rafts / baskets / stairs / floor-snapped portals)
+                // v4.6 physical reachability gate (dynamic rafts / baskets / stairs / floor-snapped portals / lifts)
                 if (canInt || canWrk)
                 {
-                    Vector3 tp = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
-                    bool isPt = (st.Portal != null);
-                    // Portal stations must sit on the chef's directly-walkable floor (never expose far-side exit portals);
+                    Vector3 tp = (st.IsLift && st.LiftCol != null)
+                        ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
+                        : ((st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position);
+                    bool isPt = (st.Portal != null || st.IsLift);
+                    // Portal & elevator stations must sit on the chef's directly-walkable floor (never expose far-side exits);
                     // non-portal functional stations may be reached via stairs OR portal hops!
-                    if (!IsReachableFor(pi, tp, isPt, isPt ? -0.45f : -0.55f, isPt ? 1.45f : 0.82f))
+                    if (!IsReachableFor(pi, tp, isPt, isPt ? -0.55f : -0.55f, (st.Portal != null) ? 1.45f : 0.82f))
                     {
                         canInt = false;
                         canWrk = false;
@@ -1986,6 +2090,11 @@ namespace OC2StateBridge
                 _v4StationDynNow.Clear();
                 _v4MotionPrevTime = -1f;
                 _v4Platforms.Clear();
+                _v4LiftCandCols.Clear();
+                _v4LiftMinY.Clear();
+                _v4LiftMaxY.Clear();
+                _v4LiftColById.Clear();
+                _v4LiftIds.Clear();
             }
 
             System.Collections.Generic.HashSet<int> dryingIds = new System.Collections.Generic.HashSet<int>();
@@ -2251,6 +2360,52 @@ namespace OC2StateBridge
                 }
                 catch { }
             }
+
+            // Scan ground-layer slab colliders once per scene to detect station-less vertical elevators (e.g. s_city_h3)
+            if (_v4LiftCandCols.Count == 0)
+            {
+                try
+                {
+                    int glm, gom;
+                    GetPhysicsMasks(out glm, out gom);
+                    Collider[] allCols = UnityEngine.Object.FindObjectsOfType<Collider>();
+                    for (int i = 0; i < allCols.Length; i++)
+                    {
+                        Collider col = allCols[i];
+                        if (col == null || col.isTrigger || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
+                        if (((1 << col.gameObject.layer) & glm) == 0) continue;
+                        if (col.GetComponentInParent<PilotMovement>() != null) continue;
+                        if (col.GetComponent<AttachStation>() != null || col.GetComponentInChildren<AttachStation>() != null) continue;
+                        Bounds b = col.bounds;
+                        if (b.size.x < 1.0f || b.size.x > 8.5f || b.size.z < 1.0f || b.size.z > 8.5f || b.size.y > 3.5f) continue;
+                        int cid = col.gameObject.GetInstanceID();
+                        if (_v4LiftMinY.ContainsKey(cid)) continue;
+                        _v4LiftCandCols.Add(col);
+                        _v4LiftMinY[cid] = b.max.y;
+                        _v4LiftMaxY[cid] = b.max.y;
+                    }
+                }
+                catch { }
+            }
+            // Re-attach any already-confirmed vertical elevators into `_v4Stations` across 2s cache rebuilds
+            foreach (var kv in _v4LiftColById)
+            {
+                Collider lcol = kv.Value;
+                if (lcol == null || lcol.gameObject == null || !lcol.gameObject.activeInHierarchy) continue;
+                if (!addedIds.Add(kv.Key)) continue;
+                CachedStationInfo li = new CachedStationInfo();
+                li.Go = lcol.gameObject;
+                li.Id = kv.Key;
+                li.Kind = "switch_portal";
+                li.Spawns = "";
+                li.CookerType = "";
+                li.AcceptsPlayer = true;
+                li.AcceptsItem = false;
+                li.IsDyn = true;
+                li.IsLift = true;
+                li.LiftCol = lcol;
+                _v4Stations.Add(li);
+            }
         }
 
         private static void WritePlatformsV4(JsonWriter w)
@@ -2313,9 +2468,11 @@ namespace OC2StateBridge
                 if (st.Go == null || !st.Go.activeInHierarchy) continue;
                 _objById[st.Id] = st.Go;
 
-                Vector3 pos = st.Portal != null && st.Portal.m_teleportPoint != null
-                    ? st.Portal.m_teleportPoint.position
-                    : st.Go.transform.position;
+                Vector3 pos = (st.IsLift && st.LiftCol != null)
+                    ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
+                    : (st.Portal != null && st.Portal.m_teleportPoint != null
+                        ? st.Portal.m_teleportPoint.position
+                        : st.Go.transform.position);
 
                 bool hasItem = (st.AttachStation != null && st.AttachStation.HasItem());
                 bool stOnFire = _onFireIds.Contains(st.Id);
@@ -2371,6 +2528,18 @@ namespace OC2StateBridge
                             ? etp.m_teleportPoint.position
                             : st.Portal.m_exitPortal.transform.position;
                         w.Key("exit_pos"); WriteVec3(w, epos);
+                    }
+                }
+                else if (st.IsLift && st.LiftCol != null)
+                {
+                    w.Key("is_portal"); w.Value(true);
+                    w.Key("accepts_player"); w.Value(true);
+                    w.Key("accepts_item"); w.Value(false);
+                    float lmin, lmax;
+                    if (_v4LiftMinY.TryGetValue(st.Id, out lmin) && _v4LiftMaxY.TryGetValue(st.Id, out lmax))
+                    {
+                        float otherY = (Mathf.Abs(pos.y - lmin) < Mathf.Abs(pos.y - lmax)) ? lmax : lmin;
+                        w.Key("exit_pos"); WriteVec3(w, new Vector3(pos.x, otherY, pos.z));
                     }
                 }
                 else if (st.TerminalComp != null)

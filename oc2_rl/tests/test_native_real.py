@@ -499,7 +499,7 @@ def test_v41_platform_observability_and_d4_invariance():
     o0 = b.build_pair(st0, sym_id=0)[0]
     o1 = b.build_pair(st1, sym_id=0)[0]
     assert o0.curiosity_state[46] == 0.0
-    assert o1.curiosity_state[46] > 0.5, "Platform displacement must trigger curiosity[46]!"
+    assert o1.curiosity_state[46] == 0.0, "Reversible platform displacement must NOT trigger curiosity Noisy-TV!"
 
     # Must be strictly D4-invariant across all 8 symmetries!
     for sym in range(8):
@@ -1493,8 +1493,8 @@ def test_dynamic_port_pool_skips_bound_zombie_port():
 
 
 def test_hierarchical_entropy_removes_raw_move_bias():
-    """Chain-rule hierarchical entropy must eliminate the +ln(8) flat-softmax subsidy on non-piloting RAW_MOVE
-    while preserving directional exploration within RAW_MOVE and full flat entropy when piloting."""
+    """Chain-rule hierarchical entropy must eliminate the +ln(8) flat-softmax subsidy on RAW_MOVE
+    in BOTH normal walking and piloting states while preserving directional exploration within RAW_MOVE."""
     import math
     from oc2_rl.real_native.train_native_real import compute_hierarchical_entropy
     from oc2_rl.real_native.native_obs import MAX_ACTIONS, MAX_ENT, NUM_ENTITY_SKILLS
@@ -1503,14 +1503,18 @@ def test_hierarchical_entropy_removes_raw_move_bias():
     B = 4
     am = torch.zeros((B, MAX_ACTIONS), dtype=torch.bool)
     # 7 legal entity skills + WAIT (288) + all 8 RAW_MOVE (289..296)
-    am[:, [0, 3, 6, 9, 12, 15, 18, raw_start - 1]] = True
+    am[0, [0, 3, 6, 9, 12, 15, 18, raw_start - 1]] = True
     am[0, raw_start:] = True          # non-piloting, all 8 RAW_MOVE legal
-    am[1, raw_start:] = True          # piloting, all 8 RAW_MOVE legal
+    # Piloting: ONLY 1 exit terminal + WAIT (288) + all 8 RAW_MOVE (289..296)
+    am[1, [0, raw_start - 1]] = True
+    am[1, raw_start:] = True
+    am[2, [0, 3, 6, 9, 12, 15, 18, raw_start - 1]] = True
     am[2, raw_start] = True           # non-piloting, only 1 RAW_MOVE legal -> exact match with H_flat
+    am[3, [0, 3, 6, 9, 12, 15, 18, raw_start - 1]] = True
     # row 3: non-piloting, 0 RAW_MOVE legal -> exact match with H_flat, zero NaN
 
-    # At macro-uniform equilibrium (each non-raw action has p=1/9, total Q=1/9, each of 8 raw dirs has q_d=1/72),
-    # raw_logits = -ln(8) relative to 0.0 -> gradient of H_hier wrt uniform shift of all 8 RAW_MOVE logits MUST be 0!
+    # At macro-uniform equilibrium (raw_logits = -ln(8) relative to 0.0), gradient of H_hier wrt uniform shift
+    # of all 8 RAW_MOVE logits MUST be 0 for BOTH normal walking AND piloting (eliminating 8:1 terminal camping!).
     base = torch.zeros((B, MAX_ACTIONS), dtype=torch.float32)
     base[0, raw_start:] = -math.log(8.0)
     base[1, raw_start:] = -math.log(8.0)
@@ -1521,24 +1525,23 @@ def test_hierarchical_entropy_removes_raw_move_bias():
 
     ent_bonus, ent_flat = compute_hierarchical_entropy(logits, am, is_pil)
     assert torch.isfinite(ent_bonus).all() and torch.isfinite(ent_flat).all()
-    # Piloting, 1-raw, and 0-raw rows must match H_flat exactly
-    assert torch.allclose(ent_bonus[1], ent_flat[1], atol=1e-6)
+    # 1-raw and 0-raw rows must match H_flat exactly
     assert torch.allclose(ent_bonus[2], ent_flat[2], atol=1e-6)
     assert torch.allclose(ent_bonus[3], ent_flat[3], atol=1e-6)
 
     # Non-piloting row 0: ZERO gradient on uniform shift of RAW_MOVE logits at Q = 1/(K_ent+2)!
     ent_bonus[0].backward(retain_graph=True)
     assert abs(float(shift.grad[0].item())) < 1e-5, f"Non-piloting H_hier still biased Q: grad={shift.grad[0].item()}"
-    # Piloting row 1: keeps full flat +ln(8) gradient!
+    # Piloting row 1: ZERO 8:1 terminal-camping subsidy at macro-uniform (1/3 exit, 1/3 WAIT, 1/3 drive)!
     shift.grad.zero_()
     ent_bonus[1].backward()
-    assert float(shift.grad[1].item()) > 0.15, f"Piloting row lost flat entropy gradient: grad={shift.grad[1].item()}"
+    assert abs(float(shift.grad[1].item())) < 1e-5, f"Piloting H_hier still biased toward camping: grad={shift.grad[1].item()}"
 
-    # Non-piloting directional exploration gradient MUST still push an uneven RAW_MOVE direction back toward uniform!
+    # Directional exploration gradient MUST still push an uneven RAW_MOVE direction back toward uniform (even while piloting)!
     lg2 = torch.zeros((1, MAX_ACTIONS), dtype=torch.float32, requires_grad=True)
-    am2 = am[0:1]
+    am2 = am[1:2]
     lg2_in = lg2 + torch.tensor([[0.0] * raw_start + [2.0] + [0.0] * 7], dtype=torch.float32)
-    eb2, _ = compute_hierarchical_entropy(lg2_in, am2, torch.tensor([0.0]))
+    eb2, _ = compute_hierarchical_entropy(lg2_in, am2, torch.tensor([1.0]))
     eb2.sum().backward()
     g_dom = float(lg2.grad[0, raw_start].item())
     g_other = float(lg2.grad[0, raw_start + 1].item())
@@ -1599,6 +1602,85 @@ def test_dynamic_carrier_is_dyn_and_velocity_d4_equivariant():
         assert abs(float(obs.entities[idx_dyn_c, 21]) - evz / 5.0) < 1e-5
         assert abs(float(obs.entities[idx_item, 20]) - evx / 5.0) < 1e-5
         assert abs(float(obs.entities[idx_item, 21]) - evz / 5.0) < 1e-5
+
+
+def test_port_pool_never_leaks_and_respawn_close_preserves_closing_flag():
+    """Port rotation must ALWAYS release the previous port back out of _in_use (relying on live _port_busy),
+    and internal respawn close(for_respawn=True) must never permanently brick an env with _closing=True."""
+    import socket
+    from oc2_rl.real_native.native_env import DynamicPortPool, OC2NativeRealEnv
+
+    # Allocate a tiny 3-port pool and rotate 20 times while port+0 is transiently busy -> NEVER exhausts!
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    base = probe.getsockname()[1]
+    probe.close()
+
+    pool = DynamicPortPool(port_min=base, port_max=base + 3)
+    env = OC2NativeRealEnv(game_dir=".", port=base, port_pool=pool, scenes=["s_sushi_1_1"])
+    for _ in range(15):
+        env._force_rotate_port = True
+        env._rotate_port_if_stuck()
+    assert len(pool._in_use) == 1 and env.port in pool._in_use
+
+    # Internal respawn close MUST NOT set _closing=True!
+    env.close(release_port=False, for_respawn=True)
+    assert env._closing is False
+    # External close MUST set _closing=True!
+    env.close(release_port=True)
+    assert env._closing is True
+
+
+def test_mixer_to_oven_and_pan_curiosity_milestones_distinct():
+    """Mixed batter must be distinguishable from truly baked/fried food in curiosity_state,
+    and pouring MixedCompositeAssembledNode into a FryingPan must preserve flattened ingredient count."""
+    li = {
+        "scene": "s_balloon_6_4",
+        "recipes": [
+            {"name": "Cake_Plain", "ingredients": ["Flour", "Egg", "Honeycomb"]},
+            {"name": "Pancake_Plain", "ingredients": ["Flour", "Egg"]},
+        ],
+    }
+    b = NativeObsBuilderV4(li)
+    def _mk(items):
+        return {
+            "round": {"score": 0, "deliveries": 0, "time_remaining": 160.0},
+            "players": [
+                {"pos": [5.0, 0.0, 5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+                {"pos": [8.0, 0.0, 5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            ],
+            "stations": [], "items": items, "orders": [], "fires": [], "sinks": [], "platforms": [],
+        }
+
+    # 1. Mixed batter in Mixer vs truly Baked in Oven -> MUST strictly increase curiosity[35] & [14..21]!
+    st_mixed = _mk([{
+        "id": 10, "kind": "utensil", "name": "utensil_mixer_01", "pos": [6.0, 0.6, 5.0],
+        "on_cooker": True, "mix_time": 12.0, "mix_progress": 12.2, "is_mixed": True,
+        "cook_time": 10.0, "cook_progress": 0.0, "is_cooked": False,
+        "contents": [{"kind": "ingredient", "name": "Egg"}, {"kind": "ingredient", "name": "Flour"}, {"kind": "ingredient", "name": "Honeycomb"}],
+    }])
+    st_baked = _mk([{
+        "id": 10, "kind": "utensil", "name": "utensil_mixer_01", "pos": [6.0, 0.6, 5.0],
+        "on_cooker": True, "mix_time": 12.0, "mix_progress": 12.2, "is_mixed": True,
+        "cook_time": 10.0, "cook_progress": 10.2, "is_cooked": True,
+        "contents": [{"kind": "ingredient", "name": "Egg"}, {"kind": "ingredient", "name": "Flour"}, {"kind": "ingredient", "name": "Honeycomb"}],
+    }])
+    z_mix = b.build_pair(st_mixed, sym_id=0)[0].curiosity_state
+    z_bak = b.build_pair(st_baked, sym_id=0)[0].curiosity_state
+    assert z_bak[35] > z_mix[35], f"Baked must exceed mixed-only in v[35]: {z_bak[35]} vs {z_mix[35]}"
+    assert z_bak[14:22].sum() > z_mix[14:22].sum(), "Baked must exceed mixed-only in per-slot v[14..21]!"
+
+    # 2. Pouring MixedCompositeAssembledNode(Egg, Flour) into FryingPan must preserve n_ing=2 (v[32] & v[44])!
+    st_pan = _mk([{
+        "id": 20, "kind": "utensil", "name": "utensil_frying_pan_01", "pos": [6.0, 0.6, 5.0],
+        "on_cooker": True, "cook_time": 12.0, "cook_progress": 3.5, "is_cooked": False,
+        "contents": [{"kind": "MixedCompositeAssembledNode", "cooking_step": "Mixer", "progress": "Mixed",
+                      "children": [{"kind": "ingredient", "name": "Egg"}, {"kind": "ingredient", "name": "Flour"}]}],
+    }])
+    z_pan = b.build_pair(st_pan, sym_id=0)[0].curiosity_state
+    assert abs(float(z_pan[32]) - 2.0 / 6.0) < 1e-5, f"Flattened n_ing collapsed: v[32]={z_pan[32]}"
+    assert z_pan[44] > 0.0, "2-ingredient mixed batter in pan must count as multi-ingredient pot!"
+
 
 
 
