@@ -439,6 +439,17 @@ class OC2NativeRealEnv:
                 preload_libs.append(cpucap_so)
                 env["OC2_FAKE_NPROCS"] = str(self.fake_nprocs)
                 env["GC_NPROCS"] = "1"
+                # Native pre-BepInEx watchdog: self-terminates via _exit() if parent dies or early boot hangs
+                # before Plugin.Awake() starts the C# watchdog (prevents immortal 100%-CPU Seccomp zombies!).
+                ready_flag = os.path.join(run_dir, "bridge_ready.flag")
+                try:
+                    if os.path.exists(ready_flag):
+                        os.unlink(ready_flag)
+                except OSError:
+                    pass
+                env["OC2_PARENT_PID"] = str(os.getpid())
+                env["OC2_BOOT_TIMEOUT_SEC"] = "75"
+                env["OC2_READY_FILE"] = ready_flag
             env["LD_PRELOAD"] = ":".join(preload_libs)
             env["GC_DONT_GC"] = "1"
             cmd = [exe, "-batchmode", "-nographics", "-logFile", "/dev/null"]
@@ -544,17 +555,18 @@ class OC2NativeRealEnv:
 
         if same_scene:
             self._cli.reset_level()
-            time.sleep(0.85)
+            time.sleep(0.45)
         else:
             self._cli.load_level(scene)
-            time.sleep(1.00)
+            time.sleep(0.55)
 
         t0 = time.time()
         last_retry = t0
         saw_reload = not same_scene
+        loading_since: Optional[float] = None
         last_dbg = ""
         while time.time() - t0 < eff_timeout:
-            time.sleep(0.30)
+            time.sleep(0.15)
             if self._proc is not None and self._proc.poll() is not None:
                 raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
             try:
@@ -606,6 +618,15 @@ class OC2NativeRealEnv:
                 f"cur={cur_sc} active={round_active} flow={st_stat.get('flow_in_round')} "
                 f"mp={st_stat.get('main_paused')} pl={n_pl} u={n_users} t_el={t_el:.2f} sc={score:.0f} saw={saw_reload}"
             )
+            # Fail fast if a warm scene transition hangs on the Unity `Loading` screen >10.5s (normal load is 1.5-4.0s).
+            if not from_cold_boot:
+                if cur_sc == "Loading":
+                    if loading_since is None:
+                        loading_since = time.time()
+                    elif (time.time() - loading_since) > 10.5:
+                        raise RuntimeError(f"Hung on Loading screen >10.5s while loading {scene} on port {self.port} ({last_dbg})")
+                else:
+                    loading_since = None
             # Fail fast if scene loaded into broken unengaged state (pl>=4, flow=False, active=False) after 18s
             if cur_sc == scene and not round_active and not st_stat.get("flow_in_round") and n_pl >= 4 and (time.time() - t0) > 18.0:
                 raise RuntimeError(f"Broken unengaged load of {scene} on port {self.port} ({last_dbg})")
@@ -662,6 +683,7 @@ class OC2NativeRealEnv:
                     or "PING failed" in err_s
                     or "EOF from bridge" in err_s
                     or "exited early" in err_s
+                    or "Hung on Loading" in err_s
                 ):
                     self._force_rotate_port = True
                 self.close(release_port=False, for_respawn=True)

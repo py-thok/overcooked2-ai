@@ -265,10 +265,13 @@ def _async_shard_main(
 
         # Paced cold boot (env.reset itself acquires global cross-shard boot_sem whenever spawning!)
         time.sleep(0.08 * (shard_idx % 8) + 0.08 * loc_i)
+        episodes_per_scene = max(1, int(env_kwargs.get("episodes_per_scene", 1)))
+        cur_assigned_scene = str(init_scenes[loc_i])
+        eps_on_scene = 1
         obs_pair = None
         while not stop_evt.is_set():
             try:
-                obs_pair = env.reset(scene=init_scenes[loc_i])
+                obs_pair = env.reset(scene=cur_assigned_scene)
                 break
             except Exception as e:
                 print(f"[AsyncShard {shard_idx} env={g_i}] initial boot retry after error: {e}", flush=True)
@@ -383,9 +386,18 @@ def _async_shard_main(
                         ep_records.append((ep_scene, ep_sc, ep_del, int(env._step_count)))
                     if stop_evt.is_set():
                         return
+                    with scene_lock:
+                        still_valid = cur_assigned_scene in cur_scenes
+                    if (not is_err) and still_valid and eps_on_scene < episodes_per_scene:
+                        next_scene = cur_assigned_scene
+                        eps_on_scene += 1
+                    else:
+                        next_scene = _sample_scene(rng)
+                        cur_assigned_scene = next_scene
+                        eps_on_scene = 1
                     while not stop_evt.is_set():
                         try:
-                            obs_pair = env.reset(scene=_sample_scene(rng))
+                            obs_pair = env.reset(scene=next_scene)
                             break
                         except Exception as e:
                             print(f"[AsyncShard {shard_idx} env={g_i}] reset failed (retrying): {e}", flush=True)
@@ -498,6 +510,7 @@ class AsyncNativeV4Pool:
         fake_nprocs: int = 2,
         num_proc_shards: int = 0,
         max_batch_wait_ms: float = 1.5,
+        episodes_per_scene: int = 2,
         seed: int = 42,
     ):
         self.num_envs = int(num_envs)
@@ -590,6 +603,7 @@ class AsyncNativeV4Pool:
                 "d4_augment": bool(d4_augment),
                 "max_rss_mb": float(max_rss_mb),
                 "fake_nprocs": int(fake_nprocs),
+                "episodes_per_scene": max(1, int(episodes_per_scene)),
                 "seed": int(seed),
             }
             p = ctx.Process(

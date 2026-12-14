@@ -1025,6 +1025,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
         fake_nprocs=int(e_cfg.get("fake_nprocs", 2)),
         num_proc_shards=int(e_cfg.get("num_proc_shards", 0)),
         max_batch_wait_ms=float(e_cfg.get("max_batch_wait_ms", 1.5)),
+        episodes_per_scene=int(e_cfg.get("episodes_per_scene", 2)),
         seed=seed,
     )
     if plr is not None:

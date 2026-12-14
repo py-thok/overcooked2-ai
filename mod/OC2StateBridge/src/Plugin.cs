@@ -81,6 +81,17 @@ namespace OC2StateBridge
             _server = new StateServer(port, Logger);
             _server.Start();
 
+            // Signal native LD_PRELOAD boot watchdog (liboc2_cpucap.so) that BepInEx & C# watchdog are live!
+            try
+            {
+                string readyFile = Environment.GetEnvironmentVariable("OC2_READY_FILE");
+                if (!string.IsNullOrEmpty(readyFile))
+                {
+                    System.IO.File.WriteAllText(readyFile, port.ToString());
+                }
+            }
+            catch { }
+
             // Dedicated background heartbeat watchdog: survives Unity main-thread deadlocks
             // and prevents immortal zombies under Seccomp: 2 where kill() is blocked!
             _watchdogRunning = true;

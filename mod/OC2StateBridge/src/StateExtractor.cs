@@ -114,7 +114,38 @@ namespace OC2StateBridge
         private static int _cachedObstacleMask = ~0;
         private static int _cachedThrowObstacleMask = ~0;
         private static int _cachedHazardMask = 0;
+        private static readonly System.Collections.Generic.List<Collider> _hazardCols =
+            new System.Collections.Generic.List<Collider>(16);
+        private static readonly System.Collections.Generic.List<Bounds> _hazardBounds =
+            new System.Collections.Generic.List<Bounds>(16);
+        private static int _hazardBoundsFrame = -1;
         private static string _cachedMaskScene = "";
+
+        private struct CachedItemComps
+        {
+            public string CleanName;
+            public string Kind;
+            public string OrderNodeName;
+            public bool IsPrep;
+            public bool IsCookPrep;
+            public bool HasContents;
+            public ServerThrowableItem ThrowableItem;
+            public Plate Plate;
+            public ServerPlate ServerPlate;
+            public CleanPlateStack CleanStack;
+            public DirtyPlateStack DirtyStack;
+            public ServerStack ServerStack;
+            public ServerCookingHandler CookHandler;
+            public ServerMixingHandler MixHandler;
+            public ServerFlammable Flammable;
+            public ClientPlateStackBase PlateStackBase;
+            public ClientWorkableItem ClientWorkable;
+            public ServerWorkableItem ServerWorkable;
+            public WorkableItem WorkableItem;
+            public IHandleCatch Catcher;
+        }
+        private static readonly System.Collections.Generic.Dictionary<int, CachedItemComps> _itemCompCache =
+            new System.Collections.Generic.Dictionary<int, CachedItemComps>(128);
         // Lowest walkable reference height of the current scene (min station y), refreshed with the station cache.
         // Used to detect chefs that fell into a chasm / are waiting for respawn far below the kitchen floor.
         private static float _sceneMinFloorY = float.NaN;
@@ -791,6 +822,10 @@ namespace OC2StateBridge
             _liveFires.Clear();
             _colRoleCache.Clear();
             _colTravCache.Clear();
+            _itemCompCache.Clear();
+            _hazardCols.Clear();
+            _hazardBounds.Clear();
+            _hazardBoundsFrame = -1;
             _cachedHazardMask = 0;
             _sceneMinFloorY = float.NaN;
         }
@@ -995,6 +1030,7 @@ namespace OC2StateBridge
             if (sceneChanged)
             {
                 _cachedScene = curScene;
+                _itemCompCache.Clear();
             }
 
             _seq++;
@@ -1074,6 +1110,122 @@ namespace OC2StateBridge
             return res;
         }
 
+        private static void ScanHazardColliders()
+        {
+            _cachedHazardMask = 0;
+            _hazardCols.Clear();
+            _hazardBounds.Clear();
+            _hazardBoundsFrame = -1;
+            try
+            {
+                RespawnCollider[] rcs = UnityEngine.Object.FindObjectsOfType<RespawnCollider>();
+                for (int i = 0; i < rcs.Length; i++)
+                {
+                    if (rcs[i] == null) continue;
+                    _cachedHazardMask |= (1 << rcs[i].gameObject.layer);
+                    Collider[] cols = rcs[i].GetComponentsInChildren<Collider>(true);
+                    if (cols != null)
+                    {
+                        for (int j = 0; j < cols.Length; j++)
+                        {
+                            if (cols[j] != null)
+                            {
+                                _hazardCols.Add(cols[j]);
+                                _cachedHazardMask |= (1 << cols[j].gameObject.layer);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RefreshHazardBoundsIfNeeded()
+        {
+            int fc = Time.frameCount;
+            if (_hazardBoundsFrame == fc) return;
+            _hazardBoundsFrame = fc;
+            _hazardBounds.Clear();
+            for (int i = 0; i < _hazardCols.Count; i++)
+            {
+                Collider c = _hazardCols[i];
+                if (c != null && c.enabled && c.gameObject.activeInHierarchy)
+                {
+                    _hazardBounds.Add(c.bounds);
+                }
+            }
+        }
+
+        private static bool HasHazardTriggerAt(Vector3 center, float radius)
+        {
+            if (_cachedHazardMask == 0) return false;
+            if (_hazardCols.Count > 0)
+            {
+                RefreshHazardBoundsIfNeeded();
+                bool anyAabb = false;
+                for (int i = 0; i < _hazardBounds.Count; i++)
+                {
+                    Bounds b = _hazardBounds[i];
+                    Vector3 bmin = b.min;
+                    Vector3 bmax = b.max;
+                    if (center.x >= bmin.x - radius && center.x <= bmax.x + radius
+                        && center.y >= bmin.y - radius && center.y <= bmax.y + radius
+                        && center.z >= bmin.z - radius && center.z <= bmax.z + radius)
+                    {
+                        anyAabb = true;
+                        break;
+                    }
+                }
+                if (!anyAabb) return false;
+            }
+            int nTrig = Physics.OverlapSphereNonAlloc(center, radius, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
+            for (int i = 0; i < nTrig; i++)
+            {
+                Collider hc = _overlapCols[i];
+                if (hc == null) continue;
+                Travelator dummy;
+                if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
+            }
+            return false;
+        }
+
+        private static CachedItemComps GetCachedItemComps(GameObject go)
+        {
+            int iid = go.GetInstanceID();
+            CachedItemComps ci;
+            if (_itemCompCache.TryGetValue(iid, out ci)) return ci;
+            ci = new CachedItemComps();
+            ci.CleanName = CleanName(go.name);
+            ci.Plate = go.GetComponent<Plate>();
+            ci.ServerPlate = go.GetComponent<ServerPlate>();
+            ci.CleanStack = go.GetComponent<CleanPlateStack>();
+            ci.DirtyStack = go.GetComponent<DirtyPlateStack>();
+            ci.ServerStack = go.GetComponent<ServerStack>();
+            ci.IsPrep = go.GetComponent<PreparationContainer>() != null;
+            ci.IsCookPrep = go.GetComponent<CookablePreparationContainer>() != null;
+            bool hasCookCont = go.GetComponent<CookableContainer>() != null;
+            bool hasMixCont = go.GetComponent<MixableContainer>() != null;
+            ci.HasContents = (ci.Plate != null || hasCookCont || hasMixCont || ci.IsPrep);
+            if (ci.DirtyStack != null) ci.Kind = "dirty_plate_stack";
+            else if (ci.CleanStack != null) ci.Kind = "clean_plate_stack";
+            else if (ci.Plate != null) ci.Kind = "plate";
+            else if (hasCookCont || hasMixCont) ci.Kind = "utensil";
+            else if (go.GetComponent<CarryableItem>() != null) ci.Kind = "carryable";
+            else ci.Kind = "object";
+            ci.OrderNodeName = GetOrderNodeName(go);
+            ci.ThrowableItem = go.GetComponent<ServerThrowableItem>();
+            ci.CookHandler = go.GetComponent<ServerCookingHandler>();
+            ci.MixHandler = go.GetComponent<ServerMixingHandler>();
+            ci.Flammable = go.GetComponent<ServerFlammable>();
+            ci.PlateStackBase = go.GetComponent<ClientPlateStackBase>();
+            ci.ClientWorkable = go.GetComponent<ClientWorkableItem>();
+            ci.ServerWorkable = go.GetComponent<ServerWorkableItem>();
+            ci.WorkableItem = go.GetComponent<WorkableItem>();
+            try { ci.Catcher = go.RequestInterface<IHandleCatch>(); } catch { ci.Catcher = null; }
+            _itemCompCache[iid] = ci;
+            return ci;
+        }
+
         private static void EnsurePhysicsMasks(string curScene)
         {
             if (curScene == _cachedMaskScene) return;
@@ -1083,16 +1235,7 @@ namespace OC2StateBridge
             _cachedLandscapeMask = ~0;
             _cachedObstacleMask = ~0;
             _cachedThrowObstacleMask = ~0;
-            _cachedHazardMask = 0;
-            try
-            {
-                RespawnCollider[] rcs = UnityEngine.Object.FindObjectsOfType<RespawnCollider>();
-                for (int i = 0; i < rcs.Length; i++)
-                {
-                    if (rcs[i] != null) _cachedHazardMask |= (1 << rcs[i].gameObject.layer);
-                }
-            }
-            catch { }
+            ScanHazardColliders();
             int playerLayer = -1;
             if (_players != null && _players.Length > 0 && _players[0] != null)
             {
@@ -1221,23 +1364,8 @@ namespace OC2StateBridge
             byte flags = 0;
             float probeBaseY = foundFloor ? floorY : refY;
 
-            // Check hazard / RespawnCollider trigger ONLY on layers that actually have RespawnColliders!
-            bool isHazard = false;
-            if (_cachedHazardMask != 0)
-            {
-                int nTrig = Physics.OverlapSphereNonAlloc(new Vector3(cellXZ.x, probeBaseY + 0.30f, cellXZ.z), 0.22f, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
-                for (int i = 0; i < nTrig; i++)
-                {
-                    Collider hc = _overlapCols[i];
-                    if (hc == null) continue;
-                    Travelator dummy;
-                    if ((GetColliderRole(hc, out dummy) & 1) != 0)
-                    {
-                        isHazard = true;
-                        break;
-                    }
-                }
-            }
+            // Check hazard / RespawnCollider trigger (AABB-prefiltered -> zero PhysX cost on 99% of floor cells!)
+            bool isHazard = HasHazardTriggerAt(new Vector3(cellXZ.x, probeBaseY + 0.30f, cellXZ.z), 0.22f);
             if (isHazard) flags |= 8;
 
             // Check torso obstacle (high wall vs low counter); center at +0.65m r=0.24m (bottom +0.41m)
@@ -1422,17 +1550,8 @@ namespace OC2StateBridge
                 float fy;
                 bool hasFloor = HasExactFloorPoint(q, refY, landscapeMask, out fy);
                 float baseY = hasFloor ? fy : refY;
-                if (_cachedHazardMask != 0)
-                {
-                    int nTrig = Physics.OverlapSphereNonAlloc(new Vector3(q.x, baseY + 0.30f, q.z), 0.22f, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
-                    for (int i = 0; i < nTrig; i++)
-                    {
-                        Collider hc = _overlapCols[i];
-                        if (hc == null) continue;
-                        Travelator dummy;
-                        if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
-                    }
-                }
+                if (HasHazardTriggerAt(new Vector3(q.x, baseY + 0.30f, q.z), 0.22f))
+                    return true;
                 if (hasFloor)
                 {
                     if (Mathf.Abs(fy - refY) <= 0.65f) refY = fy;
@@ -1457,17 +1576,8 @@ namespace OC2StateBridge
             bool hasExactFloor = HasExactFloorPoint(pt, refY, landscapeMask, out fy);
 
             float baseY = hasExactFloor ? fy : refY;
-            if (_cachedHazardMask != 0)
-            {
-                int nTrig = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, baseY + 0.30f, pt.z), 0.25f, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
-                for (int i = 0; i < nTrig; i++)
-                {
-                    Collider hc = _overlapCols[i];
-                    if (hc == null) continue;
-                    Travelator dummy;
-                    if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
-                }
-            }
+            if (HasHazardTriggerAt(new Vector3(pt.x, baseY + 0.30f, pt.z), 0.25f))
+                return true;
 
             if (hasExactFloor) return false;
 
@@ -1830,6 +1940,16 @@ namespace OC2StateBridge
             if (onFire || st.Go == null) return;
             PlacementContext pctx = new PlacementContext(PlacementContext.Source.Player);
 
+            // Pre-compute station physical position ONCE for both chefs and gate with ReachFlood FIRST
+            // so unreachable stations skip 100% of expensive Unity reflection / interface lookups!
+            bool isPt = (st.Portal != null || st.IsLift);
+            Vector3 tp = (st.IsLift && st.LiftCol != null)
+                ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
+                : ((st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position);
+            Vector3 tpt = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
+            float maxDyInt = (st.Portal != null) ? 1.45f : 0.82f;
+            float maxDyThr = (st.Portal != null) ? 1.45f : 0.95f;
+
             for (int pi = 0; pi < 2; pi++)
             {
                 if (_players == null || pi >= _players.Length || _players[pi] == null) continue;
@@ -1838,6 +1958,15 @@ namespace OC2StateBridge
                 if (carrier == null) continue;
                 GameObject held = _chefHeldObjs[pi];
                 int bit = (1 << pi);
+
+                // Plain empty counter while empty-handed can never be interacted/worked/thrown.
+                if (held == null && st.Kind == "counter" && st.AttachStation != null && !st.AttachStation.HasItem())
+                    continue;
+
+                bool reachInt = IsReachableFor(pi, tp, isPt, -0.55f, maxDyInt);
+                bool reachThr = (held != null && _chefCanThrow[pi]) && IsThrowReachableFor(pi, tpt, -0.55f, maxDyThr);
+                if (!reachInt && !reachThr) continue;
+
                 bool canInt = false;
                 bool canWrk = false;
                 bool canThr = false;
@@ -1847,18 +1976,18 @@ namespace OC2StateBridge
                     if (st.Portal != null)
                     {
                         bool hasExit = (st.Portal.m_exitPortal != null);
-                        canInt = hasExit && (st.AcceptsPlayer || (held != null && st.AcceptsItem));
-                        if (hasExit && held != null && _chefCanThrow[pi] && st.AcceptsItem) canThr = true;
+                        if (reachInt) canInt = hasExit && (st.AcceptsPlayer || (held != null && st.AcceptsItem));
+                        if (reachThr && hasExit && st.AcceptsItem) canThr = true;
                     }
                     else if (st.IsLift && st.LiftCol != null)
                     {
                         // Pure physical automatic vertical elevator: chef can board (empty-handed OR carrying anything)
                         // whenever the elevator slab is currently docked on their reachable floor!
-                        canInt = true;
+                        if (reachInt) canInt = true;
                     }
                     else if (st.Kind == "switch_portal")
                     {
-                        if (held == null)
+                        if (reachInt && held == null)
                         {
                             ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
                             canInt = (ci != null) ? ci.CanInteract(pgo) : true;
@@ -1866,7 +1995,7 @@ namespace OC2StateBridge
                     }
                     else if (st.Kind == "serving")
                     {
-                        if (held != null && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
+                        if (reachInt && held != null && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
                         {
                             if (st.AttachStation == null || !st.AttachStation.HasItem())
                             {
@@ -1877,7 +2006,7 @@ namespace OC2StateBridge
                     }
                     else if (st.Kind == "bin")
                     {
-                        if (held != null && held.RequestInterface<IDisposalBehaviour>() != null)
+                        if (reachInt && held != null && held.RequestInterface<IDisposalBehaviour>() != null)
                         {
                             bool isEmptyContainer = (held.GetComponent<ServerContentsDisposalBehaviour>() != null && GetContainerContentsCount(held) <= 0);
                             if (!isEmptyContainer)
@@ -1889,20 +2018,23 @@ namespace OC2StateBridge
                     }
                     else if (st.Kind == "washing")
                     {
-                        if (held != null)
+                        if (reachInt)
                         {
-                            WashingStation ws = st.Go.GetComponent<WashingStation>();
-                            canInt = (ws != null && held.GetComponent<DirtyPlateStack>() != null);
-                        }
-                        else
-                        {
-                            ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
-                            canWrk = (ci != null && ci.CanInteract(pgo));
+                            if (held != null)
+                            {
+                                WashingStation ws = st.Go.GetComponent<WashingStation>();
+                                canInt = (ws != null && held.GetComponent<DirtyPlateStack>() != null);
+                            }
+                            else
+                            {
+                                ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
+                                canWrk = (ci != null && ci.CanInteract(pgo));
+                            }
                         }
                     }
                     else if (st.Kind == "plate_slot")
                     {
-                        if (held == null && st.AttachStation != null && st.AttachStation.HasItem())
+                        if (reachInt && held == null && st.AttachStation != null && st.AttachStation.HasItem())
                         {
                             IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
                             canInt = (hp != null && hp.CanHandlePickup(carrier));
@@ -1910,15 +2042,18 @@ namespace OC2StateBridge
                     }
                     else if (st.Kind == "crate")
                     {
-                        if (held == null)
+                        if (reachInt)
                         {
-                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
-                            canInt = (hp != null && hp.CanHandlePickup(carrier));
-                        }
-                        else if (st.AttachStation != null)
-                        {
-                            IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
-                            canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            if (held == null)
+                            {
+                                IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
+                                canInt = (hp != null && hp.CanHandlePickup(carrier));
+                            }
+                            else if (st.AttachStation != null)
+                            {
+                                IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                                canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            }
                         }
                     }
                     else
@@ -1926,19 +2061,25 @@ namespace OC2StateBridge
                         // counter, conveyor, chopping_board, cooker_station
                         if (held == null)
                         {
-                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
-                            canInt = (hp != null && hp.CanHandlePickup(carrier));
-                            if (st.Kind == "chopping_board")
+                            if (reachInt)
                             {
-                                ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
-                                canWrk = (ci != null && ci.CanInteract(pgo));
+                                IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(st.Go);
+                                canInt = (hp != null && hp.CanHandlePickup(carrier));
+                                if (st.Kind == "chopping_board")
+                                {
+                                    ClientInteractable ci = st.Go.GetComponent<ClientInteractable>();
+                                    canWrk = (ci != null && ci.CanInteract(pgo));
+                                }
                             }
                         }
                         else
                         {
-                            IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
-                            canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
-                            if (_chefCanThrow[pi])
+                            if (reachInt)
+                            {
+                                IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
+                                canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            }
+                            if (reachThr)
                             {
                                 ServerAttachStation sas = st.Go.GetComponent<ServerAttachStation>();
                                 AttachStation ast = st.Go.GetComponent<AttachStation>();
@@ -1952,34 +2093,13 @@ namespace OC2StateBridge
                 }
                 catch { }
 
-                // v4.6 physical reachability gate (dynamic rafts / baskets / stairs / floor-snapped portals / lifts)
-                if (canInt || canWrk)
-                {
-                    Vector3 tp = (st.IsLift && st.LiftCol != null)
-                        ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
-                        : ((st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position);
-                    bool isPt = (st.Portal != null || st.IsLift);
-                    // Portal & elevator stations must sit on the chef's directly-walkable floor (never expose far-side exits);
-                    // non-portal functional stations may be reached via stairs OR portal hops!
-                    if (!IsReachableFor(pi, tp, isPt, isPt ? -0.55f : -0.55f, (st.Portal != null) ? 1.45f : 0.82f))
-                    {
-                        canInt = false;
-                        canWrk = false;
-                    }
-                }
-                if (canThr)
-                {
-                    Vector3 tpt = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
-                    if (!IsThrowReachableFor(pi, tpt, -0.55f, st.Portal != null ? 1.45f : 0.95f)) canThr = false;
-                }
-
                 if (canInt) pInt |= bit;
                 if (canWrk) pWrk |= bit;
                 if (canThr) pThr |= bit;
             }
         }
 
-        private static void ComputeItemMasks(GameObject go, bool heldNow, bool isFlying, string hostKind, GameObject hostGo, bool hostIsDyn, bool onFire,
+        private static void ComputeItemMasks(GameObject go, CachedItemComps ic, Vector3 itemPos, bool heldNow, bool isFlying, string hostKind, GameObject hostGo, bool hostIsDyn, bool onFire,
             out int pInt, out int pWrk, out int pThr)
         {
             pInt = 0;
@@ -1995,7 +2115,13 @@ namespace OC2StateBridge
                 ServerPlayerAttachmentCarrier carrier = _chefCarriers[pi];
                 if (carrier == null) continue;
                 GameObject held = _chefHeldObjs[pi];
+                if (held == go) continue;
                 int bit = (1 << pi);
+
+                bool reachInt = IsReachableFor(pi, itemPos);
+                bool reachThr = (held != null && _chefCanThrow[pi]) && IsThrowReachableFor(pi, itemPos);
+                if (!reachInt && !reachThr) continue;
+
                 bool canInt = false;
                 bool canWrk = false;
                 bool canThr = false;
@@ -2005,54 +2131,58 @@ namespace OC2StateBridge
                     GameObject effGo = (hostGo != null) ? hostGo : go;
                     if (held == null)
                     {
-                        IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(effGo);
-                        if (hp == null && effGo != go) hp = PlayerControlsHelper.GetControllingPickupHandler_Server(go);
-                        canInt = (hp != null && hp.CanHandlePickup(carrier));
-                        if (hostKind == "chopping_board" && hostGo != null && go.GetComponent<WorkableItem>() != null)
+                        if (reachInt)
                         {
-                            ClientInteractable ci = hostGo.GetComponent<ClientInteractable>();
-                            canWrk = (ci != null && ci.CanInteract(pgo));
+                            IHandlePickup hp = PlayerControlsHelper.GetControllingPickupHandler_Server(effGo);
+                            if (hp == null && effGo != go) hp = PlayerControlsHelper.GetControllingPickupHandler_Server(go);
+                            canInt = (hp != null && hp.CanHandlePickup(carrier));
+                            if (hostKind == "chopping_board" && hostGo != null && ic.WorkableItem != null)
+                            {
+                                ClientInteractable ci = hostGo.GetComponent<ClientInteractable>();
+                                canWrk = (ci != null && ci.CanInteract(pgo));
+                            }
                         }
                     }
-                    else if (held != go)
+                    else
                     {
-                        IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(effGo);
-                        if (pl == null && effGo != go) pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(go);
-                        canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
-                        if (canInt && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
+                        if (reachInt)
                         {
-                            // Pure physical no-op filter (symmetric with empty_container -> bin in ComputeStationMasks):
-                            // Pouring a non-empty plate onto an EMPTY clean plate on a stationary surface just swaps
-                            // which identical plate holds the dish (causing infinite plate-to-plate ping-pong).
-                            // Strictly preserve: (a) non-empty -> non-empty merging (cnt > 0 -> cnt > 0), and
-                            // (b) pouring onto an empty plate riding a moving shuttle (`hostIsDyn`) or `conveyor`.
-                            bool targetIsEmptyCleanPlate = false;
-                            if (go.GetComponent<ServerPlate>() != null)
+                            IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(effGo);
+                            if (pl == null && effGo != go) pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(go);
+                            canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
+                            if (canInt && held.GetComponent<ServerPlate>() != null && GetContainerContentsCount(held) > 0)
                             {
-                                targetIsEmptyCleanPlate = (GetContainerContentsCount(go) <= 0);
-                            }
-                            else if (go.GetComponent<CleanPlateStack>() != null)
-                            {
-                                ServerStack ss = go.GetComponent<ServerStack>();
-                                GameObject topPl = ss != null ? ss.InspectTopOfStack() : null;
-                                targetIsEmptyCleanPlate = (topPl == null || GetContainerContentsCount(topPl) <= 0);
-                            }
-                            bool targetOnMover = hostIsDyn || (hostKind == "conveyor");
-                            if (targetIsEmptyCleanPlate && !targetOnMover)
-                            {
-                                canInt = false;
+                                // Pure physical no-op filter (symmetric with empty_container -> bin in ComputeStationMasks):
+                                // Pouring a non-empty plate onto an EMPTY clean plate on a stationary surface just swaps
+                                // which identical plate holds the dish (causing infinite plate-to-plate ping-pong).
+                                // Strictly preserve: (a) non-empty -> non-empty merging (cnt > 0 -> cnt > 0), and
+                                // (b) pouring onto an empty plate riding a moving shuttle (`hostIsDyn`) or `conveyor`.
+                                bool targetIsEmptyCleanPlate = false;
+                                if (ic.ServerPlate != null)
+                                {
+                                    targetIsEmptyCleanPlate = (GetContainerContentsCount(go) <= 0);
+                                }
+                                else if (ic.CleanStack != null)
+                                {
+                                    GameObject topPl = ic.ServerStack != null ? ic.ServerStack.InspectTopOfStack() : null;
+                                    targetIsEmptyCleanPlate = (topPl == null || GetContainerContentsCount(topPl) <= 0);
+                                }
+                                bool targetOnMover = hostIsDyn || (hostKind == "conveyor");
+                                if (targetIsEmptyCleanPlate && !targetOnMover)
+                                {
+                                    canInt = false;
+                                }
                             }
                         }
-                        if (_chefCanThrow[pi])
+                        if (reachThr)
                         {
                             ICatchable catchable = held.RequestInterface<ICatchable>();
                             if (catchable != null)
                             {
-                                IHandleCatch catcher = go.RequestInterface<IHandleCatch>();
-                                if (catcher == null && go.GetComponent<CleanPlateStack>() != null)
+                                IHandleCatch catcher = ic.Catcher;
+                                if (catcher == null && ic.CleanStack != null)
                                 {
-                                    ServerStack ss = go.GetComponent<ServerStack>();
-                                    GameObject top = ss != null ? ss.InspectTopOfStack() : null;
+                                    GameObject top = ic.ServerStack != null ? ic.ServerStack.InspectTopOfStack() : null;
                                     if (top != null) catcher = top.RequestInterface<IHandleCatch>();
                                 }
                                 if (catcher != null)
@@ -2065,10 +2195,6 @@ namespace OC2StateBridge
                 }
                 catch { }
 
-                // v4.5 physical reachability gate (item on a far raft / undocked basket / across a mine crack)
-                if ((canInt || canWrk) && !IsReachableFor(pi, go.transform.position)) { canInt = false; canWrk = false; }
-                if (canThr && !IsThrowReachableFor(pi, go.transform.position)) canThr = false;
-
                 if (canInt) pInt |= bit;
                 if (canWrk) pWrk |= bit;
                 if (canThr) pThr |= bit;
@@ -2079,7 +2205,8 @@ namespace OC2StateBridge
         {
             bool newScene = (curScene != _v4StationScene);
             _v4StationScene = curScene;
-            _nextV4StationScan = Time.realtimeSinceStartup + 2.0f;
+            _nextV4StationScan = Time.realtimeSinceStartup + 5.0f;
+            ScanHazardColliders();
             _v4Stations.Clear();
             if (newScene)
             {
@@ -2838,39 +2965,36 @@ namespace OC2StateBridge
                 if (pa == null) continue;
                 GameObject go = pa.gameObject;
                 if (IsGhostOrStackedItem(go)) continue;
+                int iidForHost = go.GetInstanceID();
+                CachedItemComps ic = GetCachedItemComps(go);
+                bool heldNow = _heldIds.Contains(iidForHost);
                 w.BeginObject();
-                w.Key("id"); w.Value(go.GetInstanceID());
-                w.Key("name"); w.Value(CleanName(go.name));
-                w.Key("is_held"); w.Value(_heldIds.Contains(go.GetInstanceID()));
+                w.Key("id"); w.Value(iidForHost);
+                w.Key("name"); w.Value(ic.CleanName);
+                w.Key("is_held"); w.Value(heldNow);
                 Vector3 pos = go.transform.position;
                 w.Key("pos"); WriteVec3(w, pos);
                 w.Key("grid"); WriteGridIndex(w, pos);
-                w.Key("kind"); w.Value(ClassifyItem(go));
-                string ordNode = GetOrderNodeName(go);
-                if (ordNode != null) { w.Key("order_node"); w.Value(ordNode); }
-                bool isPrep = go.GetComponent<PreparationContainer>() != null;
-                bool isCookPrep = go.GetComponent<CookablePreparationContainer>() != null;
-                if (isPrep) { w.Key("is_prep_container"); w.Value(true); }
-                if (isCookPrep) { w.Key("is_cookable_prep"); w.Value(true); }
-                ServerThrowableItem stiItem = go.GetComponent<ServerThrowableItem>();
-                bool isFlying = (stiItem != null && stiItem.IsFlying());
+                w.Key("kind"); w.Value(ic.Kind);
+                if (ic.OrderNodeName != null) { w.Key("order_node"); w.Value(ic.OrderNodeName); }
+                if (ic.IsPrep) { w.Key("is_prep_container"); w.Value(true); }
+                if (ic.IsCookPrep) { w.Key("is_cookable_prep"); w.Value(true); }
+                bool isFlying = (ic.ThrowableItem != null && ic.ThrowableItem.IsFlying());
                 w.Key("is_throwable"); w.Value(CanObjectBeThrown(go));
                 if (isFlying) { w.Key("is_flying"); w.Value(true); }
-                if (go.GetComponent<Plate>() != null || go.GetComponent<CookableContainer>() != null ||
-                    go.GetComponent<MixableContainer>() != null || isPrep)
+                if (ic.HasContents)
                 {
                     w.Key("contents"); WriteContents(w, go);
                 }
-                else if (go.GetComponent<CleanPlateStack>() != null)
+                else if (ic.CleanStack != null)
                 {
-                    ServerStack ss = go.GetComponent<ServerStack>();
-                    GameObject topPl = ss != null ? ss.InspectTopOfStack() : null;
+                    GameObject topPl = ic.ServerStack != null ? ic.ServerStack.InspectTopOfStack() : null;
                     if (topPl != null && GetContainerContentsCount(topPl) > 0)
                     {
                         w.Key("contents"); WriteContents(w, topPl);
                     }
                 }
-                ServerCookingHandler sch = go.GetComponent<ServerCookingHandler>();
+                ServerCookingHandler sch = ic.CookHandler;
                 if (sch != null)
                 {
                     float cp = 0f, ct = 0f;
@@ -2883,7 +3007,7 @@ namespace OC2StateBridge
                     w.Key("is_cooked"); w.Value(sch.IsCooked());
                     w.Key("is_burning"); w.Value(sch.IsBurning());
                 }
-                ServerMixingHandler smh = go.GetComponent<ServerMixingHandler>();
+                ServerMixingHandler smh = ic.MixHandler;
                 if (smh != null)
                 {
                     float mp = 0f, mt = 0f;
@@ -2895,8 +3019,6 @@ namespace OC2StateBridge
                     w.Key("is_overmixed"); w.Value(smh.IsOverMixed());
                 }
                 // v4.3 exact physical host station, host_on_fire & on_cooker truth (zero distance guessing!)
-                int iidForHost = go.GetInstanceID();
-                bool heldNow = _heldIds.Contains(iidForHost);
                 string hostKind = heldNow ? "held" : "floor";
                 int hostId = 0;
                 GameObject hostGo = null;
@@ -2947,7 +3069,7 @@ namespace OC2StateBridge
                     }
                 }
                 bool selfOnFire = false;
-                ServerFlammable iflm = go.GetComponent<ServerFlammable>();
+                ServerFlammable iflm = ic.Flammable;
                 if (iflm != null)
                 {
                     try { selfOnFire = iflm.OnFire(); } catch { }
@@ -2959,27 +3081,23 @@ namespace OC2StateBridge
                     }
                 }
                 int ipInt, ipWrk, ipThr;
-                ComputeItemMasks(go, heldNow, isFlying, hostKind, hostGo, hostIsDyn, selfOnFire || hostOnFire, out ipInt, out ipWrk, out ipThr);
+                ComputeItemMasks(go, ic, pos, heldNow, isFlying, hostKind, hostGo, hostIsDyn, selfOnFire || hostOnFire, out ipInt, out ipWrk, out ipThr);
                 w.Key("p_int"); w.Value(ipInt);
                 w.Key("p_wrk"); w.Value(ipWrk);
                 w.Key("p_thr"); w.Value(ipThr);
-                ClientPlateStackBase ps = go.GetComponent<ClientPlateStackBase>();
-                if (ps != null)
+                if (ic.PlateStackBase != null)
                 {
-                    try { w.Key("plate_count"); w.Value(ps.GetCount()); } catch { }
-                    w.Key("is_dirty_stack"); w.Value(go.GetComponent<DirtyPlateStack>() != null);
+                    try { w.Key("plate_count"); w.Value(ic.PlateStackBase.GetCount()); } catch { }
+                    w.Key("is_dirty_stack"); w.Value(ic.DirtyStack != null);
                 }
-                ClientWorkableItem workable = go.GetComponent<ClientWorkableItem>();
-                ServerWorkableItem swi = go.GetComponent<ServerWorkableItem>();
-                if (workable != null || swi != null)
+                if (ic.ClientWorkable != null || ic.ServerWorkable != null)
                 {
                     w.Key("is_workable"); w.Value(true);
-                    WorkableItem wi = go.GetComponent<WorkableItem>();
-                    int stages = (wi != null && wi.m_stages > 1) ? wi.m_stages : 8;
+                    int stages = (ic.WorkableItem != null && ic.WorkableItem.m_stages > 1) ? ic.WorkableItem.m_stages : 8;
                     int cps = 1;
                     int prog = 0;
                     int subProg = 0;
-                    object srcObj = (swi != null) ? (object)swi : (object)workable;
+                    object srcObj = (ic.ServerWorkable != null) ? (object)ic.ServerWorkable : (object)ic.ClientWorkable;
                     object oCps = GetField(srcObj, "m_chopsPerSlice");
                     if (oCps is int && (int)oCps > 0) cps = (int)oCps;
                     object oProg = GetField(srcObj, "m_progress");

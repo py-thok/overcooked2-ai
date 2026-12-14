@@ -1682,6 +1682,41 @@ def test_mixer_to_oven_and_pan_curiosity_milestones_distinct():
     assert z_pan[44] > 0.0, "2-ingredient mixed batter in pan must count as multi-ingredient pot!"
 
 
+def test_hung_loading_screen_fast_fails_and_forces_port_rotation(monkeypatch):
+    """A warm scene transition stuck on Unity's `Loading` screen >10.5s must fail fast and rotate port."""
+    import pytest
+    from oc2_rl.real_native import native_env as ne
+
+    env = ne.OC2NativeRealEnv(game_dir=".", port=9200, scenes=["s_sushi_1_4", "s_wizard_3_1"])
+    env._current_scene = "s_sushi_1_4"
+
+    class _FakeCli:
+        def set_config(self, *a, **kw): pass
+        def set_paused(self, *a, **kw): pass
+        def set_timescale(self, *a, **kw): pass
+        def load_level(self, *a, **kw): pass
+        def reset_level(self, *a, **kw): pass
+        def get_status(self):
+            return {"scene": "Loading", "user_count": 2, "round_active": False, "time_elapsed": -1.0, "score": 0.0, "players": 0}
+
+    env._cli = _FakeCli()
+    fake_t = [100.0]
+
+    def _fake_time():
+        return fake_t[0]
+
+    def _fake_sleep(dt):
+        fake_t[0] += float(dt)
+
+    monkeypatch.setattr(ne.time, "time", _fake_time)
+    monkeypatch.setattr(ne.time, "sleep", _fake_sleep)
+    with pytest.raises(RuntimeError, match="Hung on Loading screen"):
+        env._load_or_reset_scene("s_wizard_3_1", timeout=22.0)
+    # Must fail around 11.2s (0.55s initial + 10.65s Loading), well before the 22s full timeout!
+    assert 10.5 < (fake_t[0] - 100.0) < 12.5
+
+
+
 
 
 
