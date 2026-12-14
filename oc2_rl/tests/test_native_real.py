@@ -1755,6 +1755,194 @@ def test_unresponsive_bridge_fast_fails_before_full_timeout(monkeypatch):
     assert (fake_t[0] - 200.0) < 5.0
 
 
+def test_v49_held_utensil_mixed_vs_cooked_and_lift_obs_and_conveyor_diversity():
+    """Verify structural fixes E1-E5:
+      1. Held & Tier-2 mixer bowls cleanly distinguish raw / mixed / baked / overmixed (incl. self token!).
+      2. Vertical lift encodes D4-invariant delta-Y (ent[55]) and vy (ent[56]).
+      3. Reachable + flow-direction-diverse empty_conveyors preserves eastbound pass belt on s_city_h8 across all 8 D4 syms.
+      4. Monotonic ever_reach_core lights up curiosity[46..47] strictly D4-invariantly.
+    """
+    li = {
+        "scene": "s_balloon_6_4",
+        "time_limit": 210.0,
+        "recipes": [
+            {"name": "Cake_Honey", "tree": {
+                "type": "CookedCompositeOrderNode", "cooking_step": "Oven",
+                "children": [{
+                    "type": "MixedCompositeOrderNode",
+                    "children": [
+                        {"type": "IngredientOrderNode", "name": "Egg"},
+                        {"type": "IngredientOrderNode", "name": "Flour"},
+                        {"type": "IngredientOrderNode", "name": "Honeycomb"},
+                    ],
+                }],
+            }},
+        ],
+    }
+    b = NativeObsBuilderV4(li)
+    egg_sl = b._slot_of("Egg")
+    flour_sl = b._slot_of("Flour")
+    honey_sl = b._slot_of("Honeycomb")
+
+    def _mk_held(is_mixed: bool, mix_p: float, is_cooked: bool, cook_p: float, overmixed: bool = False):
+        return {
+            "id": 401, "name": "utensil_mixer_01", "kind": "utensil", "is_utensil": True,
+            "cook_station_type": "Oven", "cook_step": "Oven", "cook_time": 10.0, "cook_progress": cook_p,
+            "is_cooked": is_cooked, "is_burning": False,
+            "mix_time": 12.0, "mix_progress": mix_p, "is_mixed": is_mixed, "is_overmixed": overmixed,
+            "contents": [
+                {"kind": "ingredient", "name": "Egg"},
+                {"kind": "ingredient", "name": "Flour"},
+                {"kind": "ingredient", "name": "Honeycomb"},
+            ],
+        }
+
+    def _mk_state(held_obj, item_on_oven=False, ever_rc=None):
+        st = {
+            "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+            "players": [
+                {"id": 1, "pos": [5.0, 0.0, 5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": held_obj},
+                {"id": 2, "pos": [8.0, 0.0, 5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            ],
+            "stations": [
+                {"id": 901, "kind": "switch_portal", "pos": [10.0, -2.0, 5.0], "exit_pos": [10.0, 0.0, 5.0],
+                 "is_portal": True, "is_lift": True, "is_dyn": True, "vy": 1.5, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+            ],
+            "items": [dict(held_obj, pos=[5.0, 0.5, 5.0], is_held=not item_on_oven, on_cooker=item_on_oven)] if held_obj else [],
+            "orders": [], "fires": [], "sinks": [], "platforms": [],
+        }
+        if ever_rc is not None:
+            st["ever_reach_core"] = ever_rc
+        return st
+
+    # 1. Raw vs Mixed vs Baked vs Overmixed on self token (ent[0]) AND Tier-2 token!
+    o_raw = b.build_pair(_mk_state(_mk_held(False, 0.0, False, 0.0)))[0]
+    o_mix = b.build_pair(_mk_state(_mk_held(True, 12.0, False, 0.0)))[0]
+    o_bak = b.build_pair(_mk_state(_mk_held(True, 12.0, True, 10.0)))[0]
+    o_ovm = b.build_pair(_mk_state(_mk_held(True, 25.0, False, 0.0, overmixed=True)))[0]
+
+    for tok_idx in (0, int(np.where(o_raw.entity_ids == 401)[0][0])):
+        assert o_raw.entities[tok_idx, 56] == 0.0 and o_raw.entities[tok_idx, 57] == 0.0 and o_raw.entities[tok_idx, 58] == 0.0
+        assert o_raw.entities[tok_idx, 36 + egg_sl] == 0.0 and o_raw.entities[tok_idx, 44 + egg_sl] == 0.0
+
+        assert o_mix.entities[tok_idx, 56] == 0.0 and abs(o_mix.entities[tok_idx, 57] - 1.0) < 1e-5
+        assert abs(o_mix.entities[tok_idx, 58] - 0.5) < 1e-5, "Mixed-only must set ent[58]=0.5, distinct from cooked=1.0!"
+        assert o_mix.entities[tok_idx, 36 + egg_sl] == 0.0 and o_mix.entities[tok_idx, 44 + egg_sl] == 1.0
+        assert o_mix.entities[tok_idx, 44 + flour_sl] == 1.0 and o_mix.entities[tok_idx, 44 + honey_sl] == 1.0
+
+        assert abs(o_bak.entities[tok_idx, 56] - 1.0) < 1e-5 and abs(o_bak.entities[tok_idx, 57] - 1.0) < 1e-5
+        assert abs(o_bak.entities[tok_idx, 58] - 1.0) < 1e-5, "Baked cake must set ent[58]=1.0!"
+        assert o_bak.entities[tok_idx, 36 + egg_sl] == 1.0 and o_bak.entities[tok_idx, 36 + honey_sl] == 1.0
+        assert o_bak.entities[tok_idx, 44 + egg_sl] == 1.0
+
+        assert o_ovm.entities[tok_idx, 53] == 1.0, "Overmixed bowl must set ruined flag ent[53]=1.0!"
+
+    # Self token must also encode Oven (24) and Mixer (27) station types for held utensil!
+    assert o_mix.entities[0, 24] == 1.0 and o_mix.entities[0, 27] == 1.0
+
+    # 2. Vertical lift D4-invariant delta-Y (ent[55]) and vy (ent[56])
+    for sym in range(8):
+        o_sym = b.build_pair(_mk_state(None, ever_rc=[14, 6]), sym_id=sym)[0]
+        l_idx = int(np.where(o_sym.entity_ids == 901)[0][0])
+        assert abs(o_sym.entities[l_idx, 55] - (2.0 / 3.0)) < 1e-5, f"Lift delta-Y wrong at sym={sym}"
+        assert abs(o_sym.entities[l_idx, 56] - (1.5 / 3.0)) < 1e-5, f"Lift vy wrong at sym={sym}"
+        assert abs(o_sym.curiosity_state[46] - 14.0 / 20.0) < 1e-5
+        assert abs(o_sym.curiosity_state[47] - 6.0 / 20.0) < 1e-5
+
+    # 3. Reachable + flow-direction-diverse empty_conveyors (s_city_h8 pattern!)
+    convs = [
+        # 2 closer UNREACHABLE conveyors (p_int=0)
+        {"id": 601, "kind": "conveyor", "pos": [8.4, 0.0, -6.0], "conv_next": [7.2, 0.0, -6.0], "has_item": False, "p_int": 0, "p_wrk": 0, "p_thr": 0},
+        {"id": 602, "kind": "conveyor", "pos": [8.4, 0.0, -5.0], "conv_next": [7.2, 0.0, -5.0], "has_item": False, "p_int": 0, "p_wrk": 0, "p_thr": 0},
+        # 4 closer reachable WESTBOUND (-X) conveyors
+        {"id": 610, "kind": "conveyor", "pos": [10.8, 0.0, -3.6], "conv_next": [9.6, 0.0, -3.6], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        {"id": 611, "kind": "conveyor", "pos": [12.0, 0.0, -3.6], "conv_next": [10.8, 0.0, -3.6], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        {"id": 612, "kind": "conveyor", "pos": [13.2, 0.0, -3.6], "conv_next": [12.0, 0.0, -3.6], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        # 1 closer reachable SOUTHBOUND (-Z) conveyor
+        {"id": 620, "kind": "conveyor", "pos": [14.4, 0.0, -7.2], "conv_next": [14.4, 0.0, -8.4], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+        # 1 slightly further reachable EASTBOUND (+X) pass conveyor (CRITICAL for s_city_h8!)
+        {"id": 630, "kind": "conveyor", "pos": [9.6, 0.0, -1.2], "conv_next": [10.8, 0.0, -1.2], "has_item": False, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+    ]
+    st_h8 = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 190.0},
+        "players": [
+            {"id": 1, "pos": [8.2, 0.0, -7.3], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+             "held": {"id": 701, "name": "utensil_plate_01", "kind": "plate", "is_plate": True, "contents": []}},
+            {"id": 2, "pos": [17.0, 0.0, -5.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0], "held": None},
+        ],
+        "stations": convs, "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    chosen_sets = []
+    for sym in range(8):
+        o_h8 = b.build_pair(st_h8, sym_id=sym)[0]
+        eids = {int(x) for x in o_h8.entity_ids if int(x) != 0}
+        c_eids = eids & {c["id"] for c in convs}
+        assert len(c_eids) == MAX_EMPTY_CONVEYORS
+        assert 630 in c_eids, f"Eastbound pass conveyor 630 evicted at sym={sym}: {c_eids}"
+        assert 601 not in c_eids and 602 not in c_eids, f"Unreachable conveyors beat reachable ones: {c_eids}"
+        chosen_sets.append(c_eids)
+    assert all(s == chosen_sets[0] for s in chosen_sets), "Conveyor selection must be D4-invariant!"
+
+
+def test_v49_3d_lift_commitment_survives_dwell_and_ascent():
+    """Standing on an automatic vertical lift (Delta_xz=0, 3s dwell + 2s ascent) must NOT break commitment."""
+    from oc2_rl.real_native.native_env import OC2NativeRealEnv
+
+    env = OC2NativeRealEnv(game_dir=".", port=9205, scenes=["s_city_h3"], d4_augment=False)
+    env._obs_builder = NativeObsBuilderV4({"scene": "s_city_h3", "time_limit": 200.0, "recipes": []})
+    env._current_scene = "s_city_h3"
+    env._init_min_y = -2.2
+
+    def _mk_snap(chef_y: float, lift_y: float, status: str, dt: float):
+        return {
+            "round": {"score": 0, "deliveries": 0, "time_remaining": 180.0},
+            "round_active": True,
+            "user_count": 2,
+            "players": [
+                {"id": 1, "pos": [24.5, chef_y, 1.2], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+                {"id": 2, "pos": [10.0, 0.0, 1.2], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            ],
+            "stations": [
+                {"id": 532980, "kind": "switch_portal", "pos": [24.5, lift_y, 1.2], "exit_pos": [24.5, 0.0, 1.2],
+                 "is_portal": True, "is_lift": True, "is_dyn": True, "p_int": 1, "p_wrk": 0, "p_thr": 0},
+            ],
+            "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+            "skill_meta": {"dt": dt, "chefs": [{"status": status, "changed": True}, {"status": "done", "changed": True}]},
+        }
+
+    seq = [
+        _mk_snap(-2.14, -2.14, "moving", 1.80),  # step 1: boarded lift, dwelling at bottom (Delta_xz=0, Delta_y=0!)
+        _mk_snap(-2.14, -2.14, "moving", 1.80),  # step 2: still dwelling at 3.60s total (> old 0.50s stall & 3.6s cap!)
+        _mk_snap(-1.20, -1.20, "moving", 1.50),  # step 3: ascending vertically at 5.10s total
+        _mk_snap(0.05, 0.05, "done", 0.90),      # step 4: arrived on upper floor!
+    ]
+    idx = [0]
+
+    class _MockCli:
+        def step_skill_2p(self, *a, **kw):
+            out = seq[idx[0]]
+            idx[0] += 1
+            return out
+
+    env._cli = _MockCli()
+    init_st = _mk_snap(-2.20, -2.14, "done", 0.12)
+    env._last_player_xyz = [(24.5, -2.20, 1.2), (10.0, 0.0, 1.2)]
+    env._last_obs = env._obs_builder.build_pair(init_st, sym_id=0)
+
+    lift_slot = int(np.where(env._last_obs[0].entity_ids == 532980)[0][0])
+    act_lift = lift_slot * 3 + 0
+    wait_act = MAX_ENT * 3
+
+    for k in range(3):
+        obs, _, _, _, info = env.step([act_lift, wait_act])
+        assert info["committed"][0] is True, f"Lift commitment broke prematurely on step {k+1}!"
+        assert int(obs[0].action_mask.sum()) == 1 and bool(obs[0].action_mask[act_lift])
+    obs_done, _, _, _, info_done = env.step([act_lift, wait_act])
+    assert info_done["committed"][0] is False, "Commitment must release cleanly once lift arrives (done)!"
+    assert int(obs_done[0].action_mask.sum()) > 1
+
+
+
 
 
 

@@ -1,0 +1,477 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using BepInEx.Logging;
+using UnityEngine;
+
+namespace OC2StateBridge
+{
+    /// <summary>
+    /// Zero-GC 15x15 local dynamic PhysX A* planner, Pure-Pursuit NavigateToward with global reach-graph Dijkstra fallback, and throw LOS / stand-point search.
+    /// </summary>
+    public static partial class SkillExecutor
+    {
+        // Zero-GC local A* scratch arrays (15x15 centered grid @ 0.85m cell size = 12.7m x 12.7m)
+        private const int GRID_R = 7;
+        private const int GRID_N = 15; // 2*GRID_R + 1
+        private const float CELL_SZ = 0.85f;
+        private static readonly byte[] _gWalk = new byte[GRID_N * GRID_N];     // 0=unknown, 1=walkable, 2=blocked
+        private static readonly float[] _gY = new float[GRID_N * GRID_N];
+        private static readonly float[] _gTravX = new float[GRID_N * GRID_N];
+        private static readonly float[] _gTravZ = new float[GRID_N * GRID_N];
+        private static readonly float[] _gScore = new float[GRID_N * GRID_N];
+        private static readonly float[] _fScore = new float[GRID_N * GRID_N];
+        private static readonly int[] _parent = new int[GRID_N * GRID_N];
+        private static readonly byte[] _state = new byte[GRID_N * GRID_N];     // 0=unseen, 1=open, 2=closed
+        private static readonly int[] _openList = new int[GRID_N * GRID_N];
+
+
+        private static readonly int[] _dx4 = new int[4] { 1, -1, 0, 0 };
+        private static readonly int[] _dz4 = new int[4] { 0, 0, 1, -1 };
+
+
+        private static void NavigateToward(int idx, ChefTask t, GameObject pgo, PlayerControls pc,
+            Vector3 goalPos, GameObject mate, float dt, bool allowDash, bool walkOntoGoal)
+        {
+            Vector3 pPos = pgo.transform.position;
+            float dyGoalNow = goalPos.y - pPos.y;
+            bool goalSameFloor = walkOntoGoal
+                ? (dyGoalNow >= -0.45f && dyGoalNow <= 1.45f)
+                : (dyGoalNow >= -0.55f && dyGoalNow <= 0.82f);
+            if (t.Elapsed >= t.NextPlanTime || t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
+            {
+                float dGoalXZ = (goalPos - pPos).XZ().magnitude;
+                bool usedGlobalTrav = false;
+                // On fast travelator maps (e.g. s_mine_4_3), prefer full-map travelator-aware Dijkstra for medium/long paths
+                // so chefs take the downstream return loop even when it sits outside the +-6m local A* window!
+                if (StateExtractor.HasTravelatorsFor(idx) && dGoalXZ > 4.0f)
+                {
+                    int reachWpCount;
+                    if (StateExtractor.TryPlanReachPath(idx, pPos, goalPos, walkOntoGoal, t.Waypoints, out reachWpCount) && reachWpCount > 0)
+                    {
+                        t.WaypointCount = reachWpCount;
+                        t.WaypointIdx = 0;
+                        t.PathReachedGoal = true;
+                        usedGlobalTrav = true;
+                    }
+                }
+                if (!usedGlobalTrav)
+                {
+                    Vector3 farMate = new Vector3(999f, 0f, 999f);
+                    PlanLocalAStar(t, pPos, goalPos, mate != null ? mate.transform.position : farMate, walkOntoGoal);
+                    // Teammate standing in a 1-cell corridor must not make the target "unreachable": replan through
+                    // the teammate and let physics + CheckStall arbitrate (the teammate usually moves away).
+                    if (mate != null && !t.PathReachedGoal && (!goalSameFloor || dGoalXZ > 1.85f))
+                    {
+                        PlanLocalAStar(t, pPos, goalPos, farMate, walkOntoGoal);
+                    }
+                    // v4.6 Global pathfinder fallback over StateExtractor._reachCells for long counter bars,
+                    // multi-story staircases around retaining walls (s_wizard_3_2), and fast travelator loops (s_mine_4_3).
+                    if (!t.PathReachedGoal && (!goalSameFloor || dGoalXZ > (walkOntoGoal ? 1.15f : 1.85f)))
+                    {
+                        int reachWpCount;
+                        if (StateExtractor.TryPlanReachPath(idx, pPos, goalPos, walkOntoGoal, t.Waypoints, out reachWpCount) && reachWpCount > 0)
+                        {
+                            t.WaypointCount = reachWpCount;
+                            t.WaypointIdx = 0;
+                            t.PathReachedGoal = true;
+                        }
+                    }
+                }
+                t.NextPlanTime = t.Elapsed + 0.40f;
+            }
+
+            // NEVER fall back blindly to `wp = goalPos` across a chasm or vertical retaining wall!
+            if (t.WaypointCount == 0 || t.WaypointIdx >= t.WaypointCount)
+            {
+                float dNow = (goalPos - pPos).XZ().magnitude;
+                if (!t.PathReachedGoal && (!goalSameFloor || dNow > 1.85f))
+                {
+                    StopStalled(idx, t);
+                    return;
+                }
+            }
+
+            Vector3 wp = goalPos;
+            // Pure-pursuit waypoint advancement: capture radius 0.65m (> 0.48m/frame @ 25Hz*2x!) + passed-segment skip!
+            while (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
+            {
+                wp = t.Waypoints[t.WaypointIdx];
+                Vector3 dwp = wp - pPos; dwp.y = 0f;
+                bool passed = false;
+                if (t.WaypointIdx + 1 < t.WaypointCount)
+                {
+                    Vector3 seg = t.Waypoints[t.WaypointIdx + 1] - wp; seg.y = 0f;
+                    if (Vector3.Dot(seg, pPos - wp) > 0f && dwp.magnitude < 1.15f) passed = true;
+                }
+                if (dwp.magnitude < 0.65f || passed)
+                {
+                    t.WaypointIdx++;
+                    continue;
+                }
+                break;
+            }
+            if (t.WaypointCount > 0 && t.WaypointIdx >= t.WaypointCount)
+            {
+                if (!t.PathReachedGoal && (goalPos - pPos).XZ().magnitude > 1.85f)
+                {
+                    StopStalled(idx, t);
+                    return;
+                }
+                wp = goalPos;
+            }
+
+            Vector3 dir = wp - pPos;
+            dir.y = 0f;
+            float dmag = dir.magnitude;
+            if (dmag > 1e-4f) dir /= dmag;
+            else dir = Vector3.zero;
+
+            // Pure-geometry multi-point cliff guard along current momentum vector FIRST, then resultant velocity!
+            // Speed-proportional lookahead (up to 2.0m at 6 m/s on travelators) prevents fast belts (s_mine_4_3)
+            // and moving floors (MovingPlatform5) from carrying chefs past braking distance into chasms.
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            float fy;
+            Vector2 tv;
+            byte fl = StateExtractor.ProbeCellFast(pPos, pPos.y, lm, om, out fy, out tv);
+            bool onSinkingNow = StateExtractor.IsPointOnSinkingFloor(pPos, lm);
+
+            if (!onSinkingNow && TryApplyMomentumBrake(idx, t, pgo, pPos, lm, om, dt))
+            {
+                return;
+            }
+
+            // Travelator velocity feedforward via unified CliffGuard helper (shared with OP_RAW_MOVE).
+            bool hasTravNow = ((fl & 16) != 0 && tv.sqrMagnitude > 0.25f);
+            float runSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
+            Vector3 desiredDir = dir;
+            float moveScale = 1.0f;
+            if (hasTravNow)
+            {
+                ComputeTravelatorCompensatedMove(pPos, dir, tv, runSpd, true, out dir, out moveScale);
+            }
+
+            bool dirSafe = onSinkingNow
+                ? IsSafeEscapeFromSinking(pPos, dir, lm, om)
+                : IsSafeEffectiveMove(pPos, dir, hasTravNow ? tv : Vector2.zero, runSpd, moveScale, true);
+
+            if (!dirSafe)
+            {
+                bool foundSteer = false;
+                if (!onSinkingNow && (desiredDir != dir || moveScale < 0.99f) &&
+                    IsSafeEffectiveMove(pPos, desiredDir, hasTravNow ? tv : Vector2.zero, runSpd, 1.0f, true))
+                {
+                    dir = desiredDir;
+                    moveScale = 1.0f;
+                    foundSteer = true;
+                }
+                if (!foundSteer)
+                {
+                    for (int si = 0; si < _steerDegs.Length; si++)
+                    {
+                        float rad = _steerDegs[si] * Mathf.Deg2Rad;
+                        float cs = Mathf.Cos(rad), sn = Mathf.Sin(rad);
+                        Vector3 sDir = new Vector3(desiredDir.x * cs - desiredDir.z * sn, 0f, desiredDir.x * sn + desiredDir.z * cs);
+                        Vector3 effSDir = sDir;
+                        float sScale = 1.0f;
+                        if (hasTravNow)
+                        {
+                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale);
+                        }
+                        bool sOk = onSinkingNow
+                            ? IsSafeEscapeFromSinking(pPos, sDir, lm, om)
+                            : IsSafeEffectiveMove(pPos, effSDir, hasTravNow ? tv : Vector2.zero, runSpd, sScale, true);
+                        if (sOk)
+                        {
+                            dir = effSDir;
+                            moveScale = sScale;
+                            foundSteer = true;
+                            break;
+                        }
+                    }
+                }
+                if (!foundSteer)
+                {
+                    // Standing on a fast travelator: NEVER output (0,0) and let the belt dump us into a chasm!
+                    if (hasTravNow && tv.sqrMagnitude > 2.0f)
+                    {
+                        float tmag = tv.magnitude;
+                        Vector3 revT = new Vector3(-tv.x / tmag, 0f, -tv.y / tmag);
+                        float revScale = Mathf.Clamp01(tmag / runSpd);
+                        InputInjector.ApplyWorldMove(idx, revT.x * revScale, revT.z * revScale, false, false, false);
+                        CheckStall(t, pPos, dt);
+                        return;
+                    }
+                    StopStalled(idx, t);
+                    return;
+                }
+            }
+
+            // Optional clean straight-run dash ONLY when tightly aligned (<10 deg), NOT on a moving/sinking/travelator floor,
+            // AND entire 6.6m x 2.2m envelope along ACTUAL `fwd` is safe!
+            bool doDash = false;
+            if (allowDash && !hasTravNow && !onSinkingNow && moveScale > 0.9f && pc != null && !pc.IsDashing()
+                && !StateExtractor.IsStandingOnMovingOrSinkingFloor(pPos, lm))
+            {
+                Vector3 toGoal = goalPos - pPos; toGoal.y = 0f;
+                if (toGoal.magnitude > 3.5f && t.WaypointCount - t.WaypointIdx >= 3)
+                {
+                    Vector3 fwd3 = pgo.transform.forward; fwd3.y = 0f;
+                    float fm = fwd3.magnitude;
+                    if (fm > 1e-4f)
+                    {
+                        fwd3 /= fm;
+                        float cosAlign = fwd3.x * dir.x + fwd3.z * dir.z;
+                        if (cosAlign > 0.985f && IsSafeDashPath(pPos, fwd3)) doDash = true;
+                    }
+                }
+            }
+
+            InputInjector.ApplyWorldMove(idx, dir.x * moveScale, dir.z * moveScale, false, false, doDash);
+            CheckStall(t, pPos, dt);
+        }
+
+
+        private static void PlanLocalAStar(ChefTask t, Vector3 startPos, Vector3 goalPos, Vector3 matePos, bool walkOntoGoal)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+
+            int total = GRID_N * GRID_N;
+            for (int i = 0; i < total; i++)
+            {
+                _gWalk[i] = 0;
+                _gScore[i] = 1e9f;
+                _fScore[i] = 1e9f;
+                _parent[i] = -1;
+                _state[i] = 0;
+            }
+
+            int sIdx = GRID_R * GRID_N + GRID_R;
+            _gWalk[sIdx] = 1;
+            float startFloorY = startPos.y;
+            Vector2 startTv;
+            StateExtractor.ProbeCellFast(startPos, startPos.y, lm, om, out startFloorY, out startTv);
+            if (Mathf.Abs(startFloorY - startPos.y) > 0.90f)
+                StateExtractor.TrySnapToFloor(startPos, lm, out startFloorY);
+            _gY[sIdx] = startFloorY;
+            _gTravX[sIdx] = startTv.x;
+            _gTravZ[sIdx] = startTv.y;
+            _gScore[sIdx] = 0f;
+
+            // Clamp goal into local grid coordinates
+            int gx = Mathf.Clamp(GRID_R + Mathf.RoundToInt((goalPos.x - startPos.x) / CELL_SZ), 0, GRID_N - 1);
+            int gz = Mathf.Clamp(GRID_R + Mathf.RoundToInt((goalPos.z - startPos.z) / CELL_SZ), 0, GRID_N - 1);
+            int gIdx = gz * GRID_N + gx;
+
+            float minDyGoal = walkOntoGoal ? -0.45f : -0.55f;
+            float maxDyGoal = walkOntoGoal ? 1.45f : 0.82f;
+
+            _fScore[sIdx] = 0.5f * (Mathf.Abs(gx - GRID_R) + Mathf.Abs(gz - GRID_R));
+            _state[sIdx] = 1;
+            _openList[0] = sIdx;
+            int openCount = 1;
+
+            int bestNode = sIdx;
+            float bestDist = 1e9f;
+            bool bestYOk = false;
+            float bestAnyScore = 1e9f;
+            int bestAnyNode = sIdx;
+            float startGoalDist = (goalPos - startPos).XZ().magnitude;
+            float startDyGoal = goalPos.y - startFloorY;
+            bool startYOk = (startDyGoal >= minDyGoal && startDyGoal <= maxDyGoal);
+            if (walkOntoGoal || startGoalDist > 2.35f || !StateExtractor.IsGoalAcrossOpenChasm(new Vector3(startPos.x, startFloorY, startPos.z), goalPos, lm, om))
+            {
+                bestAnyScore = startGoalDist + 3.0f * Mathf.Abs(startDyGoal);
+                if (startYOk) { bestDist = startGoalDist; bestYOk = true; }
+            }
+            int expanded = 0;
+
+            while (openCount > 0 && expanded < 140)
+            {
+                int bestOpenPos = 0;
+                float bestF = _fScore[_openList[0]];
+                for (int i = 1; i < openCount; i++)
+                {
+                    float f = _fScore[_openList[i]];
+                    if (f < bestF) { bestF = f; bestOpenPos = i; }
+                }
+                int cur = _openList[bestOpenPos];
+                _openList[bestOpenPos] = _openList[--openCount];
+                _state[cur] = 2;
+                expanded++;
+
+                int cx = cur % GRID_N;
+                int cz = cur / GRID_N;
+                float curY = _gY[cur];
+                Vector3 curWorld = new Vector3(
+                    startPos.x + (cx - GRID_R) * CELL_SZ,
+                    curY,
+                    startPos.z + (cz - GRID_R) * CELL_SZ);
+                float dGoal = (goalPos - curWorld).XZ().magnitude;
+                float dyGoal = goalPos.y - curY;
+                bool yOk = (dyGoal >= minDyGoal && dyGoal <= maxDyGoal);
+                bool acrossChasm = (!walkOntoGoal && dGoal <= 2.35f &&
+                    StateExtractor.IsGoalAcrossOpenChasm(curWorld, goalPos, lm, om));
+                if (!acrossChasm)
+                {
+                    float score3d = dGoal + 3.0f * Mathf.Abs(dyGoal);
+                    if (score3d < bestAnyScore)
+                    {
+                        bestAnyScore = score3d;
+                        bestAnyNode = cur;
+                    }
+                    if (yOk && dGoal < bestDist)
+                    {
+                        bestDist = dGoal;
+                        bestNode = cur;
+                        bestYOk = true;
+                    }
+                    if (yOk && ((walkOntoGoal ? (dGoal <= 0.55f) : (dGoal <= 1.25f)) || cur == gIdx))
+                    {
+                        bestNode = cur;
+                        bestYOk = true;
+                        break;
+                    }
+                }
+
+                float cTvX = _gTravX[cur];
+                float cTvZ = _gTravZ[cur];
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = cx + _dx4[d];
+                    int nz = cz + _dz4[d];
+                    if (nx < 0 || nx >= GRID_N || nz < 0 || nz >= GRID_N) continue;
+                    int nIdx = nz * GRID_N + nx;
+                    if (_state[nIdx] == 2) continue;
+
+                    if (_gWalk[nIdx] == 0)
+                    {
+                        Vector3 nWorld = new Vector3(
+                            startPos.x + (nx - GRID_R) * CELL_SZ,
+                            curY,
+                            startPos.z + (nz - GRID_R) * CELL_SZ);
+                        float fy;
+                        Vector2 tv;
+                        byte fl = StateExtractor.ProbeCellFast(nWorld, curY, lm, om, out fy, out tv);
+                        bool stepOk = (Mathf.Abs(fy - curY) <= 0.65f);
+                        if (!stepOk && (fl & 1) != 0 && Mathf.Abs(fy - curY) <= 0.92f)
+                        {
+                            // Midpoint ramp verification for steep staircases (s_wizard_3_1 / 3_2) while rejecting vertical ledges!
+                            Vector3 midPt = new Vector3((curWorld.x + nWorld.x) * 0.5f, (curY + fy) * 0.5f, (curWorld.z + nWorld.z) * 0.5f);
+                            float midFy;
+                            stepOk = StateExtractor.TryGetFloorY(midPt, (curY + fy) * 0.5f, lm, out midFy) &&
+                                     Mathf.Abs(midFy - curY) <= 0.62f && Mathf.Abs(fy - midFy) <= 0.62f;
+                        }
+                        bool walk = ((fl & 1) != 0) && stepOk && !IsOpenChasmPoint(new Vector3(nWorld.x, fy, nWorld.z), fy, lm, om);
+                        // Keep A* waypoints >= 0.22m clear of open cliff edges (relative to node floor `fy` so stairs pass cleanly!)
+                        if (walk)
+                        {
+                            if (IsOpenChasmPoint(new Vector3(nWorld.x + 0.22f, fy, nWorld.z), fy, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x - 0.22f, fy, nWorld.z), fy, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x, fy, nWorld.z + 0.22f), fy, lm, om) ||
+                                IsOpenChasmPoint(new Vector3(nWorld.x, fy, nWorld.z - 0.22f), fy, lm, om))
+                            {
+                                walk = false;
+                            }
+                        }
+                        // Soft-avoid partner's immediate cell
+                        if (walk && (nWorld - matePos).XZ().sqrMagnitude < 0.36f && Mathf.Abs(fy - matePos.y) < 1.0f) walk = false;
+                        _gWalk[nIdx] = walk ? (byte)1 : (byte)2;
+                        if (walk)
+                        {
+                            _gY[nIdx] = fy;
+                            _gTravX[nIdx] = tv.x;
+                            _gTravZ[nIdx] = tv.y;
+                        }
+                    }
+                    if (_gWalk[nIdx] != 1) continue;
+                    if (Mathf.Abs(_gY[nIdx] - curY) > 0.92f) continue;
+
+                    float vAlong = _dx4[d] * cTvX + _dz4[d] * cTvZ;
+                    float stepCost = (vAlong < -2.0f) ? 6.0f : ((vAlong > 2.0f) ? 0.6f : 1.0f);
+                    float tentG = _gScore[cur] + stepCost;
+                    if (tentG < _gScore[nIdx])
+                    {
+                        _parent[nIdx] = cur;
+                        _gScore[nIdx] = tentG;
+                        _fScore[nIdx] = tentG + 0.5f * (Mathf.Abs(nx - gx) + Mathf.Abs(nz - gz));
+                        if (_state[nIdx] == 0)
+                        {
+                            _state[nIdx] = 1;
+                            _openList[openCount++] = nIdx;
+                        }
+                    }
+                }
+            }
+
+            if (!bestYOk) bestNode = bestAnyNode;
+
+            // Reconstruct path from bestNode back to start
+            int len = 0;
+            int trace = bestNode;
+            while (trace != -1 && trace != sIdx && len < t.Waypoints.Length)
+            {
+                int tx = trace % GRID_N;
+                int tz = trace / GRID_N;
+                t.Waypoints[len++] = new Vector3(
+                    startPos.x + (tx - GRID_R) * CELL_SZ,
+                    _gY[trace],
+                    startPos.z + (tz - GRID_R) * CELL_SZ);
+                trace = _parent[trace];
+            }
+            // Reverse in-place so Waypoints[0] is first step from chef
+            for (int i = 0; i < len / 2; i++)
+            {
+                Vector3 tmp = t.Waypoints[i];
+                t.Waypoints[i] = t.Waypoints[len - 1 - i];
+                t.Waypoints[len - 1 - i] = tmp;
+            }
+            t.WaypointCount = len;
+            t.WaypointIdx = 0;
+            // Mark whether local A* actually reached goal proximity ON THE GOAL'S FLOOR (or clipped cleanly at local 15x15 window edge!).
+            // Standing underneath a raised platform (e.g. s_wizard_3_2 Y=0 under Y=1.0 Oven) has bestYOk=false -> falls through to global TryPlanReachPath!
+            float totalGoalDist = (goalPos - startPos).XZ().magnitude;
+            bool clippedAtWindow = bestYOk && (totalGoalDist > (GRID_R - 1) * CELL_SZ) && (bestDist < totalGoalDist - 1.2f);
+            t.PathReachedGoal = (bestYOk && (bestDist <= (walkOntoGoal ? 1.15f : 2.25f))) || clippedAtWindow;
+        }
+
+        private static bool HasClearThrowLOS(Vector3 fromPos, Vector3 toPos)
+        {
+            int tom = StateExtractor.GetThrowObstacleMask();
+            Vector3 a = new Vector3(fromPos.x, fromPos.y + 1.45f, fromPos.z);
+            Vector3 b = new Vector3(toPos.x, toPos.y + 1.45f, toPos.z);
+            Vector3 d = b - a;
+            float dist = d.magnitude;
+            if (dist < 0.9f) return true;
+            // Stop 0.85m short of target center so target station/wall collider does not self-occlude LOS!
+            return !Physics.Raycast(a, d / dist, dist - 0.85f, tom, QueryTriggerInteraction.Ignore);
+        }
+
+        private static Vector3 FindThrowStandPoint(Vector3 pPos, Vector3 tgtPos)
+        {
+            int lm, om;
+            StateExtractor.GetPhysicsMasks(out lm, out om);
+            Vector3 best = tgtPos;
+            float bestCost = 1e9f;
+            Vector3[] dirs = new Vector3[4] { Vector3.forward, Vector3.back, Vector3.right, Vector3.left };
+            for (int di = 0; di < 4; di++)
+            {
+                for (int step = 2; step <= 6; step++)
+                {
+                    Vector3 cand = tgtPos + dirs[di] * (step * 1.15f);
+                    float fy; Vector2 tv;
+                    byte fl = StateExtractor.ProbeCellFast(cand, pPos.y, lm, om, out fy, out tv);
+                    if ((fl & 1) != 0 && HasClearThrowLOS(cand, tgtPos))
+                    {
+                        float c = (cand - pPos).XZ().magnitude + 0.3f * Mathf.Abs(step - 2.5f);
+                        if (c < bestCost) { bestCost = c; best = cand; }
+                    }
+                }
+            }
+            return best;
+        }
+
+    }
+}

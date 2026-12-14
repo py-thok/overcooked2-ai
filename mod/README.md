@@ -1,18 +1,42 @@
 # OC2StateBridge — BepInEx 游戏内原生状态桥与技能执行器（v4）
 
-直接运行在 Overcooked! 2（Unity 2017.4 / Mono）进程内的 BepInEx 插件，提供零静态网格的动态实体采集、9×9 自我中心物理地形网格与 25Hz 纯几何技能执行，支持 Linux 无头多实例并发训练。
+直接运行在 Overcooked! 2（Unity 2017.4 / Mono）进程内的 BepInEx 插件（`net35`），提供零静态网格的动态实体采集、9×9 自我中心物理地形网格与 25Hz 纯几何技能执行，支持 Linux 无头多实例并发训练。
 
-## 模块结构（`mod/OC2StateBridge/src/`）
+## 模块结构（`mod/OC2StateBridge/src/`，共 18 个模块）
+
+核心大类 `StateExtractor`（8 个 `partial` 文件）与 `SkillExecutor`（4 个 `partial` 文件）已按职责域拆分，所有 V4 热路径文件均控制在 ~360–780 行内，便于精确检索与单一真值源维护。
+
+### 1. 入口、通信与会话控制
 
 | 文件 | 职责 |
 | :--- | :--- |
 | `Plugin.cs` | BepInEx 入口、TCP 指令分发与独立后台死锁/空闲看门狗（主线程卡死 >45s 强制 `Environment.Exit(0)`） |
-| `StateServer.cs` | 回环 TCP 文本协议服务（`GET_STATUS` / `GET_V4` / `STEP_SKILL_2P` / `SETUP_2P` / `LOADLEVEL` / `QUIT`） |
+| `StateServer.cs` | 回环 TCP 文本协议服务（`TCP_NODELAY`、零分配复用 `ManualResetEvent`） |
 | `EnvControl.cs` | 2P 本地合作初始化（`SETUP_2P`）、零冻结开场跳过（IntroSkip）、锁步推进与 headless 控制 |
-| `StateExtractor.cs` | 实时场景/厨具/物体（含 `on_cooker` 与 `m_subProgress`）/移动平台采集、零 PhysX 轻量状态探针、9×9 Ego 地形网格 |
-| `SkillExecutor.cs` | 25Hz 纯几何寻路、Pure-Pursuit 导航、悬崖防坠保护（含 `OP_RAW_MOVE`）与严格高亮目标交互 |
-| `InputInjector.cs` | 替换 `PlayerControls.ControlScheme` 输入槽位，切关即刻重挂 |
+| `InputInjector.cs` | 替换 `PlayerControls.ControlScheme` 输入槽位，切关即刻重挂，自动适配相机轴反转与操盘坐标 |
 | `JsonParser.cs` / `JsonWriter.cs` | 零外部依赖轻量 JSON 编解码 |
+
+### 2. 状态采集器（`src/StateExtractor/`，`public static partial class StateExtractor`）
+
+| 文件 | 职责与维护契约 |
+| :--- | :--- |
+| `StateExtractor/StateExtractor.cs` | V4 热路径入口（`CollectStepV4` / `CollectStatus` / `CollectLevelInfoSafe`）及回合、厨师、活体站点、移动平台、9×9 Ego 网格、水槽、火源、订单序列化 |
+| `StateExtractor/StateExtractor.Items.cs` | 地面物品（`WriteItems`）与手持物品（`WriteItem`）序列化，**共享唯一 `WriteUtensilCookMixFields()`**（杜绝手持与地面厨具字段漂移），并负责 `_knownItemIds` 零盲窗新物品即时重扫与真实 `on_cooker`（查 `ServerCookingStation.m_isTurnedOn` / `ServerMixingStation.m_bMixerOn`） |
+| `StateExtractor/StateExtractor.SceneRegistry.cs` | 全场景静态缓存、数据结构、统一 `Time.realtimeSinceStartup` 扫描计时器、站点/自动垂直电梯/下沉地板/运动速度/宿主映射维护，以及**唯一集中式 `InvalidateSceneCache()`** |
+| `StateExtractor/StateExtractor.PhysicsProbes.cs` | 零 GC PhysX 掩码、危险触发区、碰撞体角色缓存、`ProbeCellFast`、`TrySnapToFloor`、窄缝桥接悬崖判定 `IsPointOpenChasm`、障碍射线与移动/下沉地板探测 |
+| `StateExtractor/StateExtractor.Reachability.cs` | 逐厨师实时 PhysX 地面泛洪可达性、传送门路由、抛掷站位搜索、传送带感知全局 Dijkstra 兜底路径规划与单调高水位 `ever_reach_core` |
+| `StateExtractor/StateExtractor.ActionMasks.cs` | 服务端权威合法性掩码（优先直查 `ServerInteractable` / `ServerAttachStation` / `ServerPlayerAttachmentCarrier` / `IHandlePickup` / `IHandlePlacement` / `IHandleCatch`）、幽灵/堆内子盘过滤、传送与坠落失能判定 |
+| `StateExtractor/StateExtractor.Legacy.cs` | 历史全量快照（`Collect` / `CollectStep`）与静态站点/关卡配方/可行走性导出（`CollectStations` / `CollectLevelInfo`），与 V4 热路径彻底隔离 |
+| `StateExtractor/StateExtractor.Reflection.cs` | 缓存反射字段/属性访问器（`GetField` / `GetProp`）与名称/标量转换工具 |
+
+### 3. 技能执行器（`src/SkillExecutor/`，`public static partial class SkillExecutor`）
+
+| 文件 | 职责与维护契约 |
+| :--- | :--- |
+| `SkillExecutor/SkillExecutor.cs` | 技能操作码、`ChefTask` 状态、宏步生命周期（`Cancel` / `StartSkillStep` / `InitTask` / `Tick` 含 `Phase 1/2` 结算宽限 `+0.35s` 防中断撤销）、`ClientTime` 同步、3D 与操盘平台 `ComputeChanged` |
+| `SkillExecutor/SkillExecutor.StepChef.cs` | 逐厨师状态机（`WAIT`、`RAW_MOVE` & 操盘驾驶、垂直电梯乘梯、传送门走入、`THROW_AT`、`WORK`、近场高亮闭环伺服）及 `Server*` 优先目标/持物读取工具 |
+| `SkillExecutor/SkillExecutor.CliffGuard.cs` | **唯一防坠与运动安全真值源**：`IsSafeStepDirection`、`IsSafeEffectiveMove`、**共享 `ComputeTravelatorCompensatedMove`**（`OP_RAW_MOVE` 与 `NavigateToward` 共用，精确油门缩放避免高速传送带甩出）、速度自适应动量刹车、6.6m 冲刺包络、下沉地板逃逸与空闲/卡死防坠保护 |
+| `SkillExecutor/SkillExecutor.Navigation.cs` | 零 GC 15×15 动态局部 PhysX A\*、Pure-Pursuit `NavigateToward`（含全局可达图 Dijkstra 回退）与抛掷视线/站位搜索 |
 
 ## 核心协议指令
 

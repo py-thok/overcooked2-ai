@@ -688,9 +688,14 @@ class NativeObsBuilderV4:
         v[44] = min(n_pots_multi / 3.0, 2.0)
         v[45] = min(n_plated_cooked_ings / 4.0, 2.0)
 
-        # [46..47]: Strictly 0.0 — reversible platform displacement is a Noisy-TV exploit (caused 79-94% terminal
-        # camping on MovingPlatform2-5!). Genuine downstream progress unlocked by docking platforms (new crates,
-        # chopping, cooking, plating) already drives RND x NGU cleanly without camping at the terminal!
+        # [46..47]: Monotonic per-episode geometric reachability expansion (exported by C# `ever_reach_core`).
+        # Strictly non-decreasing within an episode -> immune to reversible platform-wiggle & periodic-bridge
+        # Cartesian Noisy-TV, 100% D4-invariant & held-item independent, while providing genuine curiosity
+        # when docking a MovingPlatform or riding a vertical lift unlocks previously unreachable core stations!
+        erc = state.get("ever_reach_core")
+        if isinstance(erc, (list, tuple)) and len(erc) >= 2:
+            v[46] = min(float(erc[0] or 0.0) / 20.0, 2.0)
+            v[47] = min(float(erc[1] or 0.0) / 20.0, 2.0)
         return v
 
     def _build_ego_grid(
@@ -890,13 +895,41 @@ class NativeObsBuilderV4:
                 h_is_dirty = bool(held.get("is_dirty_stack")) or ("dirty" in h_nm)
                 h_is_ext = bool(held.get("is_extinguisher")) or ("extinguisher" in h_nm)
                 h_is_pl = (not h_is_dirty) and (bool(held.get("is_plate")) or bool(held.get("is_clean_stack")) or ("plate" in h_nm))
+                h_is_workable = bool(held.get("is_workable")) or (held.get("work_progress") is not None)
+                h_is_ut = (not h_is_pl) and (not h_is_dirty) and (not h_is_ext) and (not h_is_workable) and (
+                    (str(held.get("kind", "")) == "utensil")
+                    or bool(held.get("is_utensil"))
+                    or bool(held.get("is_cookable_prep"))
+                    or ("cook_time" in held)
+                    or ("mix_time" in held)
+                )
+                h_is_cooked = bool(held.get("is_cooked", False))
+                h_is_mixed = bool(held.get("is_mixed", False))
+                h_is_overmixed = bool(held.get("is_overmixed", False))
                 ent[i, 52] = 1.0 if h_is_pl else (-1.0 if h_is_ext else 0.5)
-                ent[i, 53] = 1.0 if h_is_dirty else 0.0
-                ent[i, 54] = 1.0 if held.get("is_workable") else 0.0
-                ent[i, 61] = 1.0 if held.get("is_throwable") else 0.0
+                ent[i, 53] = 1.0 if (h_is_dirty or h_is_overmixed) else 0.0
+                ent[i, 54] = 1.0 if h_is_workable else 0.0
+                ent[i, 61] = 1.0 if (held.get("is_throwable") or held.get("is_cookable_prep")) else 0.0
                 on = held.get("order_node")
-                if on:
-                    sl = self._slot_of(on)
+                h_cn = canonical_ingredient_name(str(on)) if on else ""
+                h_is_finished_chop = (not h_is_pl) and (not h_is_ut) and (not h_is_ext) and (not h_is_dirty) and (not h_is_workable) and bool(h_cn) and (h_cn in self.choppable_ings)
+                h_wp = float(held.get("work_progress") or 0.0) if h_is_workable else (1.0 if h_is_finished_chop else 0.0)
+                ent[i, 55] = _clip(h_wp, 0.0, 1.0)
+                if "cook_time" in held:
+                    ct_h = max(float(held.get("cook_time", 12.0) or 12.0), 1.0)
+                    ent[i, 56] = _clip(float(held.get("cook_progress", 0.0) or 0.0) / ct_h, 0.0, 2.5)
+                if "mix_time" in held:
+                    mt_h = max(float(held.get("mix_time", 12.0) or 12.0), 1.0)
+                    ent[i, 57] = _clip(float(held.get("mix_progress", 0.0) or 0.0) / mt_h, 0.0, 2.5)
+                raw_hcs = held.get("cook_step") or held.get("cook_station_type")
+                if raw_hcs:
+                    hcs = canonical_cook_step(str(raw_hcs))
+                    if hcs in COOK_STEP_TO_IDX:
+                        ent[i, 22 + COOK_STEP_TO_IDX[hcs]] = 1.0
+                if "mix_time" in held:
+                    ent[i, 22 + COOK_STEP_TO_IDX["Mixer"]] = 1.0
+                if h_cn:
+                    sl = self._slot_of(h_cn)
                     if sl >= 0:
                         ent[i, 28 + sl] = 1.0
                 c_items, cooked, mixed, burned, cs = _flatten_assembled_contents(held.get("contents"))
@@ -904,14 +937,17 @@ class NativeObsBuilderV4:
                     sl = self._slot_of(ing)
                     if sl >= 0:
                         ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 2.0)
-                        if ic:
+                        if ic or h_is_cooked:
                             ent[i, 36 + sl] = 1.0
-                        if im:
+                        if im or h_is_mixed:
                             ent[i, 44 + sl] = 1.0
                 if cs in COOK_STEP_TO_IDX:
                     ent[i, 22 + COOK_STEP_TO_IDX[cs]] = 1.0
-                ent[i, 58] = 1.0 if (cooked or mixed) else 0.0
-                if burned or bool(held.get("is_burning", False)):
+                if cooked or h_is_cooked or h_is_finished_chop:
+                    ent[i, 58] = 1.0
+                elif mixed or h_is_mixed:
+                    ent[i, 58] = 0.5
+                if burned or bool(held.get("is_burning", False)) or h_is_overmixed:
                     ent[i, 53] = 1.0
 
         orders = state.get("orders") or []
@@ -1143,6 +1179,13 @@ class NativeObsBuilderV4:
             ent[i, 60] = 1.0 if has_item else 0.0
             ent[i, 61] = 1.0 if (st.get("is_drying") or st.get("is_terminal") or st.get("throwable") or st.get("is_cookable_prep")) else 0.0
             ent[i, 62] = 1.0 if (st.get("is_portal") or st.get("is_switch")) else 0.0
+            # Pure vertical D4-invariant lift observability: target-floor delta-Y & live vertical velocity vy
+            if skind == "switch_portal" and (st.get("is_lift") or (st.get("vy") is not None)):
+                ep_l = st.get("exit_pos")
+                if ep_l and len(ep_l) >= 3:
+                    ent[i, 55] = _clip((float(ep_l[1]) - sty) / 3.0, -1.5, 1.5)
+                if st.get("vy") is not None:
+                    ent[i, 56] = _clip(float(st.get("vy") or 0.0) / 3.0, -2.0, 2.0)
 
             sink_dirty_here = 0
             if skind == "washing":
@@ -1324,7 +1367,9 @@ class NativeObsBuilderV4:
             if "mix_time" in it:
                 mt = max(float(it.get("mix_time", 12.0) or 12.0), 1.0)
                 ent[i, 57] = _clip(float(it.get("mix_progress", 0.0) or 0.0) / mt, 0.0, 2.5)
-            ent[i, 58] = 1.0 if (it.get("is_cooked") or it.get("is_mixed") or is_finished_chop) else 0.0
+            it_is_cooked = bool(it.get("is_cooked", False))
+            it_is_mixed = bool(it.get("is_mixed", False))
+            ent[i, 58] = 1.0 if (it_is_cooked or is_finished_chop) else (0.5 if it_is_mixed else 0.0)
             ent[i, 59] = float(it.get("fire_strength", 1.0) if is_on_fire else 0.0)
             # CRITICAL v4.1 PHYSICAL FEATURE: ent[60] = exact `on_cooker` for utensils/cookables, or plate_count for plates!
             ent[i, 60] = (1.0 if on_cooker else 0.0) if is_utensil else (min(float(it.get("plate_count", 1) or 1) / 4.0, 2.0) if is_plate else 0.0)
@@ -1350,14 +1395,16 @@ class NativeObsBuilderV4:
                     sl = self._slot_of(ing)
                     if sl >= 0:
                         ent[i, 28 + sl] = min(ent[i, 28 + sl] + 1.0, 3.0)
-                        if ic:
+                        if ic or it_is_cooked:
                             ent[i, 36 + sl] = 1.0
-                        if im:
+                        if im or it_is_mixed:
                             ent[i, 44 + sl] = 1.0
                 if cs2 in COOK_STEP_TO_IDX:
                     ent[i, 22 + COOK_STEP_TO_IDX[cs2]] = 1.0
-                if cooked or mixed:
+                if cooked:
                     ent[i, 58] = 1.0
+                elif mixed and ent[i, 58] < 0.5:
+                    ent[i, 58] = 0.5
                 if burned:
                     ent[i, 53] = 1.0
 
@@ -1463,21 +1510,64 @@ class NativeObsBuilderV4:
                 _emit_station(c, throw_only=True)
                 chosen_ids.add(int(c.get("id") or 0))
 
+        # Reachable + flow-direction-diverse empty conveyor selection (mirrors empty_counters reachability priority
+        # and guarantees every reachable belt direction — e.g. s_city_h8 eastbound pass belt — gets represented!).
+        def _conv_dir_bucket(st_c: Dict[str, Any]) -> int:
+            cn = st_c.get("conv_next")
+            if not cn or len(cn) < 3:
+                return 4
+            p_c = st_c["pos"]
+            cdx = float(cn[0]) - float(p_c[0])
+            cdz = float(cn[2]) - float(p_c[2])
+            if abs(cdx) >= abs(cdz):
+                if cdx > 0.2:
+                    return 0
+                if cdx < -0.2:
+                    return 1
+            else:
+                if cdz > 0.2:
+                    return 2
+                if cdz < -0.2:
+                    return 3
+            return 4
+
         empty_conveyors.sort(key=lambda x: x[0])
         chosen_conv: List[Dict[str, Any]] = []
         chosen_conv_ids: set[int] = set()
+        seen_conv_dirs: set[int] = set()
         if pinned_id != 0:
             for _, st in empty_conveyors:
                 cid = int(st.get("id") or 0)
                 if cid == pinned_id:
                     chosen_conv.append(st)
                     chosen_conv_ids.add(cid)
+                    seen_conv_dirs.add(_conv_dir_bucket(st))
                     break
-        for _, st in empty_conveyors:
-            if len(chosen_conv) >= MAX_EMPTY_CONVEYORS:
-                break
-            cid = int(st.get("id") or 0)
-            if cid not in chosen_conv_ids:
+        for only_reachable_conv in (True, False):
+            # Pass 1: pick the nearest conveyor from each distinct flow direction in this reachability tier
+            for _, st in empty_conveyors:
+                if len(chosen_conv) >= MAX_EMPTY_CONVEYORS:
+                    break
+                cid = int(st.get("id") or 0)
+                if cid in chosen_conv_ids:
+                    continue
+                if only_reachable_conv and ("p_int" in st) and not (int(st["p_int"]) & self_bit):
+                    continue
+                db = _conv_dir_bucket(st)
+                if db in seen_conv_dirs:
+                    continue
+                chosen_conv.append(st)
+                chosen_conv_ids.add(cid)
+                seen_conv_dirs.add(db)
+            # Pass 2: fill any remaining slots by nearest d3 in this reachability tier
+            for _, st in empty_conveyors:
+                if len(chosen_conv) >= MAX_EMPTY_CONVEYORS:
+                    break
+                cid = int(st.get("id") or 0)
+                if cid in chosen_conv_ids:
+                    continue
+                if only_reachable_conv and ("p_int" in st) and not (int(st["p_int"]) & self_bit):
+                    continue
                 chosen_conv.append(st)
                 chosen_conv_ids.add(cid)
         for st in chosen_conv:

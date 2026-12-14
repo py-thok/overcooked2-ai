@@ -1,7 +1,7 @@
 # 02 — RAW_MOVE 扁平 Softmax 熵套利：`+ln 8` 补贴与宏步时长放大
 
 > **关联红线**：[Gate C `op[M] > 25%`](../04_DESIGN_AUDIT_AND_INVARIANTS.md#L116)
-> **涉及代码**：[native_obs.py](../../oc2_rl/real_native/native_obs.py#L72) · [train_native_real.py](../../oc2_rl/real_native/train_native_real.py#L180) · [native_env.py](../../oc2_rl/real_native/native_env.py#L55) · [SkillExecutor.cs](../../mod/OC2StateBridge/src/SkillExecutor.cs#L169) · [real_plr.py](../../oc2_rl/real_native/real_plr.py#L119)
+> **涉及代码**：[native_obs.py](../../oc2_rl/real_native/native_obs.py#L72) · [train_native_real.py](../../oc2_rl/real_native/train_native_real.py#L180) · [native_env.py](../../oc2_rl/real_native/native_env.py#L55) · [SkillExecutor.cs](../../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.cs#L139) · [real_plr.py](../../oc2_rl/real_native/real_plr.py#L119)
 > **状态**：链式熵去偏已随 v4.7 提交（`45d76a5`，未 A/B 验证）；宏步 `dt` 归一化仍开放
 > **最后更新**：2026-12-14
 
@@ -170,7 +170,7 @@ H_{\text{macro}}
 
 ### 4.1 执行器把 `RAW_MOVE` 压成短步
 
-[SkillExecutor.cs:166-170](../../mod/OC2StateBridge/src/SkillExecutor.cs#L166-L170)：
+[SkillExecutor.cs:138-142](../../mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.cs#L138-L142)：
 
 ```csharp
 // If both are WAIT, run a short 0.24s tick so game timers/pots progress smoothly

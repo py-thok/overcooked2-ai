@@ -1,0 +1,960 @@
+using System;
+using System.Collections;
+using System.Reflection;
+using System.Text;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace OC2StateBridge
+{
+    /// <summary>
+    /// Centralized per-scene caches, structs, unified realtime scan timers, station/lift/motion/host/chef registries, and the single authoritative InvalidateSceneCache().
+    /// </summary>
+    public static partial class StateExtractor
+    {
+        private static GameObject[] _players = new GameObject[0];
+        private static float _nextPlayerScan;
+        private static GridManager _grid;
+        private static float _nextGridScan;
+        private static ServerCookingHandler[] _cookers = new ServerCookingHandler[0];
+        private static float _nextCookerScan;
+        private static ServerMixingHandler[] _mixers = new ServerMixingHandler[0];
+        private static float _nextMixerScan;
+        private static ServerWashingStation[] _sinks = new ServerWashingStation[0];
+        private static float _nextSinkScan;
+        private static PhysicalAttachment[] _items = new PhysicalAttachment[0];
+        private static float _nextItemScan;
+        private static int _seq;
+        private static string _stationsJson = "{}";
+        private static float _nextStationScan;
+        private static string _levelInfoJson = "{}";
+        private static float _nextLevelInfoScan;
+        private static System.Collections.Generic.HashSet<int> _heldIds = new System.Collections.Generic.HashSet<int>();
+        private static string _cachedScene = "";
+
+        // v4 zero-GC dynamic scene registries & PhysX NonAlloc scratch buffers
+        private struct CachedStationInfo
+        {
+            public GameObject Go;
+            public int Id;
+            public ClientAttachStation AttachStation;
+            public ServerAttachStation ServerAttach;
+            public Teleportal Portal;
+            public ServerConveyorStation Conveyor;
+            public Terminal TerminalComp;
+            public CookingStation CookerComp;
+            public ServerCookingStation ServerCooker;
+            public ServerMixingStation ServerMixer;
+            public bool IsMixingStation;
+            public bool IsSwitch;
+            public bool IsCannon;
+            public string Kind;
+            public string Spawns;
+            public bool Choppable;
+            public bool Throwable;
+            public bool IsPrep;
+            public bool IsCookablePrep;
+            public string CookerType;
+            public bool IsDrying;
+            public bool IsFlammable;
+            public bool AcceptsPlayer;
+            public bool AcceptsItem;
+            public bool IsDyn;
+            public bool IsLift;
+            public Collider LiftCol;
+        }
+        private struct CachedPlatformInfo
+        {
+            public GameObject Go;
+            public int Id;
+            public string Name;
+            public bool IsRotation;
+            public Vector3 InitPos;
+            public float InitRotY;
+        }
+        private static readonly System.Collections.Generic.List<CachedStationInfo> _v4Stations = new System.Collections.Generic.List<CachedStationInfo>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationInitPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector3> _v4StationPrevPos = new System.Collections.Generic.Dictionary<int, Vector3>(128);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4StationVel = new System.Collections.Generic.Dictionary<int, Vector2>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4StationVy = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.HashSet<int> _v4StationDynNow = new System.Collections.Generic.HashSet<int>();
+        private static float _v4MotionPrevTime = -1f;
+        // Pure-physics automatic vertical elevator & sinking-floor registry (station-less ground-layer slabs)
+        private static readonly System.Collections.Generic.List<Collider> _v4LiftCandCols = new System.Collections.Generic.List<Collider>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMinY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftPrevY = new System.Collections.Generic.Dictionary<int, float>(64);
+        private static float _v4LiftPrevTime = -1f;
+        private static readonly System.Collections.Generic.Dictionary<int, Collider> _v4LiftColById = new System.Collections.Generic.Dictionary<int, Collider>(8);
+        private static readonly System.Collections.Generic.HashSet<int> _v4LiftIds = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.HashSet<int> _v4SinkingColIds = new System.Collections.Generic.HashSet<int>();
+        // Monotonic per-episode geometric reachability high-water marks (pure geometry, independent of held items)
+        private static readonly System.Collections.Generic.HashSet<int> _everReachCore0 = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.HashSet<int> _everReachCore1 = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.HashSet<int> _everReachCoreUnion = new System.Collections.Generic.HashSet<int>();
+        private static int _everReachBothCount = 0;
+        private static readonly System.Collections.Generic.List<CachedPlatformInfo> _v4Platforms = new System.Collections.Generic.List<CachedPlatformInfo>(16);
+        private static readonly System.Collections.Generic.Dictionary<int, int> _itemHostIdx = new System.Collections.Generic.Dictionary<int, int>(64);
+        private static readonly System.Collections.Generic.HashSet<int> _knownItemIds = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.Dictionary<int, GameObject> _objById = new System.Collections.Generic.Dictionary<int, GameObject>(256);
+        private static readonly System.Collections.Generic.HashSet<int> _onFireIds = new System.Collections.Generic.HashSet<int>();
+        private static readonly System.Collections.Generic.List<ServerFlammable> _liveFires = new System.Collections.Generic.List<ServerFlammable>(32);
+        private static readonly ServerPlayerAttachmentCarrier[] _chefCarriers = new ServerPlayerAttachmentCarrier[2];
+        private static readonly GameObject[] _chefHeldObjs = new GameObject[2];
+        private static readonly bool[] _chefCanThrow = new bool[2];
+        private static float _nextV4StationScan = 0f;
+        private static string _v4StationScene = "";
+
+
+        private struct CachedItemComps
+        {
+            public string CleanName;
+            public string Kind;
+            public string OrderNodeName;
+            public bool IsPrep;
+            public bool IsCookPrep;
+            public bool HasContents;
+            public ServerThrowableItem ThrowableItem;
+            public Plate Plate;
+            public ServerPlate ServerPlate;
+            public CleanPlateStack CleanStack;
+            public DirtyPlateStack DirtyStack;
+            public ServerStack ServerStack;
+            public ServerCookingHandler CookHandler;
+            public ServerMixingHandler MixHandler;
+            public ServerFlammable Flammable;
+            public ClientPlateStackBase PlateStackBase;
+            public ClientWorkableItem ClientWorkable;
+            public ServerWorkableItem ServerWorkable;
+            public WorkableItem WorkableItem;
+            public IHandleCatch Catcher;
+        }
+        private static readonly System.Collections.Generic.Dictionary<int, CachedItemComps> _itemCompCache =
+            new System.Collections.Generic.Dictionary<int, CachedItemComps>(128);
+        // Lowest walkable reference height of the current scene (min station y), refreshed with the station cache.
+        // Used to detect chefs that fell into a chasm / are waiting for respawn far below the kitchen floor.
+        private static float _sceneMinFloorY = float.NaN;
+        // Per-scene Collider InstanceID role cache: avoids repeated GetComponentInParent calls in ProbeCellFast!
+        // bit0=isRespawn, bit1=ignoreAsFloor, bit2=ignoreAsObstacle, bit3=hasTravelator
+        private static readonly System.Collections.Generic.Dictionary<int, byte> _colRoleCache =
+            new System.Collections.Generic.Dictionary<int, byte>(512);
+        private static readonly System.Collections.Generic.Dictionary<int, Travelator> _colTravCache =
+            new System.Collections.Generic.Dictionary<int, Travelator>(32);
+
+        public static float LastCollectMs;
+
+
+
+        public static void InvalidateSceneCache()
+        {
+            _cachedScene = "";
+            _v4StationScene = "";
+            _cachedMaskScene = "";
+            _nextV4StationScan = 0f;
+            _nextPlayerScan = 0f;
+            _nextGridScan = 0f;
+            _nextStationScan = 0f;
+            _nextLevelInfoScan = 0f;
+            _nextCookerScan = 0f;
+            _nextMixerScan = 0f;
+            _nextSinkScan = 0f;
+            _nextItemScan = 0f;
+            _players = new GameObject[0];
+            _v4Stations.Clear();
+            _v4StationInitPos.Clear();
+            _v4StationPrevPos.Clear();
+            _v4StationVel.Clear();
+            _v4StationVy.Clear();
+            _v4StationDynNow.Clear();
+            _v4MotionPrevTime = -1f;
+            _v4LiftCandCols.Clear();
+            _v4LiftMinY.Clear();
+            _v4LiftMaxY.Clear();
+            _v4LiftPrevY.Clear();
+            _v4LiftPrevTime = -1f;
+            _v4LiftColById.Clear();
+            _v4LiftIds.Clear();
+            _v4SinkingColIds.Clear();
+            _everReachCore0.Clear();
+            _everReachCore1.Clear();
+            _everReachCoreUnion.Clear();
+            _everReachBothCount = 0;
+            _v4Platforms.Clear();
+            _itemHostIdx.Clear();
+            _knownItemIds.Clear();
+            _objById.Clear();
+            _onFireIds.Clear();
+            _liveFires.Clear();
+            _colRoleCache.Clear();
+            _colTravCache.Clear();
+            _itemCompCache.Clear();
+            _hazardCols.Clear();
+            _hazardBounds.Clear();
+            _hazardBoundsFrame = -1;
+            _cachedHazardMask = 0;
+            _sceneMinFloorY = float.NaN;
+            _reachValid = false;
+            _reachCells[0].Clear();
+            _reachCells[1].Clear();
+            _reachFirstPortal[0].Clear();
+            _reachFirstPortal[1].Clear();
+            _reachTrav[0].Clear();
+            _reachTrav[1].Clear();
+            _probeCache.Clear();
+            _probeTravCache.Clear();
+        }
+
+        public static bool TryGetNearestPilotedPlatform(Vector3 chefPos, out GameObject platGo, out Vector3 platPos, out float platRotY)
+        {
+            platGo = null;
+            platPos = Vector3.zero;
+            platRotY = 0f;
+            float bestD2 = 3.5f * 3.5f;
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null || st.TerminalComp == null || st.TerminalComp.m_pilotableObject == null) continue;
+                Vector3 d = st.Go.transform.position - chefPos;
+                d.y = 0f;
+                float d2 = d.sqrMagnitude;
+                if (d2 < bestD2)
+                {
+                    bestD2 = d2;
+                    platGo = st.TerminalComp.m_pilotableObject.gameObject;
+                }
+            }
+            if (platGo == null && _v4Platforms.Count > 0)
+            {
+                float bestP2 = 1e9f;
+                for (int i = 0; i < _v4Platforms.Count; i++)
+                {
+                    GameObject g = _v4Platforms[i].Go;
+                    if (g == null || !g.activeInHierarchy) continue;
+                    Vector3 d = g.transform.position - chefPos;
+                    d.y = 0f;
+                    if (d.sqrMagnitude < bestP2) { bestP2 = d.sqrMagnitude; platGo = g; }
+                }
+            }
+            if (platGo != null)
+            {
+                platPos = platGo.transform.position;
+                platRotY = platGo.transform.eulerAngles.y;
+                return true;
+            }
+            return false;
+        }
+
+
+
+        public static GameObject TryGetObjectById(int id)
+        {
+            GameObject go;
+            if (_objById.TryGetValue(id, out go) && go != null) return go;
+            return null;
+        }
+
+        public static GameObject[] GetPlayersCached(bool forceRescan)
+        {
+            if (forceRescan || _players == null || _players.Length < 2 || Time.realtimeSinceStartup >= _nextPlayerScan)
+            {
+                _nextPlayerScan = Time.realtimeSinceStartup + 1.0f;
+                try { _players = GameObject.FindGameObjectsWithTag("Player"); }
+                catch { _players = new GameObject[0]; }
+                Array.Sort(_players, delegate (GameObject a, GameObject b)
+                {
+                    return string.CompareOrdinal(a.name, b.name);
+                });
+            }
+            return _players;
+        }
+
+
+
+        private static CachedItemComps GetCachedItemComps(GameObject go)
+        {
+            int iid = go.GetInstanceID();
+            CachedItemComps ci;
+            if (_itemCompCache.TryGetValue(iid, out ci)) return ci;
+            ci = new CachedItemComps();
+            ci.CleanName = CleanName(go.name);
+            ci.Plate = go.GetComponent<Plate>();
+            ci.ServerPlate = go.GetComponent<ServerPlate>();
+            ci.CleanStack = go.GetComponent<CleanPlateStack>();
+            ci.DirtyStack = go.GetComponent<DirtyPlateStack>();
+            ci.ServerStack = go.GetComponent<ServerStack>();
+            ci.IsPrep = go.GetComponent<PreparationContainer>() != null;
+            ci.IsCookPrep = go.GetComponent<CookablePreparationContainer>() != null;
+            bool hasCookCont = go.GetComponent<CookableContainer>() != null;
+            bool hasMixCont = go.GetComponent<MixableContainer>() != null;
+            ci.HasContents = (ci.Plate != null || hasCookCont || hasMixCont || ci.IsPrep);
+            if (ci.DirtyStack != null) ci.Kind = "dirty_plate_stack";
+            else if (ci.CleanStack != null) ci.Kind = "clean_plate_stack";
+            else if (ci.Plate != null) ci.Kind = "plate";
+            else if (hasCookCont || hasMixCont) ci.Kind = "utensil";
+            else if (go.GetComponent<CarryableItem>() != null) ci.Kind = "carryable";
+            else ci.Kind = "object";
+            ci.OrderNodeName = GetOrderNodeName(go);
+            ci.ThrowableItem = go.GetComponent<ServerThrowableItem>();
+            ci.CookHandler = go.GetComponent<ServerCookingHandler>();
+            ci.MixHandler = go.GetComponent<ServerMixingHandler>();
+            ci.Flammable = go.GetComponent<ServerFlammable>();
+            ci.PlateStackBase = go.GetComponent<ClientPlateStackBase>();
+            ci.ClientWorkable = go.GetComponent<ClientWorkableItem>();
+            ci.ServerWorkable = go.GetComponent<ServerWorkableItem>();
+            ci.WorkableItem = go.GetComponent<WorkableItem>();
+            try { ci.Catcher = go.RequestInterface<IHandleCatch>(); } catch { ci.Catcher = null; }
+            _itemCompCache[iid] = ci;
+            return ci;
+        }
+
+
+
+        private static void EnsureV4StationsCache(string curScene, bool forceScan)
+        {
+            if (forceScan || curScene != _v4StationScene || Time.realtimeSinceStartup >= _nextV4StationScan)
+            {
+                RebuildV4StationsCache(curScene);
+            }
+        }
+
+        public static bool IsLiftId(int id)
+        {
+            return _v4LiftIds.Contains(id);
+        }
+
+        public static Vector3 GetLiftSurfacePosById(int id, GameObject fallbackGo)
+        {
+            Collider c;
+            if (_v4LiftColById.TryGetValue(id, out c) && c != null)
+            {
+                Bounds b = c.bounds;
+                return new Vector3(b.center.x, b.max.y, b.center.z);
+            }
+            return fallbackGo != null ? fallbackGo.transform.position : Vector3.zero;
+        }
+
+        private static bool HasStationsAtBothElevations(float minY, float maxY)
+        {
+            bool hasLow = false, hasHigh = false;
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.IsLift || st.Go == null || !st.Go.activeInHierarchy) continue;
+                float sy = st.Go.transform.position.y;
+                if (Mathf.Abs(sy - minY) <= 0.85f) hasLow = true;
+                if (Mathf.Abs(sy - maxY) <= 0.85f) hasHigh = true;
+                if (hasLow && hasHigh) return true;
+            }
+            return false;
+        }
+
+        internal static void UpdateAutomaticLiftTracking()
+        {
+            float nowT = Time.time;
+            float dtLift = (_v4LiftPrevTime >= 0f) ? (nowT - _v4LiftPrevTime) : 0f;
+            if (_v4LiftPrevTime >= 0f && dtLift <= 1e-3f)
+            {
+                return;
+            }
+            bool hasDt = (dtLift > 1e-3f && dtLift < 5.0f);
+            _v4LiftPrevTime = nowT;
+            _v4SinkingColIds.Clear();
+            for (int i = 0; i < _v4LiftCandCols.Count; i++)
+            {
+                Collider col = _v4LiftCandCols[i];
+                if (col == null || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
+                int id = col.GetInstanceID();
+                Bounds b = col.bounds;
+                float topY = b.max.y;
+                float prevY;
+                float vy = 0f;
+                if (hasDt && _v4LiftPrevY.TryGetValue(id, out prevY))
+                {
+                    vy = (topY - prevY) / dtLift;
+                }
+                if (hasDt || !_v4LiftPrevY.ContainsKey(id))
+                {
+                    _v4LiftPrevY[id] = topY;
+                }
+                float minY, maxY;
+                if (!_v4LiftMinY.TryGetValue(id, out minY)) { minY = topY; _v4LiftMinY[id] = topY; }
+                if (!_v4LiftMaxY.TryGetValue(id, out maxY)) { maxY = topY; _v4LiftMaxY[id] = topY; }
+                if (topY < minY) { minY = topY; _v4LiftMinY[id] = minY; }
+                if (topY > maxY) { maxY = topY; _v4LiftMaxY[id] = maxY; }
+
+                if (_v4LiftIds.Contains(id)) continue;
+                float spanY = maxY - minY;
+                // Require >= 0.55m vertical travel so gently bobbing balloons (s_balloon_6_4) & river/swamp rafts
+                // (~0.05-0.25m) are NEVER misclassified as sinking bridges (s_space_6_2 drops > 1.0m into void!).
+                if (spanY < 0.55f || spanY > 6.5f) continue;
+
+                // Pure-physics distinction:
+                //   - Connects 2+ station elevations (spanY >= 0.80m) -> rideable automatic vertical lift (e.g. s_city_h3)
+                //   - Sinks into empty void (no stations at lower elevation, e.g. s_space_6_2 disappearing bridges) ->
+                //     mark immediately as retracting/sinking non-walkable hazard!
+                bool bothElev = (spanY >= 0.80f) && HasStationsAtBothElevations(minY, maxY);
+                if (!bothElev)
+                {
+                    if ((topY < maxY - 0.18f) || (topY < maxY - 0.06f && vy < -0.18f))
+                    {
+                        _v4SinkingColIds.Add(id);
+                    }
+                    continue;
+                }
+
+                // Deduplicate multi-collider lifts sharing the same shaft (within 2.6m XZ)
+                bool dup = false;
+                for (int k = 0; k < _v4Stations.Count; k++)
+                {
+                    if (_v4Stations[k].IsLift && _v4Stations[k].LiftCol != null)
+                    {
+                        Bounds ob = _v4Stations[k].LiftCol.bounds;
+                        float dx = b.center.x - ob.center.x;
+                        float dz = b.center.z - ob.center.z;
+                        if (dx * dx + dz * dz < 2.6f * 2.6f) { dup = true; break; }
+                    }
+                }
+                if (dup) continue;
+
+                _v4LiftIds.Add(id);
+                _v4LiftColById[id] = col;
+                CachedStationInfo li = new CachedStationInfo();
+                li.Go = col.gameObject;
+                li.Id = id;
+                li.Kind = "switch_portal";
+                li.Spawns = "";
+                li.CookerType = "";
+                li.AcceptsPlayer = true;
+                li.AcceptsItem = false;
+                li.IsDyn = true;
+                li.IsLift = true;
+                li.LiftCol = col;
+                _v4Stations.Add(li);
+                Vector3 lp = new Vector3(b.center.x, topY, b.center.z);
+                if (!_v4StationInitPos.ContainsKey(id)) _v4StationInitPos[id] = lp;
+            }
+        }
+
+        private static void RefreshStationMotion(bool sceneChanged)
+        {
+            UpdateAutomaticLiftTracking();
+            float nowT = Time.time;
+            float dt = (!sceneChanged && _v4MotionPrevTime >= 0f) ? (nowT - _v4MotionPrevTime) : 0f;
+            if (sceneChanged)
+            {
+                _v4StationPrevPos.Clear();
+                _v4StationVel.Clear();
+                _v4StationVy.Clear();
+                _v4MotionPrevTime = nowT;
+            }
+            bool updateVel = (!sceneChanged && dt > 1e-3f && dt < 5.0f);
+            if (updateVel)
+            {
+                _v4MotionPrevTime = nowT;
+                _v4StationVel.Clear();
+                _v4StationVy.Clear();
+            }
+            else if (dt >= 5.0f || _v4MotionPrevTime < 0f)
+            {
+                _v4MotionPrevTime = nowT;
+                _v4StationVel.Clear();
+                _v4StationVy.Clear();
+            }
+            _v4StationDynNow.Clear();
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null || !st.Go.activeInHierarchy) continue;
+                Vector3 pos = (st.IsLift && st.LiftCol != null)
+                    ? new Vector3(st.LiftCol.bounds.center.x, st.LiftCol.bounds.max.y, st.LiftCol.bounds.center.z)
+                    : ((st.Portal != null && st.Portal.m_teleportPoint != null)
+                        ? st.Portal.m_teleportPoint.position
+                        : st.Go.transform.position);
+                bool dynNow = st.IsDyn;
+                Vector3 ipos;
+                if (!dynNow && _v4StationInitPos.TryGetValue(st.Id, out ipos) && (pos - ipos).sqrMagnitude > 0.04f)
+                {
+                    dynNow = true;
+                }
+                Vector3 ppos;
+                if (updateVel && _v4StationPrevPos.TryGetValue(st.Id, out ppos))
+                {
+                    float vx = Mathf.Clamp((pos.x - ppos.x) / dt, -10f, 10f);
+                    float vy = Mathf.Clamp((pos.y - ppos.y) / dt, -10f, 10f);
+                    float vz = Mathf.Clamp((pos.z - ppos.z) / dt, -10f, 10f);
+                    if (vx * vx + vy * vy + vz * vz > 0.0025f)
+                    {
+                        dynNow = true;
+                    }
+                    if (dynNow)
+                    {
+                        _v4StationVel[st.Id] = new Vector2(vx, vz);
+                        _v4StationVy[st.Id] = vy;
+                    }
+                }
+                else if (!updateVel && (_v4StationVel.ContainsKey(st.Id) || _v4StationVy.ContainsKey(st.Id)))
+                {
+                    dynNow = true;
+                }
+                if (dynNow)
+                {
+                    _v4StationDynNow.Add(st.Id);
+                }
+                if (sceneChanged || updateVel || !_v4StationPrevPos.ContainsKey(st.Id))
+                {
+                    _v4StationPrevPos[st.Id] = pos;
+                }
+            }
+        }
+
+
+
+        private static bool StationHasItem(CachedStationInfo st)
+        {
+            if (st.ServerAttach != null)
+            {
+                try { return st.ServerAttach.HasItem(); } catch { }
+            }
+            if (st.AttachStation != null)
+            {
+                try { return st.AttachStation.HasItem(); } catch { }
+            }
+            return false;
+        }
+
+        private static void RefreshItemHostMap()
+        {
+            _itemHostIdx.Clear();
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                GameObject it = null;
+                ServerAttachStation sas = _v4Stations[i].ServerAttach;
+                if (sas != null)
+                {
+                    try { it = sas.InspectItem(); } catch { }
+                }
+                if (it == null)
+                {
+                    ClientAttachStation cas = _v4Stations[i].AttachStation;
+                    if (cas != null)
+                    {
+                        try { it = cas.InspectItem(); } catch { }
+                    }
+                }
+                if (it != null)
+                {
+                    _itemHostIdx[it.GetInstanceID()] = i;
+                }
+            }
+        }
+
+
+
+        private static void RefreshChefStatesAndFires()
+        {
+            for (int pi = 0; pi < 2; pi++)
+            {
+                _chefCarriers[pi] = null;
+                _chefHeldObjs[pi] = null;
+                _chefCanThrow[pi] = false;
+                if (_players != null && pi < _players.Length && _players[pi] != null)
+                {
+                    ServerPlayerAttachmentCarrier sac = _players[pi].GetComponent<ServerPlayerAttachmentCarrier>();
+                    _chefCarriers[pi] = sac;
+                    if (sac != null)
+                    {
+                        try
+                        {
+                            GameObject h = sac.InspectCarriedItem();
+                            _chefHeldObjs[pi] = h;
+                            _chefCanThrow[pi] = CanObjectBeThrown(h);
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            _onFireIds.Clear();
+            _liveFires.Clear();
+            try
+            {
+                foreach (ServerFlammable f in ServerFlammable.GetAllOnFire())
+                {
+                    if (f != null && f.gameObject != null && f.OnFire())
+                    {
+                        _liveFires.Add(f);
+                        _onFireIds.Add(f.gameObject.GetInstanceID());
+                    }
+                }
+            }
+            catch { }
+        }
+
+
+
+        private static void RebuildV4StationsCache(string curScene)
+        {
+            bool newScene = (curScene != _v4StationScene);
+            _v4StationScene = curScene;
+            _nextV4StationScan = Time.realtimeSinceStartup + 5.0f;
+            ScanHazardColliders();
+            _v4Stations.Clear();
+            if (newScene)
+            {
+                _v4StationInitPos.Clear();
+                _v4StationPrevPos.Clear();
+                _v4StationVel.Clear();
+                _v4StationVy.Clear();
+                _v4StationDynNow.Clear();
+                _v4MotionPrevTime = -1f;
+                _v4Platforms.Clear();
+                _v4LiftCandCols.Clear();
+                _v4LiftMinY.Clear();
+                _v4LiftMaxY.Clear();
+                _v4LiftPrevY.Clear();
+                _v4LiftPrevTime = -1f;
+                _v4LiftColById.Clear();
+                _v4LiftIds.Clear();
+                _v4SinkingColIds.Clear();
+                _everReachCore0.Clear();
+                _everReachCore1.Clear();
+                _everReachCoreUnion.Clear();
+                _everReachBothCount = 0;
+            }
+
+            System.Collections.Generic.HashSet<int> dryingIds = new System.Collections.Generic.HashSet<int>();
+            try
+            {
+                WashingStation[] allWs = UnityEngine.Object.FindObjectsOfType<WashingStation>();
+                for (int i = 0; i < allWs.Length; i++)
+                {
+                    if (allWs[i] != null && allWs[i].m_dryingStation != null)
+                        dryingIds.Add(allWs[i].m_dryingStation.gameObject.GetInstanceID());
+                }
+            }
+            catch { }
+
+            System.Collections.Generic.HashSet<int> addedIds = new System.Collections.Generic.HashSet<int>();
+            ClientAttachStation[] stations = null;
+            try { stations = UnityEngine.Object.FindObjectsOfType<ClientAttachStation>(); } catch { }
+            if (stations != null)
+            {
+                for (int i = 0; i < stations.Length; i++)
+                {
+                    ClientAttachStation st = stations[i];
+                    if (st == null) continue;
+                    GameObject go = st.gameObject;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go;
+                    info.Id = gid;
+                    info.AttachStation = st;
+                    info.ServerAttach = go.GetComponent<ServerAttachStation>();
+                    info.Kind = "counter";
+                    info.Spawns = "";
+                    info.CookerType = "";
+
+                    PickupItemSpawner spawner = go.GetComponent<PickupItemSpawner>();
+                    if (spawner == null) spawner = go.GetComponentInChildren<PickupItemSpawner>();
+                    if (spawner == null) spawner = go.GetComponentInParent<PickupItemSpawner>();
+                    if (spawner != null && spawner.m_itemPrefab != null)
+                    {
+                        info.Kind = "crate";
+                        string on = GetOrderNodeName(spawner.m_itemPrefab);
+                        info.Spawns = !string.IsNullOrEmpty(on) ? on : CleanName(spawner.m_itemPrefab.name);
+                        info.Choppable = spawner.m_itemPrefab.GetComponent<WorkableItem>() != null;
+                        info.Throwable = spawner.m_itemPrefab.GetComponent<ThrowableItem>() != null;
+                        info.IsPrep = spawner.m_itemPrefab.GetComponent<PreparationContainer>() != null;
+                        info.IsCookablePrep = spawner.m_itemPrefab.GetComponent<CookablePreparationContainer>() != null;
+                    }
+                    else if (go.GetComponent<ClientPlateStation>() != null) info.Kind = "serving";
+                    else if (go.GetComponent<ClientWashingStation>() != null) info.Kind = "washing";
+                    else if (dryingIds.Contains(gid)) { info.Kind = "plate_slot"; info.IsDrying = true; }
+                    else if (go.GetComponent<ClientPlateReturnStation>() != null || go.CompareTag("PlateReturn")) info.Kind = "plate_slot";
+                    else if (go.GetComponent<Workstation>() != null) info.Kind = "chopping_board";
+                    else if (go.GetComponent<MixingStation>() != null)
+                    {
+                        info.Kind = "cooker_station";
+                        info.CookerType = "Mixer";
+                        info.IsMixingStation = true;
+                        info.ServerMixer = go.GetComponent<ServerMixingStation>();
+                    }
+                    else if (go.GetComponent<CookingStation>() != null)
+                    {
+                        info.Kind = "cooker_station";
+                        info.CookerComp = go.GetComponent<CookingStation>();
+                        info.ServerCooker = go.GetComponent<ServerCookingStation>();
+                        info.CookerType = info.CookerComp.m_stationType.ToString();
+                    }
+                    else if (go.GetComponent<RubbishBin>() != null) info.Kind = "bin";
+                    else if (go.GetComponent<ConveyorStation>() != null)
+                    {
+                        info.Kind = "conveyor";
+                        info.Conveyor = go.GetComponent<ServerConveyorStation>();
+                    }
+                    else if (go.GetComponent<SwitchStation>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.IsSwitch = true;
+                    }
+                    else if (go.GetComponent<Terminal>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.TerminalComp = go.GetComponent<Terminal>();
+                    }
+                    else if (go.GetComponent<CannonSessionInteractable>() != null)
+                    {
+                        info.Kind = "switch_portal";
+                        info.IsCannon = true;
+                    }
+                    else
+                    {
+                        MonoBehaviour[] mbs = go.GetComponents<MonoBehaviour>();
+                        for (int mi = 0; mi < mbs.Length; mi++)
+                        {
+                            if (mbs[mi] == null) continue;
+                            string tn = mbs[mi].GetType().Name;
+                            if (tn.IndexOf("Switch", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                tn.IndexOf("Button", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                tn.IndexOf("Pilot", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                tn.IndexOf("Cannon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                tn.IndexOf("Lever", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                info.Kind = "switch_portal";
+                                info.IsSwitch = true;
+                                break;
+                            }
+                        }
+                    }
+                    info.IsFlammable = go.GetComponent<Flammable>() != null;
+                    _v4Stations.Add(info);
+                }
+            }
+
+            try
+            {
+                PickupItemSpawner[] allSp = UnityEngine.Object.FindObjectsOfType<PickupItemSpawner>();
+                for (int i = 0; i < allSp.Length; i++)
+                {
+                    PickupItemSpawner sp = allSp[i];
+                    if (sp == null || sp.m_itemPrefab == null) continue;
+                    GameObject go = sp.gameObject;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+                    bool dup = false;
+                    Vector3 p = go.transform.position;
+                    for (int k = 0; k < _v4Stations.Count; k++)
+                    {
+                        if (_v4Stations[k].Go != null && _v4Stations[k].Kind == "crate" &&
+                            (_v4Stations[k].Go.transform.position - p).sqrMagnitude < 0.16f)
+                        { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go;
+                    info.Id = gid;
+                    info.Kind = "crate";
+                    string on = GetOrderNodeName(sp.m_itemPrefab);
+                    info.Spawns = !string.IsNullOrEmpty(on) ? on : CleanName(sp.m_itemPrefab.name);
+                    info.Choppable = sp.m_itemPrefab.GetComponent<WorkableItem>() != null;
+                    info.Throwable = sp.m_itemPrefab.GetComponent<ThrowableItem>() != null;
+                    info.IsPrep = sp.m_itemPrefab.GetComponent<PreparationContainer>() != null;
+                    info.IsCookablePrep = sp.m_itemPrefab.GetComponent<CookablePreparationContainer>() != null;
+                    info.CookerType = "";
+                    info.IsFlammable = true;
+                    _v4Stations.Add(info);
+                }
+            }
+            catch { }
+
+            try
+            {
+                RubbishBin[] bins = UnityEngine.Object.FindObjectsOfType<RubbishBin>();
+                for (int i = 0; i < bins.Length; i++)
+                {
+                    if (bins[i] == null) continue;
+                    GameObject go = bins[i].gameObject;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go; info.Id = gid; info.Kind = "bin"; info.Spawns = ""; info.CookerType = "";
+                    _v4Stations.Add(info);
+                }
+            }
+            catch { }
+
+            try
+            {
+                Teleportal[] tps = UnityEngine.Object.FindObjectsOfType<Teleportal>();
+                for (int i = 0; i < tps.Length; i++)
+                {
+                    Teleportal tp = tps[i];
+                    if (tp == null) continue;
+                    GameObject go = tp.gameObject;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go;
+                    info.Id = gid;
+                    info.Portal = tp;
+                    info.Kind = "switch_portal";
+                    info.Spawns = "";
+                    info.CookerType = "";
+                    info.AcceptsPlayer = tp.GetComponent<TeleportalPlayerSender>() != null;
+                    info.AcceptsItem = tp.GetComponent<TeleportalAttachmentSender>() != null;
+                    _v4Stations.Add(info);
+                }
+            }
+            catch { }
+
+            try
+            {
+                ClientInteractable[] cis = UnityEngine.Object.FindObjectsOfType<ClientInteractable>();
+                for (int i = 0; i < cis.Length; i++)
+                {
+                    ClientInteractable ci = cis[i];
+                    if (ci == null) continue;
+                    GameObject go = ci.gameObject;
+                    if (go.GetComponent<Workstation>() != null || go.GetComponent<ClientWashingStation>() != null) continue;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+                    bool isSpecial = go.GetComponent<ClientSessionInteractable>() != null ||
+                                     go.GetComponent<SwitchStation>() != null ||
+                                     go.GetComponent<PilotMovement>() != null ||
+                                     go.GetComponent<PilotRotation>() != null;
+                    if (!isSpecial) continue;
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go;
+                    info.Id = gid;
+                    info.Kind = "switch_portal";
+                    info.Spawns = "";
+                    info.CookerType = "";
+                    info.AcceptsPlayer = true;
+                    info.TerminalComp = go.GetComponent<Terminal>();
+                    info.IsSwitch = go.GetComponent<SwitchStation>() != null;
+                    info.IsCannon = go.GetComponent<CannonSessionInteractable>() != null;
+                    _v4Stations.Add(info);
+                }
+            }
+            catch { }
+
+            // Lowest station height = lowest kitchen floor reference (multi-floor levels like s_wizard_school_3_4 span ~2m).
+            // Also tag stations mounted on secondary/moving GridManagers or Animators/PilotMovement (`IsDyn`) and cache InitPos.
+            bool multiGrid = (GridManager.GetActiveCount() > 1);
+            float minY = float.PositiveInfinity;
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null) continue;
+                Vector3 sp = st.Go.transform.position;
+                if (sp.y < minY) minY = sp.y;
+                if (!_v4StationInitPos.ContainsKey(st.Id)) _v4StationInitPos[st.Id] = sp;
+                bool isDyn = false;
+                try
+                {
+                    if (multiGrid)
+                    {
+                        GridManager gm = st.Go.GetComponentInParent<GridManager>();
+                        if (gm != null && !string.Equals(gm.gameObject.name, "GridManager", StringComparison.Ordinal))
+                            isDyn = true;
+                    }
+                    if (!isDyn && st.Go.GetComponentInParent<PilotMovement>() != null) isDyn = true;
+                }
+                catch { }
+                st.IsDyn = isDyn;
+                _v4Stations[i] = st;
+            }
+            if (!float.IsInfinity(minY))
+            {
+                _sceneMinFloorY = float.IsNaN(_sceneMinFloorY) || newScene ? minY : Mathf.Min(_sceneMinFloorY, minY);
+            }
+
+            // Scan PilotMovement / PilotRotation moving floor platforms once per scene (preserving InitPos/InitRotY!)
+            if (_v4Platforms.Count == 0)
+            {
+                try
+                {
+                    PilotMovement[] pms = UnityEngine.Object.FindObjectsOfType<PilotMovement>();
+                    for (int i = 0; i < pms.Length; i++)
+                    {
+                        PilotMovement pm = pms[i];
+                        if (pm == null || pm.gameObject == null) continue;
+                        CachedPlatformInfo pi = new CachedPlatformInfo();
+                        pi.Go = pm.gameObject;
+                        pi.Id = pm.gameObject.GetInstanceID();
+                        pi.Name = CleanName(pm.gameObject.name);
+                        pi.IsRotation = (pm is PilotRotation);
+                        pi.InitPos = pm.transform.position;
+                        pi.InitRotY = pm.transform.eulerAngles.y;
+                        _v4Platforms.Add(pi);
+                    }
+                }
+                catch { }
+            }
+
+            // Scan ground-layer slab colliders to detect station-less vertical elevators (e.g. s_city_h3)
+            if (_v4LiftCandCols.Count == 0 || _v4LiftIds.Count == 0)
+            {
+                try
+                {
+                    int glm, gom;
+                    GetPhysicsMasks(out glm, out gom);
+                    Collider[] allCols = UnityEngine.Object.FindObjectsOfType<Collider>();
+                    for (int i = 0; i < allCols.Length; i++)
+                    {
+                        Collider col = allCols[i];
+                        if (col == null || col.isTrigger || !col.enabled || col.gameObject == null || !col.gameObject.activeInHierarchy) continue;
+                        if (((1 << col.gameObject.layer) & glm) == 0) continue;
+                        if (col.GetComponentInParent<PilotMovement>() != null) continue;
+                        if (col.GetComponent<AttachStation>() != null) continue;
+                        Bounds b = col.bounds;
+                        if (b.size.x < 0.4f || b.size.x > 16.0f || b.size.z < 0.4f || b.size.z > 16.0f) continue;
+                        int cid = col.GetInstanceID();
+                        if (_v4LiftMinY.ContainsKey(cid)) continue;
+                        _v4LiftCandCols.Add(col);
+                        _v4LiftMinY[cid] = b.max.y;
+                        _v4LiftMaxY[cid] = b.max.y;
+                    }
+                }
+                catch { }
+            }
+            // Re-attach any already-confirmed vertical elevators into `_v4Stations` across 2s cache rebuilds
+            foreach (var kv in _v4LiftColById)
+            {
+                Collider lcol = kv.Value;
+                if (lcol == null || lcol.gameObject == null || !lcol.gameObject.activeInHierarchy) continue;
+                if (!addedIds.Add(kv.Key)) continue;
+                CachedStationInfo li = new CachedStationInfo();
+                li.Go = lcol.gameObject;
+                li.Id = kv.Key;
+                li.Kind = "switch_portal";
+                li.Spawns = "";
+                li.CookerType = "";
+                li.AcceptsPlayer = true;
+                li.AcceptsItem = false;
+                li.IsDyn = true;
+                li.IsLift = true;
+                li.LiftCol = lcol;
+                _v4Stations.Add(li);
+            }
+        }
+
+
+        // ---------------------------------------------------------------
+        private static ServerKitchenFlowControllerBase FindFlow()
+        {
+            IFlowController f = null;
+            try { f = GameUtils.GetFlowController(); } catch { }
+            ServerKitchenFlowControllerBase s = f as ServerKitchenFlowControllerBase;
+            if (s == null)
+            {
+                // fallback: single-player always has an in-process server controller
+                s = UnityEngine.Object.FindObjectOfType<ServerKitchenFlowControllerBase>();
+            }
+            return s;
+        }
+
+    }
+}

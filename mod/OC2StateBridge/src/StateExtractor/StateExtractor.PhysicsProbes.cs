@@ -1,0 +1,553 @@
+using System;
+using System.Collections;
+using System.Reflection;
+using System.Text;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace OC2StateBridge
+{
+    /// <summary>
+    /// Zero-GC PhysX layer masks, hazard trigger bounds, collider role cache, floor snapping, ProbeCellFast, narrow-seam chasm checks, solid barrier rays, and sinking/moving floor detection.
+    /// </summary>
+    public static partial class StateExtractor
+    {
+        private static readonly RaycastHit[] _rayHits = new RaycastHit[16];
+        private static readonly Collider[] _overlapCols = new Collider[16];
+        private static int _cachedLandscapeMask = ~0;
+        private static int _cachedObstacleMask = ~0;
+        private static int _cachedThrowObstacleMask = ~0;
+        private static int _cachedHazardMask = 0;
+        private static readonly System.Collections.Generic.List<Collider> _hazardCols =
+            new System.Collections.Generic.List<Collider>(16);
+        private static readonly System.Collections.Generic.List<Bounds> _hazardBounds =
+            new System.Collections.Generic.List<Bounds>(16);
+        private static int _hazardBoundsFrame = -1;
+        private static string _cachedMaskScene = "";
+
+        /// <summary>Snap an elevated point (e.g. a portal m_teleportPoint floating +1m above the floor, or a mid-teleport chef) down to the nearest real floor beneath it.</summary>
+        public static bool TrySnapToFloor(Vector3 pos, int landscapeMask, out float floorY)
+        {
+            floorY = pos.y;
+            Vector3 origin = new Vector3(pos.x, pos.y + 0.55f, pos.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.35f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool found = false;
+            float bestY = -1e9f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(h.collider.GetInstanceID())) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                if (h.point.y > pos.y + 0.45f) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (h.point.y > bestY)
+                {
+                    bestY = h.point.y;
+                    floorY = h.point.y;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+
+        public static bool IsStandingOnMovingOrSinkingFloor(Vector3 pos, int landscapeMask)
+        {
+            Vector3 origin = new Vector3(pos.x, pos.y + 0.55f, pos.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 1.45f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool multiGrid = (GridManager.GetActiveCount() > 1);
+            for (int i = 0; i < nHits; i++)
+            {
+                Collider col = _rayHits[i].collider;
+                if (col == null) continue;
+                if (Vector3.Dot(_rayHits[i].normal, Vector3.up) < 0.53f) continue;
+                if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(col.GetInstanceID())) return true;
+                if (col.GetComponentInParent<PilotMovement>() != null) return true;
+                if (multiGrid)
+                {
+                    GridManager gm = col.GetComponentInParent<GridManager>();
+                    if (gm != null && !string.Equals(gm.gameObject.name, "GridManager", StringComparison.Ordinal))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool IsPointOnSinkingFloor(Vector3 pos, int landscapeMask)
+        {
+            if (_v4SinkingColIds.Count == 0) return false;
+            Vector3 origin = new Vector3(pos.x, pos.y + 0.65f, pos.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 1.65f, landscapeMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nHits; i++)
+            {
+                Collider col = _rayHits[i].collider;
+                if (col == null) continue;
+                if (_v4SinkingColIds.Contains(col.GetInstanceID())) return true;
+            }
+            return false;
+        }
+
+
+
+        private static void ScanHazardColliders()
+        {
+            _cachedHazardMask = 0;
+            _hazardCols.Clear();
+            _hazardBounds.Clear();
+            _hazardBoundsFrame = -1;
+            try
+            {
+                RespawnCollider[] rcs = UnityEngine.Object.FindObjectsOfType<RespawnCollider>();
+                for (int i = 0; i < rcs.Length; i++)
+                {
+                    if (rcs[i] == null) continue;
+                    _cachedHazardMask |= (1 << rcs[i].gameObject.layer);
+                    Collider[] cols = rcs[i].GetComponentsInChildren<Collider>(true);
+                    if (cols != null)
+                    {
+                        for (int j = 0; j < cols.Length; j++)
+                        {
+                            if (cols[j] != null)
+                            {
+                                _hazardCols.Add(cols[j]);
+                                _cachedHazardMask |= (1 << cols[j].gameObject.layer);
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RefreshHazardBoundsIfNeeded()
+        {
+            int fc = Time.frameCount;
+            if (_hazardBoundsFrame == fc) return;
+            _hazardBoundsFrame = fc;
+            _hazardBounds.Clear();
+            for (int i = 0; i < _hazardCols.Count; i++)
+            {
+                Collider c = _hazardCols[i];
+                if (c != null && c.enabled && c.gameObject.activeInHierarchy)
+                {
+                    _hazardBounds.Add(c.bounds);
+                }
+            }
+        }
+
+        private static bool HasHazardTriggerAt(Vector3 center, float radius)
+        {
+            if (_cachedHazardMask == 0) return false;
+            if (_hazardCols.Count > 0)
+            {
+                RefreshHazardBoundsIfNeeded();
+                bool anyAabb = false;
+                for (int i = 0; i < _hazardBounds.Count; i++)
+                {
+                    Bounds b = _hazardBounds[i];
+                    Vector3 bmin = b.min;
+                    Vector3 bmax = b.max;
+                    if (center.x >= bmin.x - radius && center.x <= bmax.x + radius
+                        && center.y >= bmin.y - radius && center.y <= bmax.y + radius
+                        && center.z >= bmin.z - radius && center.z <= bmax.z + radius)
+                    {
+                        anyAabb = true;
+                        break;
+                    }
+                }
+                if (!anyAabb) return false;
+            }
+            int nTrig = Physics.OverlapSphereNonAlloc(center, radius, _overlapCols, _cachedHazardMask, QueryTriggerInteraction.Collide);
+            for (int i = 0; i < nTrig; i++)
+            {
+                Collider hc = _overlapCols[i];
+                if (hc == null) continue;
+                Travelator dummy;
+                if ((GetColliderRole(hc, out dummy) & 1) != 0) return true;
+            }
+            return false;
+        }
+
+        private static void EnsurePhysicsMasks(string curScene)
+        {
+            if (curScene == _cachedMaskScene) return;
+            _cachedMaskScene = curScene;
+            _colRoleCache.Clear();
+            _colTravCache.Clear();
+            _cachedLandscapeMask = ~0;
+            _cachedObstacleMask = ~0;
+            _cachedThrowObstacleMask = ~0;
+            ScanHazardColliders();
+            int playerLayer = -1;
+            if (_players != null && _players.Length > 0 && _players[0] != null)
+            {
+                GroundCast gc = _players[0].GetComponent<GroundCast>();
+                if (gc != null)
+                {
+                    object lm = GetField(gc, "m_landscapeMask");
+                    if (lm is LayerMask) _cachedLandscapeMask = ((LayerMask)lm).value;
+                }
+                playerLayer = _players[0].layer;
+                int mask = 0;
+                for (int l = 0; l < 32; l++)
+                {
+                    if (l == playerLayer) continue;
+                    if (!Physics.GetIgnoreLayerCollision(playerLayer, l)) mask |= (1 << l);
+                }
+                if (mask != 0) _cachedObstacleMask = mask;
+            }
+            // v4.6 Throw LOS obstacle mask from Unity's own collision matrix for Layer "Attachments" (Layer 14):
+            // ignores player-only invisible raft/chasm/table containment walls (TableBlock, Water, PlateStationBlock, etc.)
+            // that thrown items fly right over, while blocking on real solid walls (Walls, Default, Ground).
+            int attachLayer = LayerMask.NameToLayer("Attachments");
+            int heldLayer = LayerMask.NameToLayer("HeldAttachments");
+            int tmask = 0;
+            if (attachLayer >= 0)
+            {
+                for (int l = 0; l < 32; l++)
+                {
+                    if (l == attachLayer || l == heldLayer || l == playerLayer) continue;
+                    if (!Physics.GetIgnoreLayerCollision(attachLayer, l)) tmask |= (1 << l);
+                }
+            }
+            _cachedThrowObstacleMask = (tmask != 0) ? tmask : _cachedObstacleMask;
+        }
+
+        private static byte GetColliderRole(Collider col, out Travelator trav)
+        {
+            trav = null;
+            int id = col.GetInstanceID();
+            byte role;
+            if (_colRoleCache.TryGetValue(id, out role))
+            {
+                if ((role & 8) != 0) _colTravCache.TryGetValue(id, out trav);
+                return role;
+            }
+            Transform tr = col.transform;
+            role = 0;
+            bool isResp = tr.GetComponentInParent<RespawnCollider>() != null;
+            if (isResp) role |= 1;
+            if (isResp
+                || tr.GetComponentInParent<ClientAttachStation>() != null
+                || tr.GetComponentInParent<RubbishBin>() != null
+                || tr.GetComponentInParent<PickupItemSpawner>() != null
+                || tr.GetComponentInParent<PlayerControls>() != null
+                || tr.GetComponentInParent<PhysicalAttachment>() != null)
+            {
+                role |= 2;
+            }
+            if (isResp
+                || tr.GetComponentInParent<PlayerControls>() != null
+                || tr.GetComponentInParent<PhysicalAttachment>() != null
+                || tr.GetComponentInParent<Teleportal>() != null)
+            {
+                role |= 4;
+            }
+            Travelator t = tr.GetComponentInParent<Travelator>();
+            if (t != null)
+            {
+                role |= 8;
+                _colTravCache[id] = t;
+                trav = t;
+            }
+            _colRoleCache[id] = role;
+            return role;
+        }
+
+        public static void GetPhysicsMasks(out int landscapeMask, out int obstacleMask)
+        {
+            EnsurePhysicsMasks(SceneManager.GetActiveScene().name);
+            landscapeMask = _cachedLandscapeMask;
+            obstacleMask = _cachedObstacleMask;
+        }
+
+        public static int GetThrowObstacleMask()
+        {
+            EnsurePhysicsMasks(SceneManager.GetActiveScene().name);
+            return _cachedThrowObstacleMask;
+        }
+
+        /// <summary>Zero-GC, cached-role single-cell physical probe used by both Ego Grid & SkillExecutor local A*.</summary>
+        public static byte ProbeCellFast(Vector3 cellXZ, float refY, int landscapeMask, int obstacleMask,
+            out float floorY, out Vector2 travVel)
+        {
+            // Bitmask: bit0=walkable, bit1=solid_high, bit2=counter_low, bit3=hazard, bit4=travelator
+            floorY = refY;
+            travVel = Vector2.zero;
+            Vector3 origin = new Vector3(cellXZ.x, refY + 1.35f, cellXZ.z);
+            int nHits = Physics.SphereCastNonAlloc(origin, 0.24f, Vector3.down, _rayHits, 2.7f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool foundFloor = false;
+            float bestY = -1e9f;
+            Collider floorCol = null;
+            Travelator floorTrav = null;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(h.collider.GetInstanceID())) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                float dy = Mathf.Abs(h.point.y - refY);
+                if (dy > 0.90f) continue;
+                Travelator trv;
+                byte role = GetColliderRole(h.collider, out trv);
+                if ((role & 2) != 0) continue;
+                // Always pick the HIGHEST walkable surface within +-0.90m of refY so stairs/ramps/raised platforms
+                // built over a continuous base Y=0 sub-floor (s_wizard_3_1, s_wizard_3_2) return the top walkable
+                // stair surface instead of the buried sub-floor underneath!
+                if (!foundFloor || h.point.y > bestY)
+                {
+                    bestY = h.point.y;
+                    floorY = h.point.y;
+                    floorCol = h.collider;
+                    floorTrav = trv;
+                    foundFloor = true;
+                }
+            }
+
+            byte flags = 0;
+            float probeBaseY = foundFloor ? floorY : refY;
+
+            // Check hazard / RespawnCollider trigger (AABB-prefiltered -> zero PhysX cost on 99% of floor cells!)
+            bool isHazard = HasHazardTriggerAt(new Vector3(cellXZ.x, probeBaseY + 0.30f, cellXZ.z), 0.22f);
+            if (isHazard) flags |= 8;
+
+            // Check torso obstacle (high wall vs low counter); center at +0.65m r=0.24m (bottom +0.41m)
+            // still catches every 0.50m+ counter & wall while clearing adjacent risers on steep staircases!
+            bool solidHigh = false;
+            bool counterLow = false;
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(cellXZ.x, probeBaseY + 0.65f, cellXZ.z), 0.24f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col == floorCol) continue;
+                if (col.isTrigger) continue;
+                if (col.bounds.max.y <= probeBaseY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                if (col.bounds.max.y > probeBaseY + 1.25f)
+                {
+                    solidHigh = true;
+                }
+                else
+                {
+                    counterLow = true;
+                }
+            }
+            if (solidHigh) flags |= 2;
+            else if (counterLow) flags |= 4;
+
+            if (foundFloor && !isHazard) flags |= 32; // hasSafeFloor (independent of wall/counter blocking!)
+            if (foundFloor && !isHazard && !solidHigh && !counterLow)
+            {
+                flags |= 1; // walkable
+                if (floorTrav != null)
+                {
+                    try
+                    {
+                        Vector3 tv = floorTrav.CalculateVelocityAtPoint(new Vector3(cellXZ.x, floorY, cellXZ.z), null);
+                        if (tv.x * tv.x + tv.z * tv.z > 0.01f)
+                        {
+                            flags |= 16;
+                            travVel = new Vector2(tv.x, tv.z);
+                        }
+                    }
+                    catch { }
+                }
+            }
+            return flags;
+        }
+
+        public static bool TryGetFloorY(Vector3 pt, float refY, int landscapeMask, out float fy)
+        {
+            return HasExactFloorPoint(pt, refY, landscapeMask, out fy);
+        }
+
+        private static bool HasExactFloorPoint(Vector3 pt, float refY, int landscapeMask, out float fy)
+        {
+            Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.25f, landscapeMask, QueryTriggerInteraction.Ignore);
+            bool hasFloor = false;
+            fy = refY;
+            float bestY = -1e9f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (_v4SinkingColIds.Count > 0 && _v4SinkingColIds.Contains(h.collider.GetInstanceID())) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                float dy = Mathf.Abs(h.point.y - refY);
+                if (dy > 0.90f) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (!hasFloor || h.point.y > bestY)
+                {
+                    bestY = h.point.y;
+                    fy = h.point.y;
+                    hasFloor = true;
+                }
+            }
+            return hasFloor;
+        }
+
+        private static bool IsBridgedNarrowSeam(Vector3 pt, float refY, int landscapeMask)
+        {
+            // Scan both X and Z axes with 4 asymmetric steps {0.18, 0.36, 0.54, 0.72}m on each side.
+            // Max bridged gap <= 0.90m (< 1.20m minimum 1-tile chasm); requires coplanar solid floor on BOTH sides.
+            for (int axis = 0; axis < 2; axis++)
+            {
+                float dNeg = -1f, fyNeg = 0f;
+                for (int s = 1; s <= 4; s++)
+                {
+                    float d = s * 0.18f;
+                    Vector3 q = (axis == 0) ? new Vector3(pt.x - d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z - d);
+                    float fy;
+                    if (HasExactFloorPoint(q, refY, landscapeMask, out fy))
+                    {
+                        dNeg = d;
+                        fyNeg = fy;
+                        break;
+                    }
+                }
+                if (dNeg < 0f) continue;
+
+                float maxPos = 0.90f - dNeg + 0.01f;
+                for (int s = 1; s <= 4; s++)
+                {
+                    float d = s * 0.18f;
+                    if (d > maxPos) break;
+                    Vector3 q = (axis == 0) ? new Vector3(pt.x + d, pt.y, pt.z) : new Vector3(pt.x, pt.y, pt.z + d);
+                    float fy;
+                    if (HasExactFloorPoint(q, refY, landscapeMask, out fy) && Mathf.Abs(fyNeg - fy) <= 0.65f)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-GC exact cliff/chasm check with narrow-seam tolerance (v4.6).
+        /// Preserves 0.00m sharp cliff detection on true ledges (no SphereCast overhang), while recognizing
+        /// narrow coplanar collider seams (<=0.35m each side, < chef 0.80m capsule diameter) between docked
+        /// platforms (e.g. s_balloon_1_5 at x~15.8) so they never become invisible walls!
+        /// </summary>
+        private static bool HasSolidObstacleAt(Vector3 pt, float refY, int obstacleMask)
+        {
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.10f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-GC distance along unit `dirXZ` from `origin` to the nearest solid blocking barrier (wall/counter/railing,
+        /// excluding triggers, floor-level ledges <= refY+0.22, and players/items/portals/respawns).
+        /// Returns `maxDist + 1f` if no solid barrier blocks the ray within `maxDist`.
+        /// </summary>
+        public static float DistanceToSolidBarrier(Vector3 origin, Vector3 dirXZ, float maxDist, float refY, int obstacleMask)
+        {
+            Vector3 ro = new Vector3(origin.x, refY + 0.58f, origin.z);
+            int nHits = Physics.RaycastNonAlloc(ro, dirXZ, _rayHits, maxDist, obstacleMask, QueryTriggerInteraction.Ignore);
+            float best = maxDist + 1f;
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                Collider col = h.collider;
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                if (h.distance < best) best = h.distance;
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Pure-geometry check whether an uncrossable open chasm (>= 0.90m contiguous floor-and-counter-free void
+        /// or a RespawnCollider hazard) separates standing cell `standPos` from station/item `goalPos`.
+        /// Distinguishes true >= 1.20m mine trenches / rivers from narrow <= 0.65m docking seams (e.g. s_balloon_2_2
+        /// docked shuttle counters) that Unity's native pickup/placement range legitimately reaches across.
+        /// </summary>
+        public static bool IsGoalAcrossOpenChasm(Vector3 standPos, Vector3 goalPos, int landscapeMask, int obstacleMask)
+        {
+            float dx = goalPos.x - standPos.x;
+            float dz = goalPos.z - standPos.z;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            if (dist < 0.95f) return false;
+            float invD = 1f / dist;
+            float ux = dx * invD;
+            float uz = dz * invD;
+            float refY = standPos.y;
+            const float ds = 0.16f;
+            float voidRun = 0f;
+            for (float s = 0.20f; s <= dist - 0.20f; s += ds)
+            {
+                Vector3 q = new Vector3(standPos.x + ux * s, refY, standPos.z + uz * s);
+                float fy;
+                bool hasFloor = HasExactFloorPoint(q, refY, landscapeMask, out fy);
+                float baseY = hasFloor ? fy : refY;
+                if (HasHazardTriggerAt(new Vector3(q.x, baseY + 0.30f, q.z), 0.22f))
+                    return true;
+                if (hasFloor)
+                {
+                    if (Mathf.Abs(fy - refY) <= 0.65f) refY = fy;
+                    voidRun = 0f;
+                }
+                else if (HasSolidObstacleAt(q, refY, obstacleMask))
+                {
+                    voidRun = 0f;
+                }
+                else
+                {
+                    voidRun += ds;
+                    if (voidRun >= 0.90f) return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
+        {
+            float fy;
+            bool hasExactFloor = HasExactFloorPoint(pt, refY, landscapeMask, out fy);
+
+            float baseY = hasExactFloor ? fy : refY;
+            if (HasHazardTriggerAt(new Vector3(pt.x, baseY + 0.30f, pt.z), 0.25f))
+                return true;
+
+            if (hasExactFloor) return false;
+
+            // v4.6 Asymmetric bracketed narrow-seam check: handles both off-center probe points inside a seam
+            // AND gently swaying docked platforms (e.g. s_balloon_1_5 at x~15.6). Finds nearest exact solid floor
+            // on BOTH opposite sides (axis X or Z) within {0.18, 0.36, 0.54, 0.72}m; bridged ONLY if BOTH sides
+            // have coplanar floor (|fyA - fyB| <= 0.65f) with total span dN + dP <= 0.90f (< 1.20m minimum 1-tile
+            // chasm in Overcooked! 2). Real cliff edges lack floor on the chasm side (>= 1.20m), so 0% false positives.
+            if (IsBridgedNarrowSeam(pt, refY, landscapeMask))
+                return false;
+
+            // No floor underneath: safe ONLY if a solid barrier (wall/counter) tightly occupies `pt` itself (<=0.08m)!
+            int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.08f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nObs; i++)
+            {
+                Collider col = _overlapCols[i];
+                if (col == null || col.isTrigger) continue;
+                if (col.bounds.max.y <= refY + 0.22f) continue;
+                Travelator dummy;
+                if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                return false;
+            }
+            return true;
+        }
+
+    }
+}

@@ -10,8 +10,8 @@ Headless Linux Overcooked! 2 (32 parallel 2P instances, Unity 2017.4 + BepInEx)
       ├─ Plugin.cs          2P lifecycle & background deadlock watchdog
       ├─ StateServer.cs     Low-latency loopback TCP server (GET_STATUS / GET_V4 / STEP_SKILL_2P)
       ├─ EnvControl.cs      SETUP_2P, zero-freeze IntroSkip, lockstep stepping
-      ├─ StateExtractor.cs  Live stations/items(on_cooker)/platforms + 9x9 Ego terrain grid
-      ├─ SkillExecutor.cs   25Hz pure-geometry navigation, cliff guard & target interaction
+      ├─ StateExtractor/    Modular v4 snapshot, items(on_cooker), reachability, physics probes & server masks (8 files)
+      ├─ SkillExecutor/     Modular 25Hz pure-geometry navigation, unified cliff guard & target interaction (4 files)
       └─ InputInjector.cs   Direct PlayerControls input-slot injection
 
 Python RL Engine (oc2_rl/)

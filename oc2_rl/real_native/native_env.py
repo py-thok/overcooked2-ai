@@ -388,8 +388,8 @@ class OC2NativeRealEnv:
         self._commit_dt: List[float] = [0.0, 0.0]
         self._commit_stall_dt: List[float] = [0.0, 0.0]
         self._commit_was_working: List[bool] = [False, False]
-        self._commit_anchor: List[Optional[Tuple[float, float]]] = [None, None]
-        self._last_player_xz: List[Optional[Tuple[float, float]]] = [None, None]
+        self._commit_anchor: List[Optional[Tuple[float, float, float]]] = [None, None]
+        self._last_player_xyz: List[Optional[Tuple[float, float, float]]] = [None, None]
 
     def _rotate_port_if_stuck(self) -> None:
         if self._port_pool is None:
@@ -742,8 +742,8 @@ class OC2NativeRealEnv:
         self._commit_anchor = [None, None]
         self._stall_cd = [{}, {}]
         self._prev_incap = (False, False)
-        self._last_player_xz = [
-            (float(pls0[ci]["pos"][0]), float(pls0[ci]["pos"][2]))
+        self._last_player_xyz = [
+            (float(pls0[ci]["pos"][0]), float(pls0[ci]["pos"][1]), float(pls0[ci]["pos"][2]))
             if (ci < len(pls0) and pls0[ci].get("pos") and len(pls0[ci]["pos"]) >= 3) else None
             for ci in range(2)
         ]
@@ -777,7 +777,7 @@ class OC2NativeRealEnv:
                 self._commit_dt[ci] = 0.0
                 self._commit_stall_dt[ci] = 0.0
                 self._commit_was_working[ci] = False
-                self._commit_anchor[ci] = self._last_player_xz[ci]
+                self._commit_anchor[ci] = self._last_player_xyz[ci]
 
         st = self._cli.step_skill_2p(
             op0, tid0, dx0, dz0,
@@ -821,12 +821,12 @@ class OC2NativeRealEnv:
             st, self._prev_ops, self._prev_changed, reward, d_score, self._sym_id, pinned_ids=pinned_ids,
         )
         pls_now = st.get("players") or []
-        now_xz = [
-            (float(pls_now[ci]["pos"][0]), float(pls_now[ci]["pos"][2]))
+        now_xyz = [
+            (float(pls_now[ci]["pos"][0]), float(pls_now[ci]["pos"][1]), float(pls_now[ci]["pos"][2]))
             if (ci < len(pls_now) and pls_now[ci].get("pos") and len(pls_now[ci]["pos"]) >= 3) else None
             for ci in range(2)
         ]
-        self._last_player_xz = now_xz
+        self._last_player_xyz = now_xyz
 
         # Stall cooldown: an INTERACT/WORK/THROW the C# executor reported `stalled` (target across a river,
         # behind the teammate in a 1-cell corridor, no safe path...) is masked for this chef until it moved
@@ -839,26 +839,38 @@ class OC2NativeRealEnv:
                 cd = self._stall_cd[ci]
                 cd_legal_before += int(obs_pair[ci].action_mask[: MAX_ENT * NUM_ENTITY_SKILLS].sum())
                 st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
-                if st_ci == "stalled" and tidi != 0 and opi in (OP_INTERACT, OP_WORK, OP_THROW_AT) and now_xz[ci] is not None:
+                if st_ci == "stalled" and tidi != 0 and opi in (OP_INTERACT, OP_WORK, OP_THROW_AT) and now_xyz[ci] is not None:
                     ent_cd = cd.get(int(tidi))
                     ops = set(ent_cd[3]) if ent_cd else set()
                     ops.add(int(opi))
-                    cd[int(tidi)] = [self._ep_game_dt + self.stall_cooldown_sec, now_xz[ci][0], now_xz[ci][1], ops]
+                    cd[int(tidi)] = [self._ep_game_dt + self.stall_cooldown_sec, now_xyz[ci][0], now_xyz[ci][2], ops]
                 if cd:
                     for k_tid in list(cd.keys()):
                         exp_t, ax, az, _ = cd[k_tid]
-                        moved = math.hypot(now_xz[ci][0] - ax, now_xz[ci][1] - az) if now_xz[ci] is not None else 0.0
+                        moved = math.hypot(now_xyz[ci][0] - ax, now_xyz[ci][2] - az) if now_xyz[ci] is not None else 0.0
                         if self._ep_game_dt >= exp_t or moved >= self.stall_cooldown_move:
                             del cd[k_tid]
                     if cd:
                         n_cd_masked += apply_stall_cooldown_mask(obs_pair[ci], {k: v[3] for k, v in cd.items()})
 
         # Per-Chef Event-Driven Commitment: keep busy chef locked onto its active target so
-        # teammate's fast 0.16s interactions/stalls NEVER interrupt long cross-kitchen walks or chops!
+        # teammate's fast 0.16s interactions/stalls NEVER interrupt long cross-kitchen walks, chops, or lift rides!
         committed_flags = [False, False]
         if self.commit_skills and not (terminated or truncated):
+            lift_pos_by_id: Dict[int, Tuple[float, float, float]] = {}
+            for s_st in (st.get("stations") or []):
+                sid_l = int(s_st.get("id") or 0)
+                if sid_l != 0 and (
+                    s_st.get("is_lift")
+                    or (s_st.get("kind") == "switch_portal" and s_st.get("is_portal") and s_st.get("is_dyn"))
+                ):
+                    lp_s = s_st.get("pos")
+                    if lp_s and len(lp_s) >= 3:
+                        lift_pos_by_id[sid_l] = (float(lp_s[0]), float(lp_s[1]), float(lp_s[2]))
             for ci, (opi, tidi) in enumerate(((op0, tid0), (op1, tid1))):
                 st_ci = skill_statuses[ci] if ci < len(skill_statuses) else ""
+                is_lift_ride = (opi == OP_INTERACT and int(tidi) in lift_pos_by_id)
+                max_commit_eff = max(self.max_commit_dt, 7.5) if is_lift_ride else self.max_commit_dt
                 if st_ci == "working":
                     if not self._commit_was_working[ci]:
                         # Grant full working budget when transitioning from moving -> working!
@@ -869,19 +881,31 @@ class OC2NativeRealEnv:
                 else:
                     self._commit_was_working[ci] = False
                     self._commit_dt[ci] += dt_used
-                    if now_xz[ci] is not None and self._commit_anchor[ci] is not None:
-                        moved = math.hypot(now_xz[ci][0] - self._commit_anchor[ci][0], now_xz[ci][1] - self._commit_anchor[ci][1])
-                        if moved >= 0.18:
-                            self._commit_anchor[ci] = now_xz[ci]
+                    riding_on_slab = False
+                    if is_lift_ride and now_xyz[ci] is not None:
+                        lx, ly, lz = lift_pos_by_id[int(tidi)]
+                        px, py, pz = now_xyz[ci]
+                        if math.hypot(px - lx, pz - lz) <= 0.90 and abs(py - ly) <= 0.70:
+                            riding_on_slab = True
+                    if riding_on_slab:
+                        self._commit_anchor[ci] = now_xyz[ci]
+                        self._commit_stall_dt[ci] = 0.0
+                    elif now_xyz[ci] is not None and self._commit_anchor[ci] is not None:
+                        dx_c = now_xyz[ci][0] - self._commit_anchor[ci][0]
+                        dy_c = now_xyz[ci][1] - self._commit_anchor[ci][1]
+                        dz_c = now_xyz[ci][2] - self._commit_anchor[ci][2]
+                        moved3 = math.sqrt(dx_c * dx_c + dy_c * dy_c + dz_c * dz_c)
+                        if moved3 >= 0.18:
+                            self._commit_anchor[ci] = now_xyz[ci]
                             self._commit_stall_dt[ci] = 0.0
                         else:
                             self._commit_stall_dt[ci] += dt_used
-                    elif now_xz[ci] is not None:
-                        self._commit_anchor[ci] = now_xz[ci]
+                    elif now_xyz[ci] is not None:
+                        self._commit_anchor[ci] = now_xyz[ci]
                 kept = apply_chef_commitment_mask(
                     obs_pair[ci], opi, tidi, st_ci,
                     self._commit_dt[ci], self._commit_stall_dt[ci],
-                    max_commit_dt=self.max_commit_dt, max_stall_dt=self.commit_stall_dt,
+                    max_commit_dt=max_commit_eff, max_stall_dt=self.commit_stall_dt,
                 )
                 committed_flags[ci] = kept
                 if not kept:
@@ -890,7 +914,7 @@ class OC2NativeRealEnv:
                     self._commit_dt[ci] = 0.0
                     self._commit_stall_dt[ci] = 0.0
                     self._commit_was_working[ci] = False
-                    self._commit_anchor[ci] = now_xz[ci]
+                    self._commit_anchor[ci] = now_xyz[ci]
         else:
             self._commit_op = [0, 0]
             self._commit_tid = [0, 0]

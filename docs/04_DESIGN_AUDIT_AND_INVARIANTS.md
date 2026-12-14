@@ -1,7 +1,7 @@
 # 04 — 全 44 关机制覆盖、架构不变量与发版门禁
 
-> **当前门禁基准**：v4.6（基于 `data/levels/*` 全部 44 关导出数据与真机契约审计）
-> **更新日期**：2026-12-13
+> **当前门禁基准**：v4.9（基于 `data/levels/*` 全部 44 关导出数据、Bridge 模块化重构与真机闭环验收）
+> **更新日期**：2026-12-14
 > **相关文档**：[01_SYSTEM_ARCHITECTURE.md](./01_SYSTEM_ARCHITECTURE.md) · [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md) · [03_UNITY_BRIDGE_AND_INFRA.md](./03_UNITY_BRIDGE_AND_INFRA.md)
 > **历史档案**：代际缺陷复盘与历史 Bug 根因库（`B01`–`B44`）已独立归档至 [05_HISTORY_AND_EVOLUTION.md](./05_HISTORY_AND_EVOLUTION.md)。
 
@@ -35,8 +35,8 @@
 1. **真实 2P 本地合作**：必须通过 `SETUP_2P` 保证 `user_count >= 2`（严禁退回 1P 的 5× 切菜惩罚）。
 2. **零冻结开局 & 零延迟输入钩子**：`round_active = flow.InRound && !TimeManager.IsPaused(Main)` 配合 `TickIntroSkip`；场景切换瞬间零延迟 `ForceRehook` 重挂 `ControlSchemeData`。
 3. **切关零 PhysX 轮询**：场景卸载/加载等待期仅允许调用零 PhysX 的 `GET_STATUS`，严禁触发射线查询。
-4. **物理时钟与 settle 同步**：`SkillExecutor` 每帧同步推进 `ClientTime.m_fLocalRunningTime` 匹配游戏 `dt`，交互动作执行后固定 settle 帧（`12.5Hz` 下 `2` 帧 = `0.16s`）再采样快照。
-5. **全域纯几何防坠护栏**：A\* 导航与非操盘 `OP_RAW_MOVE` 共享同一套零半径 `IsPointOpenChasm` 探地、动量急停与 `6.6m×2.2m` 真朝向冲刺保护，禁止 `wp = goalPos` 跨深渊盲走回退。
+4. **物理时钟、结算宽限与服务端零滞后同步**：`SkillExecutor` 每帧同步推进 `ClientTime.m_fLocalRunningTime` 匹配游戏 `dt`，已触发交互的 `Phase 1/2` 享有 `+0.35s` 结算宽限且不被队友早停截断（固定 `2` settle 帧 = `0.16s` 再采样）；状态提取与掩码统一优先查 `ServerAttachStation` / `ServerInteractable` / `ServerPlayerAttachmentCarrier` 并配合 `_knownItemIds` 即时重扫，杜绝 Client 1 帧滞后与 0.3s 新生食材盲窗。
+5. **全域纯几何防坠护栏（单一真值源）**：`SkillExecutor/SkillExecutor.CliffGuard.cs` 统一向 `NavigateToward`、近距伺服与非操盘 `OP_RAW_MOVE` 提供零半径 `IsPointOpenChasm` 探地、精确油门缩放的传送带前馈（`ComputeTravelatorCompensatedMove` + 合速度 `resDir` 校验）、速度自适应动量急停、`6.6m×2.2m` 真朝向冲刺保护与下沉地板逃逸，禁止 `wp = goalPos` 跨深渊盲走回退。*（注：`ApplyIdleSurvivalOrStop` 属于纯几何低层运动稳定反射，不含任何菜谱或关卡策略经验。）*
 6. **原生高亮交互对齐**：持物仅匹配 `m_iHandlePlacement`，`ClientPlateStation` 与冲突高亮禁用 `fallbackClose`，高速（`> 1.8 m/s`）交互前先刹车 1 帧；`SwitchStation / ClientSessionInteractable` 优先按 `USE`；`TeleportalPlayerSender` 走入中心点。
 
 ### 2.2 观测与动作掩码不变量
@@ -48,8 +48,8 @@
 
 ### 2.3 好奇心与 RL 数学不变量
 
-11. **纯外部得分 & 零人工烹饪启发式**：外部奖励严格等于 $\Delta\text{score} / 20.0$，零菜谱掩码、零奖励塑形。
-12. **纯里程碑好奇心（零 Noisy-TV & 零翻转位）**：`curiosity_state` 严格 100% D4 不变、不含厨师坐标/时钟/得分/订单数；`[0..5]` 与 `[42]` 恒为 `0.0`；`cook_prog / mix_prog` 封顶 `1.0` 且剔除一切烧焦/着火厨具；未加热死锅为 `0`，已开煮半熟料倒锅保持不变；仅水槽内脏盘触发 `[40]`；平台位移粗量化至 `1.0m / 30°`。
+11. **纯外部得分 & 零人工烹饪启发式（*The Bitter Lesson* 边界声明）**：外部奖励严格等于 $\Delta\text{score} / 20.0$，零菜谱掩码、零关卡名分支、零奖励塑形、零脚本专家。明确区分允许的**通用物理/表征基础层**（纯几何 Semi-MDP 技能与防坠护栏、服务端物理合法性掩码、传感器完备性修复）与需诚实标明的**探索归纳偏置**（48 维 `curiosity_state` 里程碑投影仅用于驱动零分期 RND/NGU 探索并随出餐 EMA 自动衰减，绝不编码最优菜谱或策略规则）。
+12. **纯里程碑好奇心（零 Noisy-TV & 零翻转位）**：`curiosity_state` 严格 100% D4 不变、不含厨师坐标/时钟/得分/订单数；`[0..5]` 与 `[42]` 恒为 `0.0`；`cook_prog / mix_prog` 封顶 `1.0` 且剔除一切烧焦/着火厨具；未加热死锅为 `0`，已开煮半熟料倒锅保持不变；仅水槽内脏盘触发 `[40]`；`[46..47]` 采用 C# 导出的回合内严格单调纯几何可达高水位 `ever_reach_core / 20.0`（覆盖电梯、浮桥、传送门与裂地，免疫可逆微抖 Noisy-TV）。
 13. **离散里程碑门控 & 零回访 NGU**：仅当 `||z_term - z_cur|| > 1e-3` 时计内在分、写入 NGU 记忆与训练 RND；`EpisodicNoveltyTracker` 通过无界每回合 `_seen` 集合保证同回合任何重访恒返回精确 `0.0`；所有内在打分在 reset 之前的 `term_curiosity_state` 上计算。
 14. **连续时间 Semi-MDP GAE & 终局截断分离**：
     - 折扣与迹衰减都按游戏秒计：$\gamma_t = \gamma^{\text{clip}(\Delta t, 0.04, 2.0)/0.65}$，$\lambda_t = \lambda^{\text{clip}(\Delta t, 0.04, 2.0)/0.65}$；安全上限 `max_steps = 2500`。
@@ -91,7 +91,7 @@
 
 ### Gate A：离线全 44 关单元回归门禁（`python -m pytest oc2_rl/tests -q`）
 
-当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，26 项测试）覆盖全部核心不变量：
+当前回归套件（[test_native_real.py](../oc2_rl/tests/test_native_real.py)，37 项测试）覆盖全部核心不变量：
 
 1. **D4 精确等变与全 44 关零冲突/零截断**：验证 8 种 D4 变换向量与 `ego_grid`（含传送带速度）精确等变；遍历 `data/levels/*` 全 44 关断言 0 食材槽碰撞、0 核心功能站截断、`entity_mask.sum() <= 96`、空台面与空传送带严格受限。
 2. **精确物理掩码审计**：验证 25 火点限流至 `MAX_FIRES = 8` 且 Tier-0 火焰独占 `OP_WORK`；验证 C# `p_int / p_wrk / p_thr` 直通；验证空盘不可上菜/不可丢垃圾桶、空灶拒收非厨具、地板鱼不触发切菜、已装料 `PreparationContainer` 不可抛掷、脏盘堆不置位 `g[30]`、操盘模式仅保留 1 退出控制台 + 9 兜底、3D 跨楼层排序、承诺目标 `pinned_id` 防驱逐与远端空台面 `throw_only`。

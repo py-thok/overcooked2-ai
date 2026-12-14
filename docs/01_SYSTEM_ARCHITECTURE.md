@@ -1,7 +1,7 @@
 # 01 — 系统架构、观测/动作空间与双塔网络
 
-> **当前架构版本**：v4.6（实时对齐当前生产代码）
-> **更新日期**：2026-12-13
+> **当前架构版本**：v4.9（实时对齐当前生产代码）
+> **更新日期**：2026-12-14
 > **文档导航**：
 > - **本文**：全局架构、观测空间、动作与掩码、逐厨师技能承诺、独立双塔网络
 > - [02_RL_ALGORITHM_AND_CURRICULUM.md](./02_RL_ALGORITHM_AND_CURRICULUM.md)：连续时间 Semi-MDP GAE、多场景均衡、零出餐熵守卫、48 维离散里程碑好奇心与 43 关 PLR 课程
@@ -106,7 +106,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 | **Tier 1A** | 活体移动平台 `platform`（`PilotMovement` / `PilotRotation`） | 通常 `0..4` | 100% 必装；纯观测 Token（`entity_id = 0`），不直接点击 |
 | **Tier 1B** | **全部核心功能站**：`crate`, `serving`, `chopping_board`, `cooker_station`, `washing`, `plate_slot`, `bin`, `switch_portal` | 全 44 关最多 `26` | 按 `d_3` 排序 100% 必装，永不截断 |
 | **Tier 2** | **活体动态物品**：`plate`, `utensil`, `ingredient`, `extinguisher`（已剔除幽灵/预留/堆内子盘） | 预算 `MAX_ENT - tok - len(core_st)` | **在计算去重表 `item_host_ids` 之前**完成排序与预算截断，优先级：`(0) pinned_id > (1) 核心站点上物品 > (2) 地面/台面/传送带物品 > (3) 厨师手持物品`，同级按 `d_3` 排序。保证未装入的物品绝不会幽灵去重底层站点 |
-| **Tier 3** | **空普通台面 & 空传送带**（仅无物品格子；占物格子已由 Tier 2 物品代表） | 空台面 `K = 6` + 远端仅抛掷空台面 `≤ MAX_THROW_COUNTERS` + 空传送带 `K = 4` | 按 `d_3` 取最近 `K` 个（优先保活 `pinned_id`）；**v4.6 动态摆渡台面保护**：最多 `2` 个 `is_dyn=True` 且 `p_int` 可达的移动/副 `GridManager` 台面（如 `s_balloon_2_2` 的 `Server_Balloon`）先占位，静态台面不得把它们挤出；剩余槽位优先装 `p_int` 可达台面。持可抛物时额外暴露最多 `MAX_THROW_COUNTERS` 个同楼层（`|dy| < 1.5m`）空台面作为**仅抛掷目标**（`can_int = can_wrk = False, can_thr = True`），筛选依据是 C# 实时 `p_thr`（1.2–7.6m 内存在可达站位格），并优先跨岛目标（`p_int == 0`）。全 44 关常规状态 Token 总数稳定 `≤ 68 < 96` |
+| **Tier 3** | **空普通台面 & 空传送带**（仅无物品格子；占物格子已由 Tier 2 物品代表） | 空台面 `K = 6` + 远端仅抛掷空台面 `≤ MAX_THROW_COUNTERS` + 空传送带 `K = 4` | 按 `d_3` 取最近 `K` 个（优先保活 `pinned_id`）；**动态摆渡台面保护**：最多 `2` 个 `is_dyn=True` 且 `p_int` 可达的移动/副 `GridManager` 台面先占位；空传送带按**可达优先 + 四向流向多样性（`+X/-X/+Z/-Z` 每向先取最近 1 格再补齐）**挑选，避免单向近距空带挤掉跨区传递带。持可抛物时额外暴露最多 `MAX_THROW_COUNTERS` 个同楼层（`|dy| < 1.5m`）空台面作为**仅抛掷目标**（`can_int = can_wrk = False, can_thr = True`），优先跨岛目标（`p_int == 0`）。全 44 关常规状态 Token 总数稳定 `≤ 68 < 96` |
 
 #### 3.2.2 实体特征布局 `(96, 64)`
 
@@ -120,7 +120,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 | `28..35` | 8 | 关卡内匿名食材槽 `IngSlot 0..7`（按本关菜谱与料箱食材名规范化后字典序确定性分配；全 44 关单关最多 8 种食材，0 碰撞） |
 | `36..43` | 8 | 逐 `IngSlot` 状态位 A：订单中表示需切；物品/手持中表示已熟（`cooked`） |
 | `44..51` | 8 | 逐 `IngSlot` 状态位 B：订单中编码精确工序 `(cook_idx + 1)/6`（两阶段工序如 `Mixer → Oven/Steamer` 用负号标记）；物品/手持中表示已搅拌（`mixed`） |
-| `52..63` | 12 | 客观物理状态位：<br>• `[52]` 物体身份：洁净盘/盘堆 `+1.0`、厨具 `+0.5`、灭火器 `-1.0`（手持时其他 carryable 置 `+0.5`）<br>• `[53]` 脏盘/烧焦/过搅拌/站点易燃<br>• `[54]` 物品 `is_workable` / 料箱 `choppable`<br>• `[55]` 切菜总进度 `work_progress`（含 `m_subProgress`，切完为 `1.0`）或水槽洗碗进度<br>• `[56]` `cook_progress / cook_time`（`[0, 2.5]`）<br>• `[57]` `mix_progress / mix_time`（`[0, 2.5]`）<br>• `[58]` `is_cooked / is_mixed / chopped_ready` 或料箱 `is_prep`<br>• `[59]` 火势强度 / 着火指示 / 订单剩余紧迫度 `remaining / lifetime`<br>• `[60]` 厨具精确物理宿主标志 **`on_cooker`**（真正在匹配灶台/烤炉/搅拌机/油锅/蒸笼上为 `1.0`，否则 `0.0`）；盘子叠盘数 `plate_count / 4`；站点 `has_item` 或水槽 `sink_dirty / 4`；订单序号 `(oi + 1) / 5`<br>• `[61]` 物品 `is_throwable / is_cookable_prep`；站点 `is_drying / is_terminal / throwable / is_cookable_prep`<br>• `[62]` 本人持有 / 厨师 `is_interacting` / 平台 `is_rot` / 站点 `is_portal | is_switch`<br>• `[63]` 队友持有 / 厨师 `is_piloting` / 站点当前是否至少存在一个合法动作 |
+| `52..63` | 12 | 客观物理状态位：<br>• `[52]` 物体身份：洁净盘/盘堆 `+1.0`、厨具 `+0.5`、灭火器 `-1.0`（手持时其他 carryable 置 `+0.5`）<br>• `[53]` 脏盘/烧焦/过搅拌/站点易燃<br>• `[54]` 物品 `is_workable` / 料箱 `choppable`<br>• `[55]` 切菜总进度 `work_progress`（含 `m_subProgress`，切完为 `1.0`）、水槽洗碗进度或垂直电梯上下层高度差 `(exit_y - y)/3`<br>• `[56]` `cook_progress / cook_time`（`[0, 2.5]`，手持与地面厨具同源）或垂直电梯实时速度 `vy / 3`<br>• `[57]` `mix_progress / mix_time`（`[0, 2.5]`，手持与地面厨具同源）<br>• `[58]` 状态分级：已熟/切好 `1.0`、仅搅拌完成 `0.5`、生料 `0.0`（或料箱 `is_prep`）<br>• `[59]` 火势强度 / 着火指示 / 订单剩余紧迫度 `remaining / lifetime`<br>• `[60]` 厨具精确物理宿主标志 **`on_cooker`**（空锅在匹配灶上为 `1.0`，非空厨具严格查 `ServerCookingStation.m_isTurnedOn` / `ServerMixingStation.m_bMixerOn`）；盘子叠盘数 `plate_count / 4`；站点 `has_item` 或水槽 `sink_dirty / 4`；订单序号 `(oi + 1) / 5`<br>• `[61]` 物品 `is_throwable / is_cookable_prep`；站点 `is_drying / is_terminal / throwable / is_cookable_prep`<br>• `[62]` 本人持有 / 厨师 `is_interacting` / 平台 `is_rot` / 站点 `is_portal | is_switch`<br>• `[63]` 队友持有 / 厨师 `is_piloting` / 站点当前是否至少存在一个合法动作 |
 
 ### 3.3 全局与 RL² 向量 `(32,)`
 
@@ -152,7 +152,7 @@ $$d_3(p_0, p_1) = \sqrt{(x_1 - x_0)^2 + (z_1 - z_0)^2} + 3.0 \cdot |y_1 - y_0|$$
 
 掩码 **100% 基于客观物理交互能力，不含任何菜谱匹配规则**，遵循以下五条规则：
 
-1. **优先直采 Unity 原生服务端真值**：真机运行时，C# 侧 `StateExtractor` 直接调用 Unity 服务端原生接口（`IHandlePickup.CanHandlePickup`、`IHandlePlacement.CanHandlePlacement`、`ClientInteractable.CanInteract`、`ServerAttachStation.CanAttachToSelf`、`IHandleCatch.CanHandleCatch`、`ServerThrowableItem.CanHandleThrow`），为每个站点和物品输出逐厨师位掩码 `p_int / p_wrk / p_thr`（bit 0 = 厨师 0，bit 1 = 厨师 1），Python 侧直接解码使用。**v4.6 追加**：逐厨师 `mate_thr`（向队友投掷的合法性）、站点 `id`（Unity InstanceID）与 `is_dyn`（移动平台 / 副 `GridManager` 台面标记）。离线静态单测回退至等价纯物理规则。
+1. **优先直采 Unity 原生服务端真值**：真机运行时，C# 侧 `StateExtractor.ActionMasks` 优先直查 Unity 服务端原生接口（`IHandlePickup.CanHandlePickup`、`IHandlePlacement.CanHandlePlacement`、`ServerInteractable.CanInteract`、`ServerAttachStation.CanAttachToSelf`、`IHandleCatch.CanHandleCatch`、`ServerThrowableItem.CanHandleThrow`），为每个站点和物品输出逐厨师位掩码 `p_int / p_wrk / p_thr`（bit 0 = 厨师 0，bit 1 = 厨师 1），消除 Client 1 帧同步滞后，Python 侧直接解码使用。同时导出逐厨师 `mate_thr`、站点 `id`、`is_dyn` 与 `is_lift / vy`。离线静态单测回退至等价纯物理规则。
 2. **一格一动作去重（物理所有者原则）**：当某可放置站点 `has_item == True` 且其承载物品已进入 Tier 2（`sid ∈ item_host_ids`）时，该格子的 `INTERACT / WORK / THROW_AT` 合法性统一归属顶层 `item` Token，底层站点 Token 保留供空间注意力感知，但全部动作置 `False`；若因预算极端受限物品未装入，自动保留底层站点合法性，防止死锁。
 3. **火焰独占与燃烧隔离**：Tier-0 `fire` Token 独占灭火 `OP_WORK`（`can_work = self_holding_ext`）；所有正在燃烧的站点（`on_fire`）及着火/位于燃烧站点上的物品（`on_fire | host_on_fire`）全部 3 类技能均屏蔽为 `False`，避免重复灭火动作与误触火场。
 4. **特殊物理实体约束**：
