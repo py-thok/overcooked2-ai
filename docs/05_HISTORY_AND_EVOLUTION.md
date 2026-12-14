@@ -211,7 +211,7 @@
 | **B40** | v4.5 | `s_balloon_1_5` 中央 `9.6m` 长台绕不过去，贴台面 `stalled` | 本地 `15×15` A\* 窗口半径仅 `5.95m` | v4.6：`TryPlanReachPath` 全局 BFS 兜底（最长 32 个路径点） |
 | **B41** | v4.5 | `s_rapids_2_1` 双筏之间无法传递食材，出餐恒为 0 | 投掷射程截断在 `4.4m`（真实 `6.8–7.4m`）；`teammate` Token `uid=0` 无法 `THROW_AT(teammate)`；Tier-3 跨岛台面用 `2.0..4.6m` 过滤 | v4.6：`REACH_THROW_MAX=7.6m` + `TryFindThrowStand` 遍历可达格（优先 `≤ 5.8m`）+ `mate_thr` 队友投掷 + 实时 `p_thr` 跨岛优先 |
 | **B42** | v4.5 | `s_balloon_2_2` 摆渡台面 `p_int` 整局为 0，动态台面被挤出 Token；抛掷被隐形围栏挡住 | 交互半径 `1.45m` 与执行器近场 `1.48/1.25/1.55m` 全部小于 `1.64m` 停靠距离；空台面按距离裁剪无动态保护；`HasClearThrowLOS` 用玩家障碍掩码 | v4.6：`REACH_INTERACT_R=1.95m` / 近场 `1.85m` + 站点导出 `is_dyn` 并预留 2 槽 + `GetThrowObstacleMask()` 改用 `Attachments` 层碰撞矩阵 + 动筏岸边判定 |
-| **B43** | v4.5 | `u2000+` 后长期平台期，`grad_norm` 涨 `4.3×`、`kl` 峰值 `199,165`、`77.6%` 更新被早停腰斩 | 无 QK-Norm 注意力形成 1-hot 悬崖、GRU 无正交初始化与权重衰减致隐态 `±1` 翻转、无界指针头 logit 膨至 `±71` 致单步 `1e-4` 扰动放大出 `Δlogp=22` | v4.6：无仿射 QK-Norm + `1/√(2L)` 残差初始化 + GRU 正交初始化与后置 LN + `15.0*tanh` logit soft-cap + 解耦 `AdamW(wd=1e-4)` |
+| **B43** | v4.5 | `u2000+` 后长期平台期，`grad_norm` 涨 `4.3×`、`kl` 峰值 `199,165`、`77.6%` 更新被早停腰斩 | 无 QK-Norm 注意力形成 1-hot 悬崖、GRU 无正交初始化与权重衰减致隐态 `±1` 翻转、无界指针头 logit 膨至 `±71` 致单步 `1e-4` 扰动放大出 `Δlogp=22` | v4.6：无仿射 QK-Norm + `1/√(2L)` 残差初始化 + GRU 正交初始化与后置 LN + `15.0*tanh` logit soft-cap + 解耦 `AdamW(wd=1e-4)`（原理详见 [learn/01](./learn/01_lipschitz_kl_explosion.md)） |
 | **B44** | v4.5/v4.6 | `s_mine_2_4 / 2_5` 走到矿洞裂沟对侧仍反复 `stalled`；`T=64` 短视界 `89%` 切片无正外在分 | 近场伺服与 A\* 仅看欧氏距离 `≤1.85m`，未检查站位与台面中点是否隔着开放裂沟；`T=64` 视界偏短且 `int_coef_start=0.35` 牵引过度 | v4.6：A\* / 全局 BFS 拒绝中点为深渊的隔沟站位，近场遇深渊回退 `NavigateToward` 绕桥；`rollout_steps=96`、`int_coef_start=0.25` |
 
 ---

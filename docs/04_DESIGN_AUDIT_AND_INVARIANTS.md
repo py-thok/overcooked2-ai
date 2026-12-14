@@ -81,6 +81,7 @@
     - `RAW_MOVE` 按 C# 导出的 `raw_ok` 8 方向安全位做掩码，并做 D4 反解映射；操盘时不屏蔽，WAIT 永远合法。
     - stall 冷却只作为残余兜底（处理移动中的目标、队友碰撞），不得承担主要的合法性判定。
 21. **执行器与掩码同源（v4.6）**：`mask(a) = true` 必须蕴含执行器在有限时间内成功；若执行器判定不可达，必须立即返回 `invalid`，而不是先跑 `0.42s` 再报 `stalled`。任何"掩码放行但执行器 stall"的组合都视为回归缺陷，必须由真机回放测试拦截，不得靠调常数掩盖。
+22. **网络增益有界（v4.6）**：Actor 的 297 维动作 logit 必须经 `15.0 * tanh(x / 15.0)` 封顶；attention / 全局池化 / 指针头的 QK 路径必须使用无仿射 LayerNorm 与有界缩放（`clamp` 区间内）；GRU 必须正交初始化、带后置 LayerNorm，且 `W_hh` 受 weight decay 约束。任何改动导致 `logit_absmax > 15`、`W_hh` 谱范数 `> 2` 或单步 `approx_kl > 0.05` 均视为回归（原理详见 [learn/01](./learn/01_lipschitz_kl_explosion.md)）。
 
 ---
 
@@ -112,7 +113,7 @@
 
 每 `save_every_updates`（默认 20 updates）输出的分场景审计包含 `samp% / ema / del / hobPot% / ckd% / cPl% / pl2% / pl3% / plat% / stl% / fall / dt / b_int`。开训约 15 万步（`upd 75`）内如触及以下任一红线，**立即停训排查**：
 
-- 非操盘场景 `op[M]`（`RAW_MOVE` 占比）持续 `> 25%` → 检查 Semi-MDP 折扣或技能卡死；
+- 非操盘场景 `op[M]`（`RAW_MOVE` 占比）持续 `> 25%` → 检查 Semi-MDP 折扣或技能卡死（扁平 Softmax 熵套利机制详见 [learn/02](./learn/02_raw_move_entropy_arbitrage.md)）；
 - 任意关卡 `stl% > 40%` 或 `fall > 0`（深渊坠落）→ 检查 `SkillExecutor` 悬崖探针与 A\*；
 - `s_sushi_1_4` 在 15 万步后 `hobPot% == 0%` 或 `ckd% == 0%` → 检查锅/灶掩码与承诺链路；
 - 零出餐阶段 `ent_coef` 异常下降或策略熵 `ent` 提前坍缩 → 检查零出餐熵守卫；
