@@ -97,9 +97,10 @@ namespace OC2StateBridge
                 {
                     int lm, om;
                     GetPhysicsMasks(out lm, out om);
-                    // Running over/down steep arched stairs (e.g. s_wizard_3_1, s_wizard_5_5) can briefly launch
-                    // the chef 0.6-1.5m above the landing and exceed -3.5 m/s before touchdown on safe floor!
-                    if (HasSafeFloorBeneath(p, lm, 2.25f)) return false;
+                    // Running over/down steep arched stairs (s_wizard_3_1, s_wizard_5_5) or dropping out of
+                    // elevated ceiling portals (s_wizard_school_3_4 at y=+2.35m -> 0.0m) can briefly exceed
+                    // -3.5 m/s before touchdown on safe solid floor!
+                    if (HasSafeFloorBeneath(p, lm, 3.0f)) return false;
                     return true;
                 }
             }
@@ -196,7 +197,10 @@ namespace OC2StateBridge
                 }
                 else
                 {
-                    if (st.Kind == "switch_portal" || st.Kind == "plate_slot")
+                    // Only plain switches / pilot terminals / cannons require empty hands;
+                    // teleportals (st.Portal != null, walk-through or item throw) and automatic vertical
+                    // lifts (st.IsLift) MUST remain legal while carrying items!
+                    if ((st.Kind == "switch_portal" && st.Portal == null && !st.IsLift) || st.Kind == "plate_slot")
                         continue;
                     if (st.Kind == "serving" && (hasItem || held.GetComponent<ServerPlate>() == null))
                         continue;

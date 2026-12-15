@@ -85,6 +85,8 @@ namespace OC2StateBridge
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftMaxY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, float> _v4LiftPrevY = new System.Collections.Generic.Dictionary<int, float>(64);
         private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4LiftInitXZ = new System.Collections.Generic.Dictionary<int, Vector2>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _v4LiftPrevXZ = new System.Collections.Generic.Dictionary<int, Vector2>(64);
+        private static readonly System.Collections.Generic.Dictionary<int, Vector2> _dynColVelXZ = new System.Collections.Generic.Dictionary<int, Vector2>(16);
         private static float _v4LiftPrevTime = -1f;
         private static readonly System.Collections.Generic.Dictionary<int, Collider> _v4LiftColById = new System.Collections.Generic.Dictionary<int, Collider>(8);
         private static readonly System.Collections.Generic.HashSet<int> _v4LiftIds = new System.Collections.Generic.HashSet<int>();
@@ -181,6 +183,8 @@ namespace OC2StateBridge
             _v4LiftMaxY.Clear();
             _v4LiftPrevY.Clear();
             _v4LiftInitXZ.Clear();
+            _v4LiftPrevXZ.Clear();
+            _dynColVelXZ.Clear();
             _v4LiftPrevTime = -1f;
             _v4LiftColById.Clear();
             _v4LiftIds.Clear();
@@ -374,6 +378,7 @@ namespace OC2StateBridge
             _v4LiftPrevTime = nowT;
             UpdateDynamicGridVelocities(nowT);
             _v4SinkingColIds.Clear();
+            _dynColVelXZ.Clear();
             for (int i = 0; i < _v4LiftCandCols.Count; i++)
             {
                 Collider col = _v4LiftCandCols[i];
@@ -381,15 +386,27 @@ namespace OC2StateBridge
                 int id = col.GetInstanceID();
                 Bounds b = col.bounds;
                 float topY = b.max.y;
+                Vector2 curXZ = new Vector2(b.center.x, b.center.z);
                 float prevY;
                 float vy = 0f;
                 if (hasDt && _v4LiftPrevY.TryGetValue(id, out prevY))
                 {
                     vy = (topY - prevY) / dtLift;
                 }
+                Vector2 prevXZ;
+                if (hasDt && _v4LiftPrevXZ.TryGetValue(id, out prevXZ))
+                {
+                    float vx = Mathf.Clamp((curXZ.x - prevXZ.x) / dtLift, -12f, 12f);
+                    float vz = Mathf.Clamp((curXZ.y - prevXZ.y) / dtLift, -12f, 12f);
+                    if (vx * vx + vz * vz > 0.04f)
+                    {
+                        _dynColVelXZ[id] = new Vector2(vx, vz);
+                    }
+                }
                 if (hasDt || !_v4LiftPrevY.ContainsKey(id))
                 {
                     _v4LiftPrevY[id] = topY;
+                    _v4LiftPrevXZ[id] = curXZ;
                 }
                 float minY, maxY;
                 if (!_v4LiftMinY.TryGetValue(id, out minY)) { minY = topY; _v4LiftMinY[id] = topY; }
@@ -399,15 +416,14 @@ namespace OC2StateBridge
 
                 if (_v4LiftIds.Contains(id)) continue;
                 float spanY = maxY - minY;
-                if (spanY > 6.5f) continue;
 
                 // Pure-physics distinction:
                 //   - Station-carrying balloons/rafts (`isStationKitchenFloor`, e.g. s_balloon_6_4 / s_rapids_2_1)
                 //     gently bob ~0.05-0.25m and are NEVER sinking hazards.
                 //   - Station-less compact pads (`!isStationKitchenFloor && compactPad && !driftedHoriz`) that either
-                //     drop >= 0.28m OR actively plunge (`vy < -0.22 m/s` & `topY < maxY - 0.08f`) into empty void
-                //     (no stations at lower elevation, e.g. s_space_6_2 disappearing stepping-stones) are flagged
-                //     IMMEDIATELY on their very first 0.1s of sinking (instead of waiting until spanY >= 0.55m!).
+                //     drop >= 0.12m (before the vertical island lip traps the chef capsule!) OR actively plunge
+                //     (`vy < -0.15 m/s` & `topY < maxY - 0.05f`) into empty void (no stations at lower elevation,
+                //     e.g. s_space_6_2 disappearing stepping-stones) are flagged regardless of how deep (`spanY`) they drop!
                 Vector2 initXZ;
                 bool driftedHoriz = _v4LiftInitXZ.TryGetValue(id, out initXZ) &&
                     ((b.center.x - initXZ.x) * (b.center.x - initXZ.x) + (b.center.z - initXZ.y) * (b.center.z - initXZ.y) > 1.0f);
@@ -415,7 +431,7 @@ namespace OC2StateBridge
                 GridManager liftGm = col.GetComponentInParent<GridManager>();
                 // Distinguish station-carrying moving rafts/balloons (which sit on a secondary non-root GridManager
                 // or directly carry ClientAttachStations) from station-less sinking stepping-stones under the root
-                // GridManager (e.g. s_space_6_2 disappearing rocks, which must trigger early escape on their first 0.08m drop!).
+                // GridManager (e.g. s_space_6_2 disappearing rocks, which must trigger early escape on their first 0.05-0.12m drop!).
                 bool isStationKitchenFloor = (col.GetComponentInChildren<ClientAttachStation>() != null) ||
                     (liftGm != null && !string.Equals(liftGm.gameObject.name, "GridManager", StringComparison.Ordinal) &&
                      liftGm.GetComponentInChildren<ClientAttachStation>() != null);
@@ -425,7 +441,7 @@ namespace OC2StateBridge
                 {
                     if (!isStationKitchenFloor && compactPad && !HasStationsAtBothElevations(minY, maxY))
                     {
-                        if ((topY < maxY - 0.28f) || (topY < maxY - 0.08f && vy < -0.22f))
+                        if ((topY < maxY - 0.12f) || (topY < maxY - 0.05f && vy < -0.15f))
                         {
                             _v4SinkingColIds.Add(id);
                         }
@@ -433,10 +449,10 @@ namespace OC2StateBridge
                     continue;
                 }
 
-                bool bothElev = !isStationKitchenFloor && compactPad && (spanY >= 0.80f) && HasStationsAtBothElevations(minY, maxY);
+                bool bothElev = !isStationKitchenFloor && compactPad && (spanY >= 0.80f && spanY <= 6.5f) && HasStationsAtBothElevations(minY, maxY);
                 if (!bothElev)
                 {
-                    if ((topY < maxY - 0.18f) || (topY < maxY - 0.06f && vy < -0.18f))
+                    if (!isStationKitchenFloor && compactPad && ((topY < maxY - 0.12f) || (topY < maxY - 0.05f && vy < -0.15f)))
                     {
                         _v4SinkingColIds.Add(id);
                     }

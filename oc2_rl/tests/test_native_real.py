@@ -2090,6 +2090,55 @@ def test_reset_closes_before_boot_sem_and_holds_sem_only_on_cold_boot():
     assert events == ["load_scene"], f"Warm reset must not acquire boot_sem: {events}"
 
 
+def test_v412_portal_lift_held_masks_and_bridge_invariants():
+    """Regression guard for Bug A (held-item lift/portal mask) & Bugs B/C/D/E bridge guards."""
+    from pathlib import Path
+
+    # 1. Python obs builder must preserve INTERACT/THROW_AT on lifts & portals when holding an item.
+    li = {"scene": "s_city_h3", "time_limit": 240.0, "recipes": []}
+    b = NativeObsBuilderV4(li)
+    st = {
+        "round": {"score": 0, "deliveries": 0, "time_remaining": 220.0},
+        "players": [
+            {
+                "id": 1, "pos": [20.0, -2.2, 1.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                "held": {"id": 900, "name": "Fish", "kind": "carryable", "is_throwable": True, "contents": []},
+                "is_piloting": False,
+            },
+            {
+                "id": 2, "pos": [21.0, -2.2, 1.0], "fwd": [1.0, 0.0, 0.0], "vel": [0.0, 0.0, 0.0],
+                "held": None, "is_piloting": False,
+            },
+        ],
+        "stations": [
+            {"id": 101, "kind": "switch_portal", "is_lift": True, "is_dyn": True, "pos": [24.5, -2.2, 1.2], "p_int": 3, "p_wrk": 0, "p_thr": 0},
+            {"id": 102, "kind": "switch_portal", "is_portal": True, "pos": [18.0, -2.2, 1.2], "p_int": 3, "p_wrk": 0, "p_thr": 1},
+            {"id": 103, "kind": "switch_portal", "is_terminal": True, "pos": [16.0, -2.2, 1.2], "p_int": 2, "p_wrk": 0, "p_thr": 0},
+        ],
+        "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+    }
+    o0, o1 = b.build_pair(st)
+    lift_i = int(np.where(o0.entity_ids == 101)[0][0])
+    port_i = int(np.where(o0.entity_ids == 102)[0][0])
+    term_i = int(np.where(o0.entity_ids == 103)[0][0])
+    assert bool(o0.action_mask[lift_i * 3 + 0]), "Held-item chef must be allowed to INTERACT with automatic lift!"
+    assert bool(o0.action_mask[port_i * 3 + 0]), "Held-item chef must be allowed to walk through teleportal!"
+    assert bool(o0.action_mask[port_i * 3 + 2]), "Held-item chef must be allowed to THROW_AT item teleportal!"
+    assert not bool(o0.action_mask[term_i * 3 + 0]), "Held-item chef must remain masked from plain terminal!"
+
+    # 2. C# bridge source-level regression guards against re-introducing Bug A/B/C/E.
+    repo_root = Path(__file__).resolve().parents[2]
+    masks_cs = (repo_root / "mod/OC2StateBridge/src/StateExtractor/StateExtractor.ActionMasks.cs").read_text(encoding="utf-8")
+    assert 'st.Kind == "switch_portal" && st.Portal == null && !st.IsLift' in masks_cs, \
+        "ComputeStationMasks must NEVER skip portals or vertical lifts when held != null!"
+    step_cs = (repo_root / "mod/OC2StateBridge/src/SkillExecutor/SkillExecutor.StepChef.cs").read_text(encoding="utf-8")
+    assert step_cs.count("TryEscapeSinkingFloor(") >= 3, \
+        "StepChef must invoke TryEscapeSinkingFloor in RAW_MOVE, OP_THROW_AT, and close-range servo!"
+    assert step_cs.count("ComputeTravelatorCompensatedMove(") >= 2, \
+        "StepChef must compensate travelator velocity in both OP_RAW_MOVE and close-range servo!"
+
+
+
 
 
 

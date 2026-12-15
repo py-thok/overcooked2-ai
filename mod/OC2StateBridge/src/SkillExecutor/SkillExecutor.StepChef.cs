@@ -98,6 +98,11 @@ namespace OC2StateBridge
                     }
                     if (!rawSafe)
                     {
+                        if (rawOnSinking && TryEscapeSinkingFloor(idx, pPosRaw, rlm, rom))
+                        {
+                            CheckStall(t, pPosRaw, dt);
+                            return;
+                        }
                         StopStalled(idx, t);
                         return;
                     }
@@ -409,22 +414,48 @@ namespace OC2StateBridge
                 {
                     int tlm, tom;
                     StateExtractor.GetPhysicsMasks(out tlm, out tom);
-                    if (!StateExtractor.IsPointOnSinkingFloor(pPos, tlm) && TryApplyMomentumBrake(idx, t, pgo, pPos, tlm, tom, dt))
+                    bool throwOnSinking = StateExtractor.IsPointOnSinkingFloor(pPos, tlm);
+                    if (throwOnSinking && TryEscapeSinkingFloor(idx, pPos, tlm, tom))
+                    {
+                        CheckStall(t, pPos, dt);
+                        return;
+                    }
+                    if (!throwOnSinking && TryApplyMomentumBrake(idx, t, pgo, pPos, tlm, tom, dt))
                     {
                         return;
                     }
-                    Vector3 dir = dirToTgt;
-                    float cosAng = Vector2.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
-                    if (cosAng > 0.94f)
+                    // Pure-physics travelator guard for OP_THROW_AT: holding USE (`m_aimingThrow`) freezes self-walk
+                    // velocity to 0, letting a fast travelator (e.g. s_mine_4_3 5 m/s belt) carry the chef straight
+                    // off the belt end into a chasm during aim+release (~0.35s = 1.75m)! Only aim in place if passive
+                    // belt coasting is safe for >=1.85m ahead; otherwise navigate to a safe stand point first.
+                    float tFy; Vector2 tTv;
+                    byte tFl = StateExtractor.ProbeCellFast(pPos, pPos.y, tlm, tom, out tFy, out tTv);
+                    tTv = GetLiveChefTravelatorVel(pgo, ((tFl & 16) != 0) ? tTv : Vector2.zero);
+                    bool unsafeThrowBelt = (tTv.sqrMagnitude > 1.0f) &&
+                        !StateExtractor.IsTravelatorCoastSafeAhead(pPos, tTv, tlm, tom, 1.85f);
+                    bool unsafeThrowPlat = false;
+                    if (!unsafeThrowBelt && (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms()))
                     {
-                        // Aim frame: hold USE for 1 frame, then release next frame
-                        InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
-                        t.Phase = 2;
+                        int tGid; Vector2 tFVel;
+                        StateExtractor.GetChefFloorMotion(pgo, out tGid, out tFVel);
+                        if (tGid != 0 && StateExtractor.IsPilotPlatformId(tGid) && tFVel.sqrMagnitude > 0.25f)
+                            unsafeThrowPlat = true;
+                    }
+                    if (!unsafeThrowBelt && !unsafeThrowPlat)
+                    {
+                        Vector3 dir = dirToTgt;
+                        float cosAng = Vector2.Dot(pgo.transform.forward.XZ().normalized, new Vector2(dir.x, dir.z));
+                        if (cosAng > 0.94f)
+                        {
+                            // Aim frame: hold USE for 1 frame, then release next frame
+                            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, true, false);
+                            t.Phase = 2;
+                            return;
+                        }
+                        // Turn in place toward target (use=true suppresses walking via m_aimingThrow; 0.85 > analog deadzone!)
+                        InputInjector.ApplyWorldMove(idx, dir.x * 0.85f, dir.z * 0.85f, false, true, false);
                         return;
                     }
-                    // Turn in place toward target (use=true suppresses walking via m_aimingThrow; 0.85 > analog deadzone!)
-                    InputInjector.ApplyWorldMove(idx, dir.x * 0.85f, dir.z * 0.85f, false, true, false);
-                    return;
                 }
                 if (!hasReachStand) throwStand = FindThrowStandPoint(pPos, tgtPos);
                 NavigateToward(idx, t, pgo, pc, throwStand, mate, dt, false, true);
@@ -531,12 +562,16 @@ namespace OC2StateBridge
                         }
                     }
 
-                    // Close but not yet highlighted/aligned -> gentle servo step & turn directly toward target (with cliff guard!)
-                    // Enforce speed-proportional momentum brake here too so 6 m/s approaches to corner stations
-                    // (e.g. MovingPlatform5 [4.8, 0, 0] next to x=5.5 chasm) never overshoot into the abyss!
+                    // Close but not yet highlighted/aligned -> servo step & turn directly toward target (with full cliff + wall-slide + travelator guard!)
                     int clm0, com0;
                     StateExtractor.GetPhysicsMasks(out clm0, out com0);
-                    if (!StateExtractor.IsPointOnSinkingFloor(pPos, clm0) && TryApplyMomentumBrake(idx, t, pgo, pPos, clm0, com0, dt))
+                    bool servoOnSinking = StateExtractor.IsPointOnSinkingFloor(pPos, clm0);
+                    if (servoOnSinking && TryEscapeSinkingFloor(idx, pPos, clm0, com0))
+                    {
+                        CheckStall(t, pPos, dt);
+                        return;
+                    }
+                    if (!servoOnSinking && TryApplyMomentumBrake(idx, t, pgo, pPos, clm0, com0, dt))
                     {
                         return;
                     }
@@ -544,40 +579,33 @@ namespace OC2StateBridge
                     byte cFl0 = StateExtractor.ProbeCellFast(pPos, pPos.y, clm0, com0, out cFy0, out cTv0);
                     cTv0 = GetLiveChefTravelatorVel(pgo, ((cFl0 & 16) != 0) ? cTv0 : Vector2.zero);
                     float cRunSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
-                    Rigidbody cSpdRb = pgo.GetComponent<Rigidbody>();
-                    float cCurSpd = (cSpdRb != null) ? new Vector2(cSpdRb.velocity.x, cSpdRb.velocity.z).magnitude : 0f;
-                    bool servoSafe = IsSafeEffectiveMove(pPos, dir, cTv0, cRunSpd, (distXZ < 1.00f) ? 0.30f : 0.70f, cCurSpd > 1.8f, pgo);
-                    // If a true >=0.90m open chasm separates us from the target (e.g. mine trench in s_mine_2_4 / 2_5),
-                    // fall through to NavigateToward to route around the gap! Across a narrow docking seam (<0.90m,
-                    // e.g. s_balloon_2_2 docked shuttle), turn gently if immediate 0.45m step is solid floor/rail.
+                    bool servoHasTrav = (cTv0.sqrMagnitude > 0.25f);
+                    Vector3 servoDir = dir;
+                    float servoScale = (distXZ < 1.00f) ? 0.30f : 0.70f;
+                    if (servoHasTrav)
+                    {
+                        // Never output raw `dir` on top of a fast travelator (6 + 5 = 11 m/s rocket launch past stations into chasms!)
+                        ComputeTravelatorCompensatedMove(pPos, dir, cTv0, cRunSpd, true, out servoDir, out servoScale, pgo);
+                    }
+                    // Overcooked! 2 normalizes any non-zero move input to full runSpd (6 m/s), so ALWAYS verify with
+                    // `fastNav=true` (full 1.50m + wall-slide corner guard) before commanding close-range movement!
+                    bool servoSafe = IsSafeEffectiveMove(pPos, servoDir, servoHasTrav ? cTv0 : Vector2.zero, cRunSpd, servoScale, true, pgo, false);
+                    // Across a narrow docked shuttle seam (<0.90m, e.g. s_balloon_2_2), fall back to `tightCreep=true`
+                    // ONLY when off travelators, NOT separated by an open chasm, AND still passing `IsSafeStepDirection`
+                    // (including its full 1.20m/1.45m 2D wall-slide corner guard so MovingPlatform5 corners NEVER slide off!).
+                    if (!servoSafe && !servoHasTrav &&
+                        !StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm0, com0) &&
+                        IsSafeStepDirection(pPos, dir, false, pgo, true))
+                    {
+                        servoDir = dir;
+                        servoScale = 0.25f;
+                        servoSafe = true;
+                    }
                     if (!servoSafe)
                     {
                         if (highlighted)
                         {
                             StopStalled(idx, t);
-                            return;
-                        }
-                        int clm, com;
-                        StateExtractor.GetPhysicsMasks(out clm, out com);
-                        int selfGidFb = 0;
-                        Vector2 selfFVelFb = Vector2.zero;
-                        if (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms())
-                            StateExtractor.GetChefFloorMotion(pgo, out selfGidFb, out selfFVelFb);
-                        Vector3 nearPt = new Vector3(pPos.x + dir.x * 0.45f, pPos.y, pPos.z + dir.z * 0.45f);
-                        Vector3 cPerp = new Vector3(-dir.z, 0f, dir.x);
-                        Vector3 nearL = new Vector3(nearPt.x + cPerp.x * 0.24f, pPos.y, nearPt.z + cPerp.z * 0.24f);
-                        Vector3 nearR = new Vector3(nearPt.x - cPerp.x * 0.24f, pPos.y, nearPt.z - cPerp.z * 0.24f);
-                        float nearFy;
-                        if (cTv0.sqrMagnitude <= 0.25f &&
-                            !StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
-                            StateExtractor.TryGetFloorY(nearPt, pPos.y, clm, out nearFy) &&
-                            Mathf.Abs(nearFy - pPos.y) <= 0.65f &&
-                            !IsOpenChasmPointMoving(nearPt, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f) &&
-                            !IsOpenChasmPointMoving(nearL, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f) &&
-                            !IsOpenChasmPointMoving(nearR, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f))
-                        {
-                            InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, false, false);
-                            CheckStall(t, pPos, dt);
                             return;
                         }
                         // Active reverse brake ONLY if current momentum actually heads into an open chasm
@@ -592,7 +620,7 @@ namespace OC2StateBridge
                                 Vector3 revDir = new Vector3(-cvDir.x, 0f, -cvDir.z);
                                 Vector3 fwdCheck = new Vector3(pPos.x + cvDir.x * 0.65f, pPos.y, pPos.z + cvDir.z * 0.65f);
                                 Vector3 revCheck = new Vector3(pPos.x + revDir.x * 0.65f, pPos.y, pPos.z + revDir.z * 0.65f);
-                                if (IsOpenChasmPoint(fwdCheck, pPos.y, clm, com) && !IsOpenChasmPoint(revCheck, pPos.y, clm, com))
+                                if (IsOpenChasmPoint(fwdCheck, pPos.y, clm0, com0) && !IsOpenChasmPoint(revCheck, pPos.y, clm0, com0))
                                 {
                                     InputInjector.ApplyWorldMove(idx, revDir.x, revDir.z, false, false, false);
                                     CheckStall(t, pPos, dt);
@@ -604,8 +632,7 @@ namespace OC2StateBridge
                     }
                     else
                     {
-                        float speedScale = (distXZ < 1.00f) ? 0.30f : 0.70f;
-                        InputInjector.ApplyWorldMove(idx, dir.x * speedScale, dir.z * speedScale, false, false, false);
+                        InputInjector.ApplyWorldMove(idx, servoDir.x * servoScale, servoDir.z * servoScale, false, false, false);
                         CheckStall(t, pPos, dt);
                         return;
                     }

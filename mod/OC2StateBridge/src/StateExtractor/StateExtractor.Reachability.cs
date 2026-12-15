@@ -780,6 +780,7 @@ namespace OC2StateBridge
             int al = _reachAlias[ci];
             System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
             System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
+            System.Collections.Generic.Dictionary<long, Vector2> travMap = _reachTrav[al];
             if (cells.Count == 0) return false;
             int tom = GetThrowObstacleMask();
             bool sep = (_reachAlias[1] != 0);
@@ -797,13 +798,14 @@ namespace OC2StateBridge
                 int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
                 Vector3 c = new Vector3(cgx * REACH_CELL, fy, cgz * REACH_CELL);
                 float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
+                float travPen = (travMap.Count > 0 && travMap.ContainsKey(kv.Key)) ? 4.5f : 0f;
                 if (dT >= 1.3f && dT <= REACH_THROW_MAX)
                 {
                     if (targetIsCounter && !IsCounterThrowSafeAt(ci, c, tgt)) continue;
                     float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
-                    // Prefer reliable landing distance (<=5.8m) so cross-river chefs walk to the bank before throwing!
+                    // Prefer reliable landing distance (<=5.8m) and solid ground over fast travelators!
                     float rangePen = (dT > 5.8f) ? (1.0f + 1.8f * (dT - 5.8f)) : (0.25f * Mathf.Abs(dT - 3.0f));
-                    float cost = 0.55f * dChef + rangePen;
+                    float cost = 0.55f * dChef + rangePen + travPen;
                     cands.Add(new KeyValuePairF(cost, c));
                 }
                 else if (sep && dT > 6.6f && dT <= maxCrossDist)
@@ -811,7 +813,7 @@ namespace OC2StateBridge
                     if (IsCrossIslandBallisticLandingValid(ci, c, tgt, -0.55f, 1.35f, tom, true))
                     {
                         float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
-                        float cost = 0.65f * dChef + 0.35f * dT;
+                        float cost = 0.65f * dChef + 0.35f * dT + travPen;
                         crossCands.Add(new KeyValuePairF(cost, c));
                     }
                 }

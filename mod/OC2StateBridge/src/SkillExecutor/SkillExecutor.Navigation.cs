@@ -290,9 +290,21 @@ namespace OC2StateBridge
                     }
                 }
                 // Exact Overcooked! 2 travelator cornering & exit search: when direct steering fails on a fast belt
-                // (e.g. 1.20m 90-deg bends on s_mine_4_3 / s_mine_4_6), try coasting `(0,0)` along the belt AND all
-                // 12 unit-circle compensated headings (whose physical resultant speed drops cleanly to ~2.2 m/s on
-                // perpendicular turns, unlocking `tightCreep` 0.52m corner clearance with zero analog-throttle illusion!).
+                // (e.g. 1.20m 90-deg bends on s_mine_4_3 / s_mine_4_6), FIRST prefer safe belt coasting `(0,0)` if
+                // riding 1 more tile along the belt is verified chasm-free (stops chefs from fighting the belt into
+                // an inner 90-deg chasm corner!), else search all 12 unit-circle compensated headings.
+                if (!foundSteer && !onSinkingNow && hasTravNow)
+                {
+                    float tvMagNav = tv.magnitude;
+                    float cosBeltNav = (tvMagNav > 1e-3f) ? ((desiredDir.x * tv.x + desiredDir.z * tv.y) / tvMagNav) : 0f;
+                    if (tv.sqrMagnitude > 1.0f && cosBeltNav > -0.35f &&
+                        StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f))
+                    {
+                        dir = Vector3.zero;
+                        moveScale = 0f;
+                        foundSteer = true;
+                    }
+                }
                 if (!foundSteer && !onSinkingNow && hasTravNow)
                 {
                     float[] creepDegs = new float[] { 0f, 30f, -30f, 60f, -60f, 90f, -90f, 120f, -120f, 150f, -150f, 180f };
@@ -355,13 +367,25 @@ namespace OC2StateBridge
                             }
                         }
                     }
-                    // Standing on a fast travelator: NEVER output (0,0) and let the belt dump us into a chasm!
-                    if (hasTravNow && tv.sqrMagnitude > 2.0f)
+                    // Standing on a sinking stone: escape immediately instead of stalling 0.08s in place!
+                    if (onSinkingNow && TryEscapeSinkingFloor(idx, pPos, lm, om))
                     {
+                        CheckStall(t, pPos, dt);
+                        return;
+                    }
+                    // Standing on a fast travelator: prefer safe belt coasting `(0,0)` if ahead is safe;
+                    // otherwise counter-steer against the belt ONLY when verified safe (never blindly dive backward!).
+                    if (hasTravNow && tv.sqrMagnitude > 1.0f)
+                    {
+                        if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om, (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.15f))
+                        {
+                            InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
+                            CheckStall(t, pPos, dt);
+                            return;
+                        }
                         float tmag = tv.magnitude;
                         Vector3 revT = new Vector3(-tv.x / tmag, 0f, -tv.y / tmag);
-                        float revScale = Mathf.Clamp01(tmag / runSpd);
-                        InputInjector.ApplyWorldMove(idx, revT.x * revScale, revT.z * revScale, false, false, false);
+                        InputInjector.ApplyWorldMove(idx, revT.x, revT.z, false, false, false);
                         CheckStall(t, pPos, dt);
                         return;
                     }

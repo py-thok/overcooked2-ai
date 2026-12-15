@@ -474,11 +474,23 @@ namespace OC2StateBridge
             return _dynGridVel.TryGetValue(gridId, out v) ? v : Vector2.zero;
         }
 
+        private static Vector2 GetColliderMotionVelXZ(Collider col, int gridId)
+        {
+            Vector2 gv = GetGridVelocityXZ(gridId);
+            if (gv.sqrMagnitude > 0.01f) return gv;
+            if (col != null && _dynColVelXZ.Count > 0)
+            {
+                Vector2 cv;
+                if (_dynColVelXZ.TryGetValue(col.GetInstanceID(), out cv)) return cv;
+            }
+            return Vector2.zero;
+        }
+
         public static void GetChefFloorMotion(GameObject pgo, out int selfGridId, out Vector2 selfFloorVel)
         {
             selfGridId = 0;
             selfFloorVel = Vector2.zero;
-            if (pgo == null || (GridManager.GetActiveCount() <= 1 && _v4Platforms.Count == 0)) return;
+            if (pgo == null || (GridManager.GetActiveCount() <= 1 && _v4Platforms.Count == 0 && _dynColVelXZ.Count == 0)) return;
             try
             {
                 GroundCast gc = pgo.GetComponent<GroundCast>();
@@ -486,7 +498,7 @@ namespace OC2StateBridge
                 if (gcol != null)
                 {
                     selfGridId = GetColliderGridId(gcol);
-                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                    selfFloorVel = GetColliderMotionVelXZ(gcol, selfGridId);
                     return;
                 }
                 PilotMovement ppm = pgo.transform.GetComponentInParent<PilotMovement>();
@@ -503,7 +515,7 @@ namespace OC2StateBridge
                 if (HasExactFloorPointWithCol(pgo.transform.position, pgo.transform.position.y, lm, out fy, out fcol) && fcol != null)
                 {
                     selfGridId = GetColliderGridId(fcol);
-                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                    selfFloorVel = GetColliderMotionVelXZ(fcol, selfGridId);
                     return;
                 }
                 GridManager pgm = pgo.transform.GetComponentInParent<GridManager>();
@@ -518,7 +530,7 @@ namespace OC2StateBridge
 
         public static bool HasActiveMovingFloors()
         {
-            return _dynGridVel.Count > 0;
+            return _dynGridVel.Count > 0 || _dynColVelXZ.Count > 0;
         }
 
         private static bool HasExactFloorPointWithCol(Vector3 pt, float refY, int landscapeMask, out float fy, out Collider bestCol)
@@ -715,7 +727,7 @@ namespace OC2StateBridge
             if (TryGetFloorY(pPos, pPos.y, landscapeMask, out fy0)) baseY = fy0;
 
             float wallDist = DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), tvDir, horizon + 0.10f, baseY, obstacleMask);
-            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.55f };
+            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.35f, 1.65f, 1.95f };
             for (int i = 0; i < checkDists.Length; i++)
             {
                 float d = checkDists[i];
@@ -723,11 +735,11 @@ namespace OC2StateBridge
                 Vector3 q = new Vector3(pPos.x + tvDir.x * d, baseY, pPos.z + tvDir.z * d);
                 if (IsPointOpenChasm(q, baseY, landscapeMask, obstacleMask))
                     return false;
-                if (i <= 2)
+                if (i <= 3)
                 {
-                    // +-0.14m shoulder check catches off-center drift near side cliffs without rejecting 1.20m belt lanes.
-                    if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.14f, baseY, q.z + perp.z * 0.14f), baseY, landscapeMask, obstacleMask)) return false;
-                    if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.14f, baseY, q.z - perp.z * 0.14f), baseY, landscapeMask, obstacleMask)) return false;
+                    // +-0.16m shoulder check catches off-center drift near side cliffs without rejecting 1.20m belt lanes.
+                    if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.16f, baseY, q.z + perp.z * 0.16f), baseY, landscapeMask, obstacleMask)) return false;
+                    if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.16f, baseY, q.z - perp.z * 0.16f), baseY, landscapeMask, obstacleMask)) return false;
                 }
             }
             return true;
@@ -799,17 +811,18 @@ namespace OC2StateBridge
         {
             int reqObsGid = (selfGridId != 0 && IsPilotPlatformId(selfGridId)) ? selfGridId : 0;
             if (IsPointOpenChasm(pt, refY, landscapeMask, obstacleMask, reqObsGid)) return true;
-            if (_dynGridVel.Count == 0 || lookaheadSec <= 0.01f) return false;
+            if ((_dynGridVel.Count == 0 && _dynColVelXZ.Count == 0) || lookaheadSec <= 0.01f) return false;
             float fy;
             Collider hitCol;
             bool hasEx = HasExactFloorPointWithCol(pt, refY, landscapeMask, out fy, out hitCol);
             if (hasEx && hitCol != null)
             {
                 int hitGid = GetColliderGridId(hitCol);
-                if (hitGid != selfGridId)
+                Vector2 hitVel = GetColliderMotionVelXZ(hitCol, hitGid);
+                if (hitGid != selfGridId || (hitVel - selfFloorVel).sqrMagnitude > 0.04f)
                 {
-                    Vector2 hitVel = GetGridVelocityXZ(hitGid);
-                    // Relative motion of target floor wrt chef's frame: if target floor is sliding away,
+                    // Relative motion of target floor wrt chef's frame: if target floor (animated GridManager OR
+                    // moving staircase/bridge collider under root GridManager) is sliding away,
                     // `pt` in target floor's coordinates shifts by `(selfFloorVel - hitVel) * lookaheadSec`!
                     Vector2 relShift = (selfFloorVel - hitVel) * lookaheadSec;
                     if (relShift.sqrMagnitude > 0.01f)

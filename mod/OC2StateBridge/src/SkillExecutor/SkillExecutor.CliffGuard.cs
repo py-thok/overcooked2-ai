@@ -69,11 +69,31 @@ namespace OC2StateBridge
                     return;
                 }
             }
+            // 2b. Receding moving-floor guard (e.g. s_wizard_school_3_4 sliding stairs while WAIT):
+            //     if standing on a horizontally moving floor whose trailing edge (0.40m behind motion) is already
+            //     an open chasm, step smoothly with the moving floor instead of letting it slide out from underfoot!
+            if (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms())
+            {
+                int idleGid; Vector2 idleFVel;
+                StateExtractor.GetChefFloorMotion(pgo, out idleGid, out idleFVel);
+                float fSpd2 = idleFVel.sqrMagnitude;
+                if (fSpd2 > 0.25f)
+                {
+                    float fMag = Mathf.Sqrt(fSpd2);
+                    Vector3 fDir = new Vector3(idleFVel.x / fMag, 0f, idleFVel.y / fMag);
+                    Vector3 trailPt = new Vector3(pPos.x - fDir.x * 0.45f, exactHere, pPos.z - fDir.z * 0.45f);
+                    if (IsOpenChasmPoint(trailPt, exactHere, lm, om) && IsSafeStepDirection(pPos, fDir, false, pgo, true))
+                    {
+                        InputInjector.ApplyWorldMove(idx, fDir.x, fDir.z, false, false, false);
+                        return;
+                    }
+                }
+            }
             // 3. Travelator anti-chasm reflex (e.g. s_mine_4_3): hold position against fast belt pushing into chasm!
             float fy; Vector2 tv;
             byte fl = StateExtractor.ProbeCellFast(pPos, pPos.y, lm, om, out fy, out tv);
             tv = GetLiveChefTravelatorVel(pgo, ((fl & 16) != 0) ? tv : Vector2.zero);
-            if (tv.sqrMagnitude > 1.5f)
+            if (tv.sqrMagnitude > 1.0f)
             {
                 float tmag = tv.magnitude;
                 Vector3 tDir = new Vector3(tv.x / tmag, 0f, tv.y / tmag);
@@ -162,15 +182,22 @@ namespace OC2StateBridge
                 // self-deadlock whenever counter-steering against a 5 m/s belt (rb=-6, tv=+5 -> eff=-1 m/s!).
                 // Intervene ONLY on imminent edge danger (<=0.95m along true `effVelXZ`, or >6.8 m/s overspeed)
                 // so NavigateToward's unit-circle turn solver cleanly negotiates 90-deg corners at 1.05m!
+                // Intervene ONLY on imminent edge danger (<=1.05m along true `effVelXZ`, or >6.8 m/s overspeed)
+                // so NavigateToward's unit-circle turn solver cleanly enters & negotiates 1.20m 90-deg corners
+                // without reversing upstream into a stall loop before the bend!
                 float eSpd = effVelXZ.magnitude;
                 if (eSpd > 1.8f && !(rbVelXZ.magnitude <= 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om, 1.05f)))
                 {
                     Vector3 eDir = effVelXZ / eSpd;
-                    float checkDist = (eSpd > 6.8f) ? 2.05f : 0.95f;
+                    Vector3 ePerp = new Vector3(-eDir.z, 0f, eDir.x);
+                    float checkDist = (eSpd > 6.8f) ? 2.05f : 1.05f;
                     float eWall = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, vBaseY, pPos.z), eDir, checkDist, vBaseY, om);
                     bool eDan =
                         (0.60f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.60f, vBaseY, pPos.z + eDir.z * 0.60f), vBaseY, lm, om, selfGid, selfFVel, 0.14f)) ||
-                        (0.90f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.90f, vBaseY, pPos.z + eDir.z * 0.90f), vBaseY, lm, om, selfGid, selfFVel, 0.18f)) ||
+                        (0.95f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.95f, vBaseY, pPos.z + eDir.z * 0.95f), vBaseY, lm, om, selfGid, selfFVel, 0.18f)) ||
+                        (0.70f <= eWall && (
+                            IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.70f + ePerp.x * 0.20f, vBaseY, pPos.z + eDir.z * 0.70f + ePerp.z * 0.20f), vBaseY, lm, om, selfGid, selfFVel, 0.16f) ||
+                            IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.70f - ePerp.x * 0.20f, vBaseY, pPos.z + eDir.z * 0.70f - ePerp.z * 0.20f), vBaseY, lm, om, selfGid, selfFVel, 0.16f))) ||
                         (eSpd > 6.8f && 1.45f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 1.45f, vBaseY, pPos.z + eDir.z * 1.45f), vBaseY, lm, om, selfGid, selfFVel, 0.22f)) ||
                         (eSpd > 6.8f && 1.95f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 1.95f, vBaseY, pPos.z + eDir.z * 1.95f), vBaseY, lm, om, selfGid, selfFVel, 0.26f));
                     // Post-seam belt-transition brake: if crossing a 90-deg belt seam / belt exit within 0.45m with
@@ -204,7 +231,7 @@ namespace OC2StateBridge
                         // Never output +revDir on top of a co-aligned fast belt (which launched chefs at 11 m/s!).
                         // Prefer (1) zero-stick release if pure belt coast is safe, else (2) counter-belt `-tvDir`,
                         // else (3) first cliff-safe unit-circle escape heading.
-                        if (rbVelXZ.magnitude > 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om, 1.05f))
+                        if (rbVelXZ.magnitude > 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om, 1.35f))
                         {
                             InputInjector.ApplyWorldMove(idx, 0f, 0f, false, false, false);
                         }
@@ -372,36 +399,52 @@ namespace OC2StateBridge
             Vector3 perp = new Vector3(-dir.z, 0f, dir.x);
             float maxC = fastNav ? 1.50f : (tightCreep ? 0.55f : 0.85f);
             float maxS = fastNav ? 0.95f : (tightCreep ? 0.52f : 0.60f);
+            float wallProbeMax = Mathf.Max(maxC, 0.95f);
             Vector3 wallNormalC;
-            float wallC = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), dir, maxC, baseY, om, out wallNormalC);
-            // Pure 2D wall-slide corner guard: if `dir` hits an oblique wall/counter within `maxC`, a round capsule
-            // slides along the wall tangent `slide = dir - dot(dir, n)*n`. Verify the tangent slide trajectory
-            // (truncated by any perpendicular wall blocking the slide) does NOT carry the chef past a cliff corner!
-            if (wallC <= maxC && wallNormalC.sqrMagnitude > 0.25f)
+            float wallC = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), dir, wallProbeMax, baseY, om, out wallNormalC);
+            Vector3 pL = new Vector3(pPos.x + perp.x * 0.24f, baseY, pPos.z + perp.z * 0.24f);
+            Vector3 pR = new Vector3(pPos.x - perp.x * 0.24f, baseY, pPos.z - perp.z * 0.24f);
+            Vector3 wallNormalL, wallNormalR;
+            float wallL = StateExtractor.DistanceToSolidBarrier(pL, dir, Mathf.Max(maxS, 0.85f), baseY, om, out wallNormalL);
+            float wallR = StateExtractor.DistanceToSolidBarrier(pR, dir, Mathf.Max(maxS, 0.85f), baseY, om, out wallNormalR);
+            // Pure 2D wall-slide corner guard: Overcooked! 2 normalizes EVERY non-zero move input to full runSpd (6 m/s),
+            // so oblique contact with a counter/wall (center OR 0.40m capsule shoulders!) accelerates the chef tangentially
+            // at 4-6 m/s along `slide = dir - dot(dir, n)*n`. Always verify >=1.20m (1.45m on moving PilotPlatforms,
+            // e.g. MovingPlatform5 outer-ring counters) so corner wall-slides NEVER launch a chef off a platform rim!
+            bool onPilotPlat = (selfGid != 0 && StateExtractor.IsPilotPlatformId(selfGid));
+            Vector3 hitNorm = Vector3.zero;
+            float hitDist = 1e9f;
+            if (wallC <= wallProbeMax && wallNormalC.sqrMagnitude > 0.25f) { hitDist = wallC; hitNorm = wallNormalC; }
+            if (wallL <= 0.85f && wallNormalL.sqrMagnitude > 0.25f && wallL < hitDist) { hitDist = wallL; hitNorm = wallNormalL; }
+            if (wallR <= 0.85f && wallNormalR.sqrMagnitude > 0.25f && wallR < hitDist) { hitDist = wallR; hitNorm = wallNormalR; }
+            if (hitNorm.sqrMagnitude > 0.25f)
             {
-                float vn = dir.x * wallNormalC.x + dir.z * wallNormalC.z;
+                float vn = dir.x * hitNorm.x + dir.z * hitNorm.z;
                 if (vn < -0.15f)
                 {
-                    Vector3 slide = new Vector3(dir.x - vn * wallNormalC.x, 0f, dir.z - vn * wallNormalC.z);
+                    Vector3 slide = new Vector3(dir.x - vn * hitNorm.x, 0f, dir.z - vn * hitNorm.z);
                     float smag = slide.magnitude;
-                    if (smag > 0.28f)
+                    if (smag > 0.20f)
                     {
                         Vector3 sDir = slide / smag;
-                        float maxSlide = fastNav ? 1.15f : 0.85f;
+                        Vector3 sPerp = new Vector3(-sDir.z, 0f, sDir.x);
+                        float maxSlide = (fastNav || onPilotPlat) ? 1.45f : 1.20f;
                         float slideWall = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), sDir, maxSlide, baseY, om);
-                        if (0.50f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 0.50f, baseY, pPos.z + sDir.z * 0.50f), baseY, lm, om, selfGid, selfFVel, 0.16f))
+                        if (0.45f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 0.45f, baseY, pPos.z + sDir.z * 0.45f), baseY, lm, om, selfGid, selfFVel, 0.16f))
+                            return false;
+                        if (0.65f <= slideWall && (
+                            IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 0.65f + sPerp.x * 0.20f, baseY, pPos.z + sDir.z * 0.65f + sPerp.z * 0.20f), baseY, lm, om, selfGid, selfFVel, 0.18f) ||
+                            IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 0.65f - sPerp.x * 0.20f, baseY, pPos.z + sDir.z * 0.65f - sPerp.z * 0.20f), baseY, lm, om, selfGid, selfFVel, 0.18f)))
                             return false;
                         if (0.85f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 0.85f, baseY, pPos.z + sDir.z * 0.85f), baseY, lm, om, selfGid, selfFVel, 0.20f))
                             return false;
-                        if (fastNav && 1.15f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 1.15f, baseY, pPos.z + sDir.z * 1.15f), baseY, lm, om, selfGid, selfFVel, 0.22f))
+                        if (1.20f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 1.20f, baseY, pPos.z + sDir.z * 1.20f), baseY, lm, om, selfGid, selfFVel, 0.22f))
+                            return false;
+                        if ((fastNav || onPilotPlat) && 1.45f <= slideWall && IsOpenChasmPointMoving(new Vector3(pPos.x + sDir.x * 1.45f, baseY, pPos.z + sDir.z * 1.45f), baseY, lm, om, selfGid, selfFVel, 0.24f))
                             return false;
                     }
                 }
             }
-            Vector3 pL = new Vector3(pPos.x + perp.x * 0.24f, baseY, pPos.z + perp.z * 0.24f);
-            Vector3 pR = new Vector3(pPos.x - perp.x * 0.24f, baseY, pPos.z - perp.z * 0.24f);
-            float wallL = StateExtractor.DistanceToSolidBarrier(pL, dir, maxS, baseY, om);
-            float wallR = StateExtractor.DistanceToSolidBarrier(pR, dir, maxS, baseY, om);
 
             float curY = baseY;
             float stepFy;
@@ -563,11 +606,13 @@ namespace OC2StateBridge
             float dDotTv = desiredDir.x * tv.x + desiredDir.z * tv.y;
             float cosBelt = dDotTv / tvMag;
 
-            // 1. Safe straight-line travelator coasting (1.05m active horizon so chefs enter 1.20m single-tile
-            //    90-deg bends cleanly before unit-circle pivoting without bouncing back upstream!).
+            // 1. Safe straight-line travelator coasting (1.40m horizon on 5 m/s belts = ~0.28s lead so chefs switch
+            //    from passive 5 m/s coast to active unit-circle 90-deg cornering cleanly before the outer chasm,
+            //    while TryApplyMomentumBrake stays at <=1.05m so it never causes pre-corner stall ping-pong!).
             int lmT, omT;
             StateExtractor.GetPhysicsMasks(out lmT, out omT);
-            bool trackSafe = (tvMag >= 1.8f) && StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmT, omT, 1.05f);
+            float coastHorizon = (tvMag >= 3.5f) ? 1.40f : 1.05f;
+            bool trackSafe = (tvMag >= 1.8f) && StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmT, omT, coastHorizon);
             if (preferCoast && trackSafe && cosBelt > 0.25f)
             {
                 outDir = Vector3.zero;
@@ -637,22 +682,35 @@ namespace OC2StateBridge
                 {
                     int lmS, omS;
                     StateExtractor.GetPhysicsMasks(out lmS, out omS);
-                    if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmS, omS, 1.05f))
+                    float safeH = (tv.sqrMagnitude >= 12.25f) ? 1.40f : 1.05f;
+                    if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmS, omS, safeH))
                         return true;
+                    return false;
                 }
                 else
                 {
                     // Spatial-variation guard: `tv` is a LOCAL belt field that vanishes the moment the chef steps
                     // off the belt edge (or reverses on periodic travelators). Never command `cmdDir` directly into
-                    // an adjacent side chasm within 0.50m even if the vector sum `v_cmd + tv` curves diagonally past it!
+                    // an adjacent side chasm within 0.50-0.75m (plus +-0.18m shoulders) even if `v_cmd + tv` curves past it!
                     int lmCmd, omCmd;
                     StateExtractor.GetPhysicsMasks(out lmCmd, out omCmd);
                     float baseYC = pPos.y;
                     float fyC;
                     if (StateExtractor.TryGetFloorY(pPos, pPos.y, lmCmd, out fyC)) baseYC = fyC;
-                    float cmdWall = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseYC, pPos.z), cmdDir, 0.60f, baseYC, omCmd);
+                    float cmdMax = (tv.sqrMagnitude > 1.0f) ? 0.80f : 0.60f;
+                    float cmdWall = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseYC, pPos.z), cmdDir, cmdMax, baseYC, omCmd);
                     if (0.50f <= cmdWall && IsOpenChasmPoint(new Vector3(pPos.x + cmdDir.x * 0.50f, baseYC, pPos.z + cmdDir.z * 0.50f), baseYC, lmCmd, omCmd))
                         return false;
+                    if (tv.sqrMagnitude > 1.0f)
+                    {
+                        Vector3 cmdPerp = new Vector3(-cmdDir.z, 0f, cmdDir.x);
+                        if (0.55f <= cmdWall && (
+                            IsOpenChasmPoint(new Vector3(pPos.x + cmdDir.x * 0.55f + cmdPerp.x * 0.18f, baseYC, pPos.z + cmdDir.z * 0.55f + cmdPerp.z * 0.18f), baseYC, lmCmd, omCmd) ||
+                            IsOpenChasmPoint(new Vector3(pPos.x + cmdDir.x * 0.55f - cmdPerp.x * 0.18f, baseYC, pPos.z + cmdDir.z * 0.55f - cmdPerp.z * 0.18f), baseYC, lmCmd, omCmd)))
+                            return false;
+                        if (0.75f <= cmdWall && IsOpenChasmPoint(new Vector3(pPos.x + cmdDir.x * 0.75f, baseYC, pPos.z + cmdDir.z * 0.75f), baseYC, lmCmd, omCmd))
+                            return false;
+                    }
                 }
                 float rx = cmdDir.x * effSpd + tv.x;
                 float rz = cmdDir.z * effSpd + tv.y;
@@ -660,7 +718,10 @@ namespace OC2StateBridge
                 if (rm > 0.35f)
                 {
                     Vector3 resDir = new Vector3(rx / rm, 0f, rz / rm);
-                    bool useTight = tightCreep && (rm <= 2.45f);
+                    // On fast travelators (|tv| > 1 m/s), never shorten forward cliff lookahead to 0.52m tightCreep:
+                    // inner 90-deg chasm corners sit ~0.85m diagonally ahead and catch chefs whose resultant velocity
+                    // aims across the corner!
+                    bool useTight = tightCreep && (tv.sqrMagnitude <= 1.0f) && (rm <= 2.45f);
                     bool needFast = (fastNav && !useTight) || rm > 2.65f;
                     if (!IsSafeStepDirection(pPos, resDir, needFast, pgo, useTight)) return false;
                     if (rm > 3.8f)
@@ -762,17 +823,17 @@ namespace OC2StateBridge
             distOut = 1e9f;
             if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return false;
             float fy;
-            // Scan up to 4.95m across a CONNECTED sinking stepping-stone / bridge (e.g. s_space_6_2 4m rocks) to find
-            // the nearest non-sinking solid island edge. Requires continuous floor/sinking-floor contact (at most 1
-            // narrow 0.55m docking seam) so chefs NEVER jump across wide open acid/water chasms toward distant islands!
+            // Scan up to 4.80m in fine 0.40m steps across a CONNECTED sinking stepping-stone / bridge to find the
+            // nearest non-sinking solid island edge. Require immediate contact at 0.40m and at most a single <=0.40m
+            // seam (< chef capsule radius) so chefs NEVER leap across wide open acid/water chasms toward distant islands!
             float probeY = pPos.y + 0.75f;
             int voidStreak = 0;
-            for (int step = 1; step <= 9; step++)
+            for (int step = 1; step <= 12; step++)
             {
-                float d = step * 0.55f;
+                float d = step * 0.40f;
                 Vector3 pt = new Vector3(pPos.x + dir.x * d, probeY, pPos.z + dir.z * d);
                 if (StateExtractor.TryGetFloorY(pt, probeY, lm, out fy) &&
-                    fy >= pPos.y - 0.40f &&
+                    fy >= pPos.y - 0.35f &&
                     !StateExtractor.HasSolidObstacleAtPublic(pt, fy, om) &&
                     !IsOpenChasmPoint(new Vector3(pt.x, fy, pt.z), fy, lm, om))
                 {
@@ -786,7 +847,7 @@ namespace OC2StateBridge
                 else
                 {
                     voidStreak++;
-                    if (voidStreak >= 2) break;
+                    if (step == 1 || voidStreak >= 2) break;
                 }
             }
             return false;
