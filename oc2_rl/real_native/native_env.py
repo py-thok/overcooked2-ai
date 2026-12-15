@@ -544,7 +544,7 @@ class OC2NativeRealEnv:
             time.sleep(0.45)
             self._cli.engage()
             t_eng = time.time()
-            while time.time() - t_eng < 2.4:
+            while time.time() - t_eng < 4.5:
                 time.sleep(0.25)
                 try:
                     st_stat = self._cli.get_status()
@@ -693,14 +693,29 @@ class OC2NativeRealEnv:
         for attempt in range(7):
             acquired_sem = False
             try:
-                if self._boot_sem is not None and self._needs_spawn():
-                    while not self._closing:
-                        if self._boot_sem.acquire(timeout=0.5):
-                            acquired_sem = True
-                            break
-                    if self._closing:
-                        raise RuntimeError("Env closing while waiting for boot semaphore")
-                self._ensure_alive()
+                if self._needs_spawn():
+                    # Close old (>max_rss_mb or dead) Unity process IMMEDIATELY BEFORE waiting on _boot_sem
+                    # so ~1.8GB RAM is freed right away instead of sitting idle in the boot queue!
+                    if self._proc is not None or self._cli is not None:
+                        self.close(release_port=False, for_respawn=True)
+                    if self._boot_sem is not None:
+                        while not self._closing:
+                            if self._boot_sem.acquire(timeout=0.5):
+                                acquired_sem = True
+                                break
+                        if self._closing:
+                            raise RuntimeError("Env closing while waiting for boot semaphore")
+                    try:
+                        self._spawn_process()
+                    finally:
+                        # Release _boot_sem as soon as Mono/BepInEx process spawn finishes (do NOT hold it across
+                        # 20-40s of StartScreen + LOADLEVEL, which caused 50/88 workers to jam behind _boot_sem!).
+                        if acquired_sem:
+                            acquired_sem = False
+                            try:
+                                self._boot_sem.release()
+                            except Exception:
+                                pass
                 st, li_json = self._load_or_reset_scene(target_scene)
                 break
             except Exception as e:

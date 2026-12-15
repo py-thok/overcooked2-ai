@@ -676,9 +676,10 @@ class AsyncNativeV4Pool:
         self._stop_evt = threading.Event()
         self._closed = False
 
-        # Spawn shard processes with a shared cross-shard spawn semaphore (max 24 concurrent spawns/cold-boots!)
+        # Spawn shard processes with a shared cross-shard spawn semaphore (10 concurrent process spawns only;
+        # released immediately after _spawn_process connects so StartScreen/LOADLEVEL run without blocking others!)
         ctx = mp.get_context("spawn")
-        self._boot_sem = ctx.Semaphore(24)
+        self._boot_sem = ctx.Semaphore(10)
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []
@@ -931,7 +932,7 @@ class AsyncNativeV4Pool:
             pending_infer: List[Tuple[int, int, int, int, int, bool]] = []
             batch_deadline = 0.0
             max_batch = self._graph_runner.max_b if self._graph_runner is not None else 48
-            flush_batch = min(24, max(8, self.num_envs // 4))
+            flush_batch = min(16, max(8, self.num_envs // 4))
 
             while not self._stop_evt.is_set() and active_conns:
                 timeout = 0.005

@@ -2037,6 +2037,54 @@ def test_fp16_rollout_buffer_and_kill_flag_cleanup(tmp_path):
     assert env._kill_file is None
 
 
+def test_reset_closes_before_boot_sem_and_releases_before_scene_load():
+    """RSS/crash respawn must close old proc BEFORE acquiring boot_sem and release boot_sem BEFORE scene load."""
+    from oc2_rl.real_native.native_env import OC2NativeRealEnv
+
+    events = []
+
+    class _FakeSem:
+        def acquire(self, timeout=None):
+            events.append("sem_acquire")
+            return True
+
+        def release(self):
+            events.append("sem_release")
+
+    env = OC2NativeRealEnv(game_dir=".", port=9456, scenes=["s_sushi_1_1"], d4_augment=False, boot_sem=_FakeSem())
+    env._proc = object()
+    env._needs_spawn = lambda: True
+
+    def _fake_close(release_port=True, for_respawn=False):
+        events.append("close_old")
+        env._proc = None
+
+    def _fake_spawn():
+        events.append("spawn")
+
+    def _fake_load(sc):
+        events.append("load_scene")
+        st = {
+            "round": {"score": 0, "deliveries": 0, "time_remaining": 180.0},
+            "round_active": True,
+            "user_count": 2,
+            "players": [
+                {"id": 1, "pos": [0.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+                {"id": 2, "pos": [2.0, 0.0, 0.0], "fwd": [0.0, 0.0, 1.0], "vel": [0.0, 0.0, 0.0], "held": None},
+            ],
+            "stations": [], "items": [], "orders": [], "fires": [], "sinks": [], "platforms": [],
+        }
+        li = {"scene": sc, "time_limit": 180.0, "recipes": []}
+        return st, li
+
+    env.close = _fake_close
+    env._spawn_process = _fake_spawn
+    env._load_or_reset_scene = _fake_load
+    env.reset(scene="s_sushi_1_1")
+    assert events == ["close_old", "sem_acquire", "spawn", "sem_release", "load_scene"], f"Wrong boot order: {events}"
+
+
+
 
 
 
