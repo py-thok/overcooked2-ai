@@ -192,7 +192,7 @@ namespace OC2StateBridge
             WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
             float tI0 = Time.realtimeSinceStartup;
-            WriteItems(w, true);
+            WriteItems(w, sceneChanged);
             LastItemsMs = (Time.realtimeSinceStartup - tI0) * 1000f;
             WriteOrders(w, flow);
             WriteFires(w, sceneChanged);

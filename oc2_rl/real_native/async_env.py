@@ -676,10 +676,10 @@ class AsyncNativeV4Pool:
         self._stop_evt = threading.Event()
         self._closed = False
 
-        # Spawn shard processes with a shared cross-shard cold-boot semaphore (12 concurrent cold boots:
-        # fast ~22s boot without StartScreen CPU starvation/Broken_unengaged, never acquired on warm resets!)
+        # Spawn shard processes with a shared cross-shard cold-boot semaphore (14 concurrent cold boots:
+        # fast ~24s boot without StartScreen CPU starvation/Broken_unengaged, never acquired on warm resets!)
         ctx = mp.get_context("spawn")
-        self._boot_sem = ctx.Semaphore(12)
+        self._boot_sem = ctx.Semaphore(14)
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []

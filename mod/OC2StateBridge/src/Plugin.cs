@@ -92,46 +92,62 @@ namespace OC2StateBridge
             }
             catch { }
 
+            // Log any unhandled exception on background managed threads via raw stderr ONLY (never BepInEx Logger!)
+            AppDomain.CurrentDomain.UnhandledException += delegate (object sender, UnhandledExceptionEventArgs ue)
+            {
+                try
+                {
+                    string tname = Thread.CurrentThread != null ? (Thread.CurrentThread.Name ?? "unnamed") : "null";
+                    int tid = Thread.CurrentThread != null ? Thread.CurrentThread.ManagedThreadId : -1;
+                    Console.Error.WriteLine("[OC2Bridge] UNHANDLED_EX thread=" + tname + "#" + tid + " term=" + ue.IsTerminating + " ex=" + ue.ExceptionObject);
+                }
+                catch { }
+            };
+
             // Dedicated background heartbeat watchdog: survives Unity main-thread deadlocks
             // and prevents immortal zombies under Seccomp: 2 where kill() is blocked!
             _watchdogRunning = true;
             _watchdogThread = new Thread(WatchdogLoop);
+            _watchdogThread.Name = "OC2_Watchdog";
             _watchdogThread.IsBackground = true;
             _watchdogThread.Start();
         }
 
         private void WatchdogLoop()
         {
-            while (_watchdogRunning)
+            // NEVER call BepInEx Logger from this background thread (not thread-safe -> SIGSEGV on Linux Mono 2.0!).
+            try
             {
-                Thread.Sleep(2000);
-                if (!_watchdogRunning) break;
-                long now = DateTime.UtcNow.Ticks;
-
-                // 1. Main-thread deadlock detection (works even if a TCP client is connected!)
-                if (_watchdogSec > 0f)
+                while (_watchdogRunning)
                 {
-                    double stallSec = (now - Interlocked.Read(ref _lastMainTickTicks)) / 10000000.0;
-                    if (stallSec > _watchdogSec)
+                    try { Thread.Sleep(2000); } catch { }
+                    if (!_watchdogRunning) break;
+                    long now = DateTime.UtcNow.Ticks;
+
+                    // 1. Main-thread deadlock detection (works even if a TCP client is connected!)
+                    if (_watchdogSec > 0f)
                     {
-                        try { Logger.LogError("[OC2Bridge v4] WATCHDOG: Unity main thread stalled " + stallSec.ToString("F1") + "s -> HardExit(0)"); } catch { }
-                        try { if (_server != null) _server.Stop(); } catch { }
-                        HardExit(0);
+                        double stallSec = (now - Interlocked.Read(ref _lastMainTickTicks)) / 10000000.0;
+                        if (stallSec > _watchdogSec)
+                        {
+                            try { if (_server != null) _server.Stop(); } catch { }
+                            HardExit(0);
+                        }
                     }
-                }
 
-                // 2. Command idle timeout (does NOT reset merely because a dead TCP socket stays open!)
-                if (_maxIdleSec > 0f && _server != null)
-                {
-                    double idleCmdSec = (now - _server.LastCommandTicks) / 10000000.0;
-                    if (idleCmdSec > _maxIdleSec)
+                    // 2. Command idle timeout (does NOT reset merely because a dead TCP socket stays open!)
+                    if (_maxIdleSec > 0f && _server != null)
                     {
-                        try { Logger.LogInfo("[OC2Bridge v4] WATCHDOG: no commands for " + idleCmdSec.ToString("F1") + "s -> HardExit(0)"); } catch { }
-                        try { if (_server != null) _server.Stop(); } catch { }
-                        HardExit(0);
+                        double idleCmdSec = (now - _server.LastCommandTicks) / 10000000.0;
+                        if (idleCmdSec > _maxIdleSec)
+                        {
+                            try { if (_server != null) _server.Stop(); } catch { }
+                            HardExit(0);
+                        }
                     }
                 }
             }
+            catch { }
         }
 
         private void Update()

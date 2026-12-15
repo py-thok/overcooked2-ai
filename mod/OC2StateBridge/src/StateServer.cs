@@ -131,6 +131,7 @@ namespace OC2StateBridge
             _running = true;
             Interlocked.Exchange(ref _lastCommandTicks, DateTime.UtcNow.Ticks);
             _acceptThread = new Thread(AcceptLoop);
+            _acceptThread.Name = "OC2_Accept";
             _acceptThread.IsBackground = true;
             _acceptThread.Start();
         }
@@ -205,47 +206,57 @@ namespace OC2StateBridge
 
         private void AcceptLoop()
         {
+            // NEVER call BepInEx _log.Log*() from background threads: BepInEx 5 LogListenerCollection / UnityLogListener
+            // is NOT thread-safe and throws NullReferenceException -> mono_thread_exit -> pthread_exit -> _Unwind_ForcedUnwind SIGSEGV (rc=-11)!
             try
             {
-                _listener = new TcpListener(IPAddress.Loopback, _port);
-                // On Linux, allow immediate rebinding of our own transient TIME_WAIT port after rc=-11 / RSS recycle
-                // (Linux STILL rejects binding a port actively held by a live/zombie LISTEN process with EADDRINUSE!).
-                int plat = (int)Environment.OSVersion.Platform;
-                if (plat == 4 || plat == 6 || plat == 128)
-                {
-                    _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                }
-                _listener.Start();
-            }
-            catch (Exception e)
-            {
-                _log.LogError("[OC2Bridge] failed to bind port " + _port + ": " + e.Message + " -> HardExit(2)");
-                Plugin.HardExit(2);
-                return;
-            }
-            _log.LogInfo("[OC2Bridge] listening on 127.0.0.1:" + _port);
-
-            while (_running)
-            {
-                TcpClient client = null;
                 try
                 {
-                    client = _listener.AcceptTcpClient();
+                    _listener = new TcpListener(IPAddress.Loopback, _port);
+                    // On Linux, allow immediate rebinding of our own transient TIME_WAIT port after clean restart / RSS recycle
+                    // (Linux STILL rejects binding a port actively held by a live/zombie LISTEN process with EADDRINUSE!).
+                    int plat = (int)Environment.OSVersion.Platform;
+                    if (plat == 4 || plat == 6 || plat == 128)
+                    {
+                        _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                    }
+                    _listener.Start();
                 }
-                catch (Exception e)
+                catch
                 {
-                    if (!_running) break;
-                    _log.LogWarning("[OC2Bridge] AcceptTcpClient retry after error: " + e.GetType().Name + ": " + e.Message);
-                    Thread.Sleep(50);
-                    continue;
+                    Plugin.HardExit(2);
+                    return;
                 }
-                if (client == null) continue;
-                _log.LogInfo("[OC2Bridge] client connected");
-                TcpClient accepted = client;
-                Thread t = new Thread(delegate () { HandleClient(accepted); });
-                t.IsBackground = true;
-                t.Start();
+
+                while (_running)
+                {
+                    TcpClient client = null;
+                    try
+                    {
+                        client = _listener.AcceptTcpClient();
+                    }
+                    catch
+                    {
+                        if (!_running) break;
+                        try { Thread.Sleep(50); } catch { }
+                        continue;
+                    }
+                    if (client == null) continue;
+                    TcpClient accepted = client;
+                    try
+                    {
+                        Thread t = new Thread(delegate () { HandleClient(accepted); });
+                        t.Name = "OC2_Client";
+                        t.IsBackground = true;
+                        t.Start();
+                    }
+                    catch
+                    {
+                        try { accepted.Close(); } catch { }
+                    }
+                }
             }
+            catch { }
         }
 
         private static void WriteLineFast(NetworkStream stream, UTF8Encoding enc, string text, ref byte[] buf)
@@ -353,7 +364,7 @@ namespace OC2StateBridge
                             // Hard-exit safety net in case Unity's main thread is blocked during QUIT!
                             Thread qt = new Thread(delegate ()
                             {
-                                Thread.Sleep(150);
+                                try { Thread.Sleep(150); } catch { }
                                 Plugin.HardExit(0);
                             });
                             qt.IsBackground = true;
@@ -367,13 +378,13 @@ namespace OC2StateBridge
                     }
                 }
             }
-            catch (Exception e)
+            catch
             {
-                _log.LogInfo("[OC2Bridge] client disconnected: " + e.GetType().Name + ": " + e.Message + " | " + (e.StackTrace != null ? e.StackTrace.Split('\n')[0].Trim() : ""));
+                // Swallow client disconnect / socket reset silently without touching non-thread-safe BepInEx Logger!
             }
             finally
             {
-                Interlocked.Decrement(ref _clientCount);
+                try { Interlocked.Decrement(ref _clientCount); } catch { }
             }
         }
     }

@@ -967,8 +967,9 @@ namespace OC2StateBridge
                 catch { }
             }
 
-            // Scan ground-layer slab colliders to detect station-less vertical elevators (e.g. s_city_h3)
-            if (_v4LiftCandCols.Count == 0 || _v4LiftIds.Count == 0)
+            // Scan ground-layer slab colliders ONCE per scene to detect station-less vertical elevators (e.g. s_city_h3)
+            // (previously re-ran FindObjectsOfType<Collider>() every 5s on all 42 non-lift levels -> 66ms CPU spikes!)
+            if (newScene || _v4LiftCandCols.Count == 0)
             {
                 try
                 {
