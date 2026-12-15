@@ -695,7 +695,7 @@ class OC2NativeRealEnv:
             try:
                 if self._needs_spawn():
                     # Close old (>max_rss_mb or dead) Unity process IMMEDIATELY BEFORE waiting on _boot_sem
-                    # so ~1.8GB RAM is freed right away instead of sitting idle in the boot queue!
+                    # so ~1.8-2.0GB RAM is freed right away instead of sitting idle in the boot queue!
                     if self._proc is not None or self._cli is not None:
                         self.close(release_port=False, for_respawn=True)
                     if self._boot_sem is not None:
@@ -705,17 +705,9 @@ class OC2NativeRealEnv:
                                 break
                         if self._closing:
                             raise RuntimeError("Env closing while waiting for boot semaphore")
-                    try:
-                        self._spawn_process()
-                    finally:
-                        # Release _boot_sem as soon as Mono/BepInEx process spawn finishes (do NOT hold it across
-                        # 20-40s of StartScreen + LOADLEVEL, which caused 50/88 workers to jam behind _boot_sem!).
-                        if acquired_sem:
-                            acquired_sem = False
-                            try:
-                                self._boot_sem.release()
-                            except Exception:
-                                pass
+                    self._spawn_process()
+                # Hold _boot_sem through first cold StartScreen + ENGAGE + LOADLEVEL (never on warm resets)
+                # so at most ~12 workers hit StartScreen/LOADLEVEL concurrently -> zero Broken_unengaged / watchdog storms!
                 st, li_json = self._load_or_reset_scene(target_scene)
                 break
             except Exception as e:

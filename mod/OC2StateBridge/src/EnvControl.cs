@@ -23,6 +23,7 @@ namespace OC2StateBridge
         private static string _introTargetScene = null;
         private static bool _introSawUnload = false;
         private static float _lastIntroLogTime = -10f;
+        private static float _nextPopupScanTime = 0f;
 
         public static bool AutoSkipIntro { get { return _autoSkipIntro; } }
 
@@ -67,9 +68,14 @@ namespace OC2StateBridge
             flow = null;
             try
             {
+                string curScene = SceneManager.GetActiveScene().name;
+                if (string.IsNullOrEmpty(curScene) || curScene == "Loading" || curScene == "Boot"
+                    || curScene == "Ident" || curScene == "StartScreen")
+                {
+                    return false;
+                }
                 IFlowController f = GameUtils.GetFlowController();
                 flow = f as ServerKitchenFlowControllerBase;
-                if (flow == null) flow = UnityEngine.Object.FindObjectOfType<ServerKitchenFlowControllerBase>();
                 if (flow == null) return false;
                 if (!flow.InRound) return false;
                 if (TimeManager.IsPaused(TimeManager.PauseLayer.Main)) return false;
@@ -231,24 +237,29 @@ namespace OC2StateBridge
                 }
                 if (!active)
                 {
-                    // Dismiss any active ClientTutorialPopupController immediately (skip 15s wait!)
-                    ClientTutorialPopupController[] popups = UnityEngine.Object.FindObjectsOfType<ClientTutorialPopupController>();
-                    for (int i = 0; i < popups.Length; i++)
+                    // Dismiss any active ClientTutorialPopupController (throttled to 4Hz and only once flow exists,
+                    // avoiding per-frame FindObjectsOfType during Unity 2017 scene unload/load transitions!).
+                    if (Time.realtimeSinceStartup >= _nextPopupScanTime)
                     {
-                        ClientTutorialPopupController pop = popups[i];
-                        if (pop == null) continue;
-                        if (_fTutorialDismissed != null)
+                        _nextPopupScanTime = Time.realtimeSinceStartup + 0.25f;
+                        ClientTutorialPopupController[] popups = UnityEngine.Object.FindObjectsOfType<ClientTutorialPopupController>();
+                        for (int i = 0; i < popups.Length; i++)
                         {
-                            bool already = (bool)_fTutorialDismissed.GetValue(pop);
-                            if (!already)
+                            ClientTutorialPopupController pop = popups[i];
+                            if (pop == null) continue;
+                            if (_fTutorialDismissed != null)
                             {
-                                _fTutorialDismissed.SetValue(pop, true);
-                                if (_fTutorialController != null)
+                                bool already = (bool)_fTutorialDismissed.GetValue(pop);
+                                if (!already)
                                 {
-                                    TutorialPopupController tc = _fTutorialController.GetValue(pop) as TutorialPopupController;
-                                    if (tc != null) tc.OnTutorialDismissed();
+                                    _fTutorialDismissed.SetValue(pop, true);
+                                    if (_fTutorialController != null)
+                                    {
+                                        TutorialPopupController tc = _fTutorialController.GetValue(pop) as TutorialPopupController;
+                                        if (tc != null) tc.OnTutorialDismissed();
+                                    }
+                                    if (log != null) log.LogInfo("[OC2Bridge] auto-dismissed TutorialPopup!");
                                 }
-                                if (log != null) log.LogInfo("[OC2Bridge] auto-dismissed TutorialPopup!");
                             }
                         }
                     }
@@ -276,6 +287,7 @@ namespace OC2StateBridge
                 if (_headless)
                 {
                     Time.captureFramerate = 25;
+                    _lastSlimmedScene = curScene;
                     StripVisualsAndAudio();
                 }
                 Time.timeScale = 0f;
@@ -716,8 +728,13 @@ namespace OC2StateBridge
 
         public static void MaintainHeadless()
         {
-            if (!_headless) return;
+            if (!_headless || _autoSkipIntro) return;
             string curScene = SceneManager.GetActiveScene().name;
+            if (string.IsNullOrEmpty(curScene) || curScene == "Loading" || curScene == "Boot"
+                || curScene == "Ident" || curScene == "StartScreen")
+            {
+                return;
+            }
             if (curScene != _lastSlimmedScene)
             {
                 _lastSlimmedScene = curScene;

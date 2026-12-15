@@ -155,7 +155,7 @@ namespace OC2StateBridge
             catch { return 0; }
         }
 
-        private static void ComputeStationMasks(CachedStationInfo st, bool onFire, out int pInt, out int pWrk, out int pThr)
+        private static void ComputeStationMasks(CachedStationInfo st, bool hasItem, bool onFire, out int pInt, out int pWrk, out int pThr)
         {
             pInt = 0;
             pWrk = 0;
@@ -172,6 +172,8 @@ namespace OC2StateBridge
             Vector3 tpt = (st.Portal != null && st.Portal.m_teleportPoint != null) ? st.Portal.m_teleportPoint.position : st.Go.transform.position;
             float maxDyInt = (st.Portal != null) ? 1.45f : 0.82f;
             float maxDyThr = (st.Portal != null) ? 1.45f : 0.95f;
+            bool sameIsland = (_reachAlias[1] == 0);
+            int sharedReachInt = -1; // -1=unset, 0=false, 1=true (reused across both chefs when on the same island!)
 
             for (int pi = 0; pi < 2; pi++)
             {
@@ -182,24 +184,70 @@ namespace OC2StateBridge
                 GameObject held = _chefHeldObjs[pi];
                 int bit = (1 << pi);
 
-                // Plain empty counter while empty-handed can never be interacted/worked/thrown.
-                if (held == null && st.Kind == "counter" && st.AttachStation != null && !st.AttachStation.HasItem())
-                    continue;
+                // Fast zero-PhysX pre-filters for provably impossible (held, stationKind) pairs:
+                if (held == null)
+                {
+                    if (st.Kind == "counter" && st.AttachStation != null && !st.AttachStation.HasItem())
+                        continue;
+                    if (st.Kind == "serving" || st.Kind == "bin")
+                        continue;
+                    if (st.Kind == "plate_slot" && !hasItem)
+                        continue;
+                }
+                else
+                {
+                    if (st.Kind == "switch_portal" || st.Kind == "plate_slot")
+                        continue;
+                    if (st.Kind == "serving" && (hasItem || held.GetComponent<ServerPlate>() == null))
+                        continue;
+                    if (st.Kind == "washing" && held.GetComponent<DirtyPlateStack>() == null)
+                        continue;
+                }
 
-                bool reachInt = (st.Portal != null && st.AcceptsPlayer)
-                    ? IsPlayerPortalReachableFor(pi, tp, true)
-                    : IsReachableFor(pi, tp, isPt, -0.55f, maxDyInt);
+                bool reachInt;
+                if (sameIsland && sharedReachInt != -1)
+                {
+                    reachInt = (sharedReachInt == 1);
+                }
+                else
+                {
+                    reachInt = (st.Portal != null && st.AcceptsPlayer)
+                        ? IsPlayerPortalReachableFor(pi, tp, true)
+                        : IsReachableFor(pi, tp, isPt, -0.55f, maxDyInt);
+                    if (sameIsland) sharedReachInt = reachInt ? 1 : 0;
+                }
+
+                bool canCatchThrow = false;
                 bool reachThr = false;
                 bool canAcceptThrowKind = (st.Portal != null && st.AcceptsItem)
                     || (!st.IsLift && (st.Kind == "counter" || st.Kind == "conveyor"
                         || st.Kind == "chopping_board" || st.Kind == "cooker_station"));
                 if (canAcceptThrowKind && held != null && _chefCanThrow[pi])
                 {
-                    if (st.Kind == "counter")
-                        reachThr = IsCounterThrowReachableFor(pi, tpt, -0.55f, maxDyThr);
+                    if (st.Portal != null)
+                    {
+                        canCatchThrow = (st.Portal.m_exitPortal != null && st.AcceptsItem);
+                    }
                     else
-                        reachThr = IsThrowReachableFor(pi, tpt, -0.55f, maxDyThr)
-                            || (st.Portal == null && IsCrossIslandThrowReachableFor(pi, tpt, 10.5f, -0.55f, maxDyThr));
+                    {
+                        ServerAttachStation sas = st.ServerAttach != null ? st.ServerAttach : st.Go.GetComponent<ServerAttachStation>();
+                        if (sas != null && !sas.HasItem())
+                        {
+                            AttachStation ast = st.Go.GetComponent<AttachStation>();
+                            if (ast == null || ast.m_canCatch)
+                            {
+                                try { canCatchThrow = sas.CanAttachToSelf(held, pctx); } catch { canCatchThrow = false; }
+                            }
+                        }
+                    }
+                    if (canCatchThrow)
+                    {
+                        if (st.Kind == "counter")
+                            reachThr = IsCounterThrowReachableFor(pi, tpt, -0.55f, maxDyThr);
+                        else
+                            reachThr = IsThrowReachableFor(pi, tpt, -0.55f, maxDyThr)
+                                || (st.Portal == null && IsCrossIslandThrowReachableFor(pi, tpt, 10.5f, -0.55f, maxDyThr));
+                    }
                 }
                 if (!reachInt && !reachThr) continue;
 
@@ -318,14 +366,9 @@ namespace OC2StateBridge
                                 IHandlePlacement pl = PlayerControlsHelper.GetControllingPlacementHandler_Server(st.Go);
                                 canInt = (pl != null && pl.CanHandlePlacement(carrier, Vector2.up, pctx));
                             }
-                            if (reachThr)
+                            if (reachThr && canCatchThrow)
                             {
-                                ServerAttachStation sas = st.ServerAttach != null ? st.ServerAttach : st.Go.GetComponent<ServerAttachStation>();
-                                AttachStation ast = st.Go.GetComponent<AttachStation>();
-                                if (sas != null && !sas.HasItem() && (ast == null || ast.m_canCatch))
-                                {
-                                    canThr = sas.CanAttachToSelf(held, pctx);
-                                }
+                                canThr = true;
                             }
                         }
                     }
@@ -347,6 +390,8 @@ namespace OC2StateBridge
             if (heldNow || isFlying || onFire || go == null) return;
             PlacementContext pctx = new PlacementContext(PlacementContext.Source.Player);
 
+            bool sameIsland = (_reachAlias[1] == 0);
+            int sharedReachInt = -1;
             for (int pi = 0; pi < 2; pi++)
             {
                 if (_players == null || pi >= _players.Length || _players[pi] == null) continue;
@@ -357,7 +402,16 @@ namespace OC2StateBridge
                 if (held == go) continue;
                 int bit = (1 << pi);
 
-                bool reachInt = (hostKind == "floor") ? IsFloorItemReachableFor(pi, itemPos) : IsReachableFor(pi, itemPos);
+                bool reachInt;
+                if (sameIsland && sharedReachInt != -1)
+                {
+                    reachInt = (sharedReachInt == 1);
+                }
+                else
+                {
+                    reachInt = (hostKind == "floor") ? IsFloorItemReachableFor(pi, itemPos) : IsReachableFor(pi, itemPos);
+                    if (sameIsland) sharedReachInt = reachInt ? 1 : 0;
+                }
                 bool reachThr = (held != null && _chefCanThrow[pi]) && IsThrowReachableFor(pi, itemPos);
                 if (!reachInt && !reachThr) continue;
 

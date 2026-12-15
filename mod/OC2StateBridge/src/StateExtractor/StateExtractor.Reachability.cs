@@ -94,9 +94,23 @@ namespace OC2StateBridge
             }
             Vector3 worldPt = new Vector3(gx * REACH_CELL, refY, gz * REACH_CELL);
             byte fl = ProbeCellFast(worldPt, refY, lm, om, out floorY, out travVel);
-            // Require exact floor (or narrow bridged seam) right under the cell center so SphereCast(0.24m)
-            // never marks cliff-edge air cells (e.g. s_mine_4_3 bridge rim) as walkable waypoints!
-            bool ok = ((fl & 1) != 0) && !IsPointOpenChasm(new Vector3(worldPt.x, floorY, worldPt.z), floorY, lm, om);
+            // ProbeCellFast already confirmed !isHazard and !solidHigh && !counterLow (r=0.24m).
+            // Require exact center floor (or narrow bridged seam) so SphereCast(0.24m) never marks cliff-edge air
+            // as walkable, without repeating redundant OverlapSphere checks!
+            bool ok = false;
+            if ((fl & 1) != 0)
+            {
+                Vector3 floorPt = new Vector3(worldPt.x, floorY, worldPt.z);
+                float exactFy;
+                if (HasExactFloorPoint(floorPt, floorY, lm, out exactFy))
+                {
+                    ok = !HasHazardTriggerAt(new Vector3(worldPt.x, exactFy + 0.30f, worldPt.z), 0.25f);
+                }
+                else if (!HasHazardTriggerAt(new Vector3(worldPt.x, floorY + 0.30f, worldPt.z), 0.25f))
+                {
+                    ok = IsBridgedNarrowSeam(floorPt, floorY, lm);
+                }
+            }
             _probeCache[ck] = ok ? floorY : float.NaN;
             if (ok && (fl & 16) != 0) _probeTravCache[ck] = travVel;
             return ok;
@@ -353,6 +367,99 @@ namespace OC2StateBridge
             return FindWalkablePortalEntryCell(cells, _reachFirstPortal[al], directOnly, entry, om, out dummy);
         }
 
+        /// <summary>
+        /// Fast 2-pass exact reachability existence check (100% equivalent to CellsNearSigned(..., out dummy, checkChasm)):
+        /// Pass 1 checks the immediate <=0.95m neighborhood with ZERO PhysX raycasts (~95% hit rate on adjacent stations);
+        /// Pass 2 scans (0.95m, rMax] and returns true immediately on the FIRST cell not separated by an open chasm.
+        /// </summary>
+        private static bool HasReachableCellNear(System.Collections.Generic.Dictionary<long, float> cells,
+            System.Collections.Generic.Dictionary<long, int> firstPortals, bool directOnly,
+            Vector3 p, float rMax, float minDy, float maxDy, bool checkChasm = true)
+        {
+            if (cells == null || cells.Count == 0) return false;
+            float rMax2 = rMax * rMax;
+            const float innerMax2 = 0.9025f; // 0.95m (IsGoalAcrossOpenChasm returns false below 0.95m)
+            int gx = Mathf.RoundToInt(p.x / REACH_CELL);
+            int gz = Mathf.RoundToInt(p.z / REACH_CELL);
+            const int rIn = 2;
+            for (int dx = -rIn; dx <= rIn; dx++)
+            {
+                for (int dz = -rIn; dz <= rIn; dz++)
+                {
+                    long k = ReachKey(gx + dx, gz + dz);
+                    float fy;
+                    if (!cells.TryGetValue(k, out fy)) continue;
+                    float dy = p.y - fy;
+                    if (dy < minDy || dy > maxDy) continue;
+                    if (directOnly)
+                    {
+                        int fp;
+                        if (firstPortals != null && firstPortals.TryGetValue(k, out fp) && fp != -1) continue;
+                    }
+                    float ex = (gx + dx) * REACH_CELL - p.x;
+                    float ez = (gz + dz) * REACH_CELL - p.z;
+                    float d2 = ex * ex + ez * ez;
+                    if (d2 <= innerMax2 && d2 <= rMax2) return true;
+                }
+            }
+            if (rMax2 <= innerMax2) return false;
+            int lm = 0, om = 0;
+            if (checkChasm) GetPhysicsMasks(out lm, out om);
+            int r = Mathf.CeilToInt(rMax / REACH_CELL);
+            for (int dx = -r; dx <= r; dx++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    long k = ReachKey(gx + dx, gz + dz);
+                    float fy;
+                    if (!cells.TryGetValue(k, out fy)) continue;
+                    float dy = p.y - fy;
+                    if (dy < minDy || dy > maxDy) continue;
+                    if (directOnly)
+                    {
+                        int fp;
+                        if (firstPortals != null && firstPortals.TryGetValue(k, out fp) && fp != -1) continue;
+                    }
+                    float cx = (gx + dx) * REACH_CELL;
+                    float cz = (gz + dz) * REACH_CELL;
+                    float ex = cx - p.x;
+                    float ez = cz - p.z;
+                    float d2 = ex * ex + ez * ez;
+                    if (d2 > innerMax2 && d2 <= rMax2)
+                    {
+                        if (!checkChasm || !IsGoalAcrossOpenChasm(new Vector3(cx, fy, cz), p, lm, om))
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool HasReachableCellInRing(System.Collections.Generic.Dictionary<long, float> cells,
+            System.Collections.Generic.Dictionary<long, int> firstPortals, bool directOnly,
+            Vector3 p, float rMin, float rMax, float minDy, float maxDy)
+        {
+            if (cells == null || cells.Count == 0) return false;
+            float rMin2 = rMin * rMin, rMax2 = rMax * rMax;
+            foreach (var kv in cells)
+            {
+                float dy = p.y - kv.Value;
+                if (dy < minDy || dy > maxDy) continue;
+                if (directOnly)
+                {
+                    int fp;
+                    if (firstPortals != null && firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
+                }
+                int cgx = (int)((kv.Key >> 32) - 1000000);
+                int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                float ex = cgx * REACH_CELL - p.x;
+                float ez = cgz * REACH_CELL - p.z;
+                float d2 = ex * ex + ez * ez;
+                if (d2 >= rMin2 && d2 <= rMax2) return true;
+            }
+            return false;
+        }
+
         /// <summary>Chef `ci` can stand next to `p` (INTERACT / WORK range, portal hops allowed when directOnly=false; rejects open chasms for ActionMasks/Executor parity).</summary>
         public static bool IsReachableFor(int ci, Vector3 p, bool directOnly = false, float minDy = -0.55f, float maxDy = 0.82f)
         {
@@ -360,8 +467,7 @@ namespace OC2StateBridge
             int al = _reachAlias[ci];
             System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
             if (cells.Count == 0) return true;
-            long dummy;
-            return CellsNearSigned(cells, _reachFirstPortal[al], directOnly, p, 0f, REACH_INTERACT_R, minDy, maxDy, out dummy, true);
+            return HasReachableCellNear(cells, _reachFirstPortal[al], directOnly, p, REACH_INTERACT_R, minDy, maxDy, true);
         }
 
         /// <summary>
@@ -570,8 +676,7 @@ namespace OC2StateBridge
             int al = _reachAlias[ci];
             System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
             if (cells.Count == 0) return true;
-            long dummy;
-            return CellsNearSigned(cells, _reachFirstPortal[al], true, p, REACH_THROW_MIN, REACH_THROW_MAX, minDy, maxDy, out dummy);
+            return HasReachableCellInRing(cells, _reachFirstPortal[al], true, p, REACH_THROW_MIN, REACH_THROW_MAX, minDy, maxDy);
         }
 
         /// <summary>

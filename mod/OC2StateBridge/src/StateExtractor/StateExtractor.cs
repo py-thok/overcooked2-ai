@@ -14,6 +14,10 @@ namespace OC2StateBridge
     {
         private static readonly StringBuilder _stateSb = new StringBuilder(32768);
         private static readonly StringBuilder _statusSb = new StringBuilder(512);
+        public static float LastPlayersMs;
+        public static float LastItemsMs;
+        public static float LastStationsMs;
+        public static float LastEgoMs;
 
 
         /// <summary>
@@ -156,7 +160,9 @@ namespace OC2StateBridge
                 UpdateEverReachCore();
                 LastReachMs = (Time.realtimeSinceStartup - tR0) * 1000f;
             }
+            float tP0 = Time.realtimeSinceStartup;
             WritePlayers(w, false);
+            LastPlayersMs = (Time.realtimeSinceStartup - tP0) * 1000f;
             // v4.6 teammate throw legality: chef `ci` holding a throwable item can THROW_AT teammate `1-ci`
             // when teammate is throw-reachable (1.2-7.6m), not incapacitated, and either empty-handed (catch)
             // or on a separate island (_reachAlias[1] != 0, lands at teammate's feet across the gap).
@@ -185,12 +191,17 @@ namespace OC2StateBridge
             WriteCookers(w, sceneChanged);
             WriteMixers(w, sceneChanged);
             WriteSinks(w, sceneChanged);
+            float tI0 = Time.realtimeSinceStartup;
             WriteItems(w, true);
+            LastItemsMs = (Time.realtimeSinceStartup - tI0) * 1000f;
             WriteOrders(w, flow);
             WriteFires(w, sceneChanged);
+            float tS0 = Time.realtimeSinceStartup;
             WriteLiveStationsV4(w, false, false);
+            LastStationsMs = (Time.realtimeSinceStartup - tS0) * 1000f;
             _reachValid = false;
             WritePlatformsV4(w);
+            float tE0 = Time.realtimeSinceStartup;
             if (roundActive)
             {
                 WriteEgoGridsV4(w);
@@ -199,6 +210,7 @@ namespace OC2StateBridge
             {
                 w.Key("ego_grids"); w.BeginArray(); w.EndArray();
             }
+            LastEgoMs = (Time.realtimeSinceStartup - tE0) * 1000f;
             if (!string.IsNullOrEmpty(skillMetaJson))
             {
                 _stateSb.Append(",\"skill_meta\":").Append(skillMetaJson);
@@ -350,7 +362,7 @@ namespace OC2StateBridge
                 bool hasItem = StationHasItem(st);
                 bool stOnFire = _onFireIds.Contains(st.Id);
                 int pInt, pWrk, pThr;
-                ComputeStationMasks(st, stOnFire, out pInt, out pWrk, out pThr);
+                ComputeStationMasks(st, hasItem, stOnFire, out pInt, out pWrk, out pThr);
                 w.BeginObject();
                 w.Key("id"); w.Value(st.Id);
                 w.Key("kind"); w.Value(st.Kind);

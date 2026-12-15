@@ -146,9 +146,14 @@ namespace OC2StateBridge
             if (!EnvControl.IsStepping && !EnvControl.IsPaused && !EnvControl.AutoSkipIntro && _server.HasClient
                 && Time.realtimeSinceStartup >= _nextPassiveCollect)
             {
-                _nextPassiveCollect = Time.realtimeSinceStartup + 0.10f;
-                string json = StateExtractor.Collect(false, false);
-                _server.PublishState(json);
+                string curScene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+                if (!string.IsNullOrEmpty(curScene) && curScene != "Loading" && curScene != "Boot"
+                    && curScene != "Ident" && curScene != "StartScreen")
+                {
+                    _nextPassiveCollect = Time.realtimeSinceStartup + 0.10f;
+                    string json = StateExtractor.Collect(false, false);
+                    _server.PublishState(json);
+                }
             }
 
             InputInjector.EnsureHooked(Logger);

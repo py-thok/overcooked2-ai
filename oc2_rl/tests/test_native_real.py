@@ -2037,8 +2037,8 @@ def test_fp16_rollout_buffer_and_kill_flag_cleanup(tmp_path):
     assert env._kill_file is None
 
 
-def test_reset_closes_before_boot_sem_and_releases_before_scene_load():
-    """RSS/crash respawn must close old proc BEFORE acquiring boot_sem and release boot_sem BEFORE scene load."""
+def test_reset_closes_before_boot_sem_and_holds_sem_only_on_cold_boot():
+    """Cold respawn closes old proc BEFORE boot_sem, holds sem through first load, and warm reset skips sem."""
     from oc2_rl.real_native.native_env import OC2NativeRealEnv
 
     events = []
@@ -2053,7 +2053,8 @@ def test_reset_closes_before_boot_sem_and_releases_before_scene_load():
 
     env = OC2NativeRealEnv(game_dir=".", port=9456, scenes=["s_sushi_1_1"], d4_augment=False, boot_sem=_FakeSem())
     env._proc = object()
-    env._needs_spawn = lambda: True
+    need_spawn = [True]
+    env._needs_spawn = lambda: need_spawn[0]
 
     def _fake_close(release_port=True, for_respawn=False):
         events.append("close_old")
@@ -2061,6 +2062,7 @@ def test_reset_closes_before_boot_sem_and_releases_before_scene_load():
 
     def _fake_spawn():
         events.append("spawn")
+        need_spawn[0] = False
 
     def _fake_load(sc):
         events.append("load_scene")
@@ -2081,7 +2083,11 @@ def test_reset_closes_before_boot_sem_and_releases_before_scene_load():
     env._spawn_process = _fake_spawn
     env._load_or_reset_scene = _fake_load
     env.reset(scene="s_sushi_1_1")
-    assert events == ["close_old", "sem_acquire", "spawn", "sem_release", "load_scene"], f"Wrong boot order: {events}"
+    assert events == ["close_old", "sem_acquire", "spawn", "load_scene", "sem_release"], f"Wrong cold boot order: {events}"
+
+    events.clear()
+    env.reset(scene="s_sushi_1_1")
+    assert events == ["load_scene"], f"Warm reset must not acquire boot_sem: {events}"
 
 
 

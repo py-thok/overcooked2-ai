@@ -338,10 +338,11 @@ namespace OC2StateBridge
                         {
                             string tstr = string.Format(
                                 System.Globalization.CultureInfo.InvariantCulture,
-                                "{{\"step_ms\":{0:F2},\"collect_ms\":{1:F2},\"frames\":{2},\"dt\":{3:F4},\"target_fps\":{4},\"capture_fps\":{5},\"users\":{6}}}",
+                                "{{\"step_ms\":{0:F2},\"collect_ms\":{1:F2},\"frames\":{2},\"dt\":{3:F4},\"target_fps\":{4},\"capture_fps\":{5},\"users\":{6},\"reach_ms\":{7:F2},\"pl_ms\":{8:F2},\"it_ms\":{9:F2},\"st_ms\":{10:F2},\"ego_ms\":{11:F2}}}",
                                 EnvControl.LastStepMs, StateExtractor.LastCollectMs, EnvControl.LastStepFrames,
                                 EnvControl.LastStepDt, UnityEngine.Application.targetFrameRate, UnityEngine.Time.captureFramerate,
-                                EnvControl.GetUserCount());
+                                EnvControl.GetUserCount(), StateExtractor.LastReachMs, StateExtractor.LastPlayersMs,
+                                StateExtractor.LastItemsMs, StateExtractor.LastStationsMs, StateExtractor.LastEgoMs);
                             WriteLineFast(stream, enc, tstr, ref txBuf);
                         }
                         else if (line == "QUIT")
