@@ -676,9 +676,9 @@ class AsyncNativeV4Pool:
         self._stop_evt = threading.Event()
         self._closed = False
 
-        # Spawn shard processes with a shared cross-shard spawn semaphore (max 16 concurrent spawns/cold-boots!)
+        # Spawn shard processes with a shared cross-shard spawn semaphore (max 24 concurrent spawns/cold-boots!)
         ctx = mp.get_context("spawn")
-        self._boot_sem = ctx.Semaphore(16)
+        self._boot_sem = ctx.Semaphore(24)
         self._conns: List[Any] = []
         self._conn_locks: List[threading.Lock] = []
         self._procs: List[Any] = []

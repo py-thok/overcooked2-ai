@@ -27,25 +27,44 @@ namespace OC2StateBridge
             w.BeginObject();
             string curScene = SceneManager.GetActiveScene().name;
             w.Key("scene"); w.Value(curScene);
-            ServerKitchenFlowControllerBase flow;
-            bool roundActive = EnvControl.IsRoundActive(out flow);
-            bool flowExists = (flow != null);
-            bool flowInRound = (flow != null && flow.InRound);
+            bool isTransitionScene = string.IsNullOrEmpty(curScene)
+                || curScene == "Loading" || curScene == "Boot" || curScene == "Ident" || curScene == "StartScreen";
+            ServerKitchenFlowControllerBase flow = null;
+            bool roundActive = false;
+            bool flowExists = false;
+            bool flowInRound = false;
             bool mainPaused = false;
-            try { mainPaused = TimeManager.IsPaused(TimeManager.PauseLayer.Main); } catch { }
+            int nPlayers = 0;
+            if (!isTransitionScene)
+            {
+                // Avoid UnityEngine.Object.FindObjectOfType / FindGameObjectsWithTag during Loading/Boot/StartScreen:
+                // calling scene-wide native object scans mid-unload triggers Unity 2017 Linux SIGSEGV (rc=-11).
+                try
+                {
+                    IFlowController fc = GameUtils.GetFlowController();
+                    flow = fc as ServerKitchenFlowControllerBase;
+                }
+                catch { flow = null; }
+                flowExists = (flow != null);
+                flowInRound = (flow != null && flow.InRound);
+                try { mainPaused = TimeManager.IsPaused(TimeManager.PauseLayer.Main); } catch { }
+                roundActive = flowInRound && !mainPaused;
+                if (flowExists)
+                {
+                    try
+                    {
+                        GameObject[] pls = GameObject.FindGameObjectsWithTag("Player");
+                        nPlayers = pls != null ? pls.Length : 0;
+                    }
+                    catch { }
+                }
+            }
             w.Key("in_round"); w.Value(roundActive);
             w.Key("round_active"); w.Value(roundActive);
             w.Key("flow_exists"); w.Value(flowExists);
             w.Key("flow_in_round"); w.Value(flowInRound);
             w.Key("main_paused"); w.Value(mainPaused);
             w.Key("user_count"); w.Value(EnvControl.GetUserCount());
-            int nPlayers = 0;
-            try
-            {
-                GameObject[] pls = GameObject.FindGameObjectsWithTag("Player");
-                nPlayers = pls != null ? pls.Length : 0;
-            }
-            catch { }
             w.Key("players"); w.Value(nPlayers);
             float elapsed = -1f;
             int totalScore = 0;

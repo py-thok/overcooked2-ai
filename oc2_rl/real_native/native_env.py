@@ -571,10 +571,10 @@ class OC2NativeRealEnv:
 
         if same_scene:
             self._cli.reset_level()
-            time.sleep(0.45)
+            time.sleep(0.85)
         else:
             self._cli.load_level(scene)
-            time.sleep(0.50)
+            time.sleep(1.00)
 
         t0 = time.time()
         last_retry = t0
@@ -588,7 +588,7 @@ class OC2NativeRealEnv:
             set_to(5.0)
         try:
             while time.time() - t0 < eff_timeout:
-                time.sleep(0.15)
+                time.sleep(0.30)
                 if self._proc is not None and self._proc.poll() is not None:
                     raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
                 try:
