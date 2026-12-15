@@ -346,12 +346,13 @@ namespace OC2StateBridge
                         }
                         else if (line == "QUIT")
                         {
-                            EnqueueAction("@QUIT");
                             WriteLineFast(stream, enc, "OK", ref txBuf);
-                            // Hard-exit safety net in case Unity's main thread is deadlocked during QUIT!
+                            try { stream.Flush(); } catch { }
+                            EnqueueAction("@QUIT");
+                            // Hard-exit safety net in case Unity's main thread is blocked during QUIT!
                             Thread qt = new Thread(delegate ()
                             {
-                                Thread.Sleep(450);
+                                Thread.Sleep(150);
                                 Plugin.HardExit(0);
                             });
                             qt.IsBackground = true;

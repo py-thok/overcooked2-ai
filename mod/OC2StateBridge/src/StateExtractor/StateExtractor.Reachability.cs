@@ -364,6 +364,56 @@ namespace OC2StateBridge
             return CellsNearSigned(cells, _reachFirstPortal[al], directOnly, p, 0f, REACH_INTERACT_R, minDy, maxDy, out dummy, true);
         }
 
+        /// <summary>
+        /// Pure-geometry reachability for an item lying directly on the floor (`hostKind == "floor"`).
+        /// Unlike station centers (which sit 0.60m inside solid counters), a floor item cannot be picked up
+        /// through a solid counter/wall from the opposite side (e.g. s_balloon_6_4 wedged behind central counters).
+        /// Requires a reachable floor cell within 1.35m (|dy| <= 0.65m), no open chasm, and no solid barrier
+        /// blocking line-of-sight between the standing cell and the floor item.
+        /// </summary>
+        public static bool IsFloorItemReachableFor(int ci, Vector3 p)
+        {
+            if (!_reachValid || ci < 0 || ci > 1) return true;
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            if (cells.Count == 0) return true;
+            int lm, om;
+            GetPhysicsMasks(out lm, out om);
+            const float rMax = 1.35f;
+            const float rMax2 = rMax * rMax;
+            int r = Mathf.CeilToInt(rMax / REACH_CELL);
+            int gx = Mathf.RoundToInt(p.x / REACH_CELL);
+            int gz = Mathf.RoundToInt(p.z / REACH_CELL);
+            for (int dx = -r; dx <= r; dx++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    long k = ReachKey(gx + dx, gz + dz);
+                    float fy;
+                    if (!cells.TryGetValue(k, out fy)) continue;
+                    float dy = p.y - fy;
+                    if (dy < -0.55f || dy > 0.65f) continue;
+                    float cx = (gx + dx) * REACH_CELL;
+                    float cz = (gz + dz) * REACH_CELL;
+                    float vx = p.x - cx;
+                    float vz = p.z - cz;
+                    float d2 = vx * vx + vz * vz;
+                    if (d2 > rMax2) continue;
+                    Vector3 cPos = new Vector3(cx, fy, cz);
+                    if (d2 > 0.04f)
+                    {
+                        if (IsGoalAcrossOpenChasm(cPos, p, lm, om)) continue;
+                        float dist = Mathf.Sqrt(d2);
+                        Vector3 dir = new Vector3(vx / dist, 0f, vz / dist);
+                        float wall = DistanceToSolidBarrier(cPos, dir, dist, fy, om);
+                        if (wall < dist - 0.18f) continue;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /// <summary>If `goalPos` is reachable for chef `ci` ONLY via a player portal, returns the first portal's entry GameObject and teleport point.</summary>
         public static bool TryGetPortalToGoal(int ci, Vector3 goalPos, bool isPortalGoal, out GameObject portalGo, out Vector3 portalEntryPos)
         {
@@ -392,6 +442,127 @@ namespace OC2StateBridge
             return true;
         }
 
+        private static bool HasReachCellNear(System.Collections.Generic.Dictionary<long, float> cells,
+            float wx, float wz, float refY, float minDy, float maxDy, float radius = 0.65f)
+        {
+            if (cells == null || cells.Count == 0) return false;
+            int gx = Mathf.RoundToInt(wx / REACH_CELL);
+            int gz = Mathf.RoundToInt(wz / REACH_CELL);
+            int r = Mathf.CeilToInt(radius / REACH_CELL);
+            float r2 = radius * radius;
+            for (int dx = -r; dx <= r; dx++)
+            {
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    float fy;
+                    if (!cells.TryGetValue(ReachKey(gx + dx, gz + dz), out fy)) continue;
+                    float dy = fy - refY;
+                    if (dy < minDy || dy > maxDy) continue;
+                    float ex = (gx + dx) * REACH_CELL - wx;
+                    float ez = (gz + dz) * REACH_CELL - wz;
+                    if (ex * ex + ez * ez <= r2) return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasAnyReachCellNear(float wx, float wz, float refY, float minDy, float maxDy, float radius = 0.85f)
+        {
+            if (HasReachCellNear(_reachCells[0], wx, wz, refY, minDy, maxDy, radius)) return true;
+            if (_reachAlias[1] != 0 && HasReachCellNear(_reachCells[1], wx, wz, refY, minDy, maxDy, radius)) return true;
+            return false;
+        }
+
+        private static bool HasNearAttachStationOnRay(Vector3 fromPos, float ux, float uz)
+        {
+            // An empty low AttachStation directly in front of the thrower (0.45-2.35m, e.g. corner chopping board)
+            // physically intercepts a cross-island launch before it leaves the near bank!
+            for (int i = 0; i < _v4Stations.Count; i++)
+            {
+                CachedStationInfo st = _v4Stations[i];
+                if (st.Go == null || st.AttachStation == null) continue;
+                if (st.Kind == "serving" || st.Kind == "bin") continue;
+                if (st.AttachStation.HasItem()) continue;
+                Vector3 sp = st.Go.transform.position;
+                if (Mathf.Abs(sp.y - fromPos.y) > 0.75f) continue;
+                float rx = sp.x - fromPos.x;
+                float rz = sp.z - fromPos.z;
+                float along = rx * ux + rz * uz;
+                if (along < 0.45f || along > 2.35f) continue;
+                float perp = Mathf.Abs(rx * (-uz) + rz * ux);
+                if (perp <= 0.58f) return true;
+            }
+            return false;
+        }
+
+        private static bool IsCrossIslandBallisticLandingValid(int ci, Vector3 fromPos, Vector3 tgtPos, float minDy, float maxDy, int tom, bool fromGridCell = false)
+        {
+            if (ci < 0 || ci > 1 || _reachAlias[1] == 0) return false;
+            System.Collections.Generic.Dictionary<long, float> mateCells = _reachCells[_reachAlias[1 - ci]];
+            if (mateCells.Count == 0) return false;
+            float dx = tgtPos.x - fromPos.x;
+            float dz = tgtPos.z - fromPos.z;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            if (dist <= 6.6f) return false;
+            float invD = 1f / dist;
+            float ux = dx * invD;
+            float uz = dz * invD;
+            if (HasNearAttachStationOnRay(fromPos, ux, uz)) return false;
+
+            // Real Overcooked! 2 fixed-velocity throw arc (18 m/s, 12 deg) touches down on flat floor at ~6.95-7.35m.
+            // Quantized `_reachCells` centers can sit up to ~0.55m inboard from the physical rail (`x=7.2` vs `7.46`),
+            // so grid-cell reachability tests the rail-shifted touchdown (`7.35m`, r=0.80m), while live SkillExecutor
+            // release (`fromGridCell=false`) requires BOTH ends of `[6.95, 7.30]m` on mate's floor so items never clip!
+            if (fromGridCell)
+            {
+                if (!HasReachCellNear(mateCells, fromPos.x + ux * 7.35f, fromPos.z + uz * 7.35f, fromPos.y, minDy, maxDy, 0.80f))
+                    return false;
+            }
+            else
+            {
+                if (!HasReachCellNear(mateCells, fromPos.x + ux * 6.95f, fromPos.z + uz * 6.95f, fromPos.y, minDy, maxDy, 0.65f))
+                    return false;
+                if (!HasReachCellNear(mateCells, fromPos.x + ux * 7.30f, fromPos.z + uz * 7.30f, fromPos.y, minDy, maxDy, 0.65f))
+                    return false;
+            }
+
+            Vector3 a = new Vector3(fromPos.x, fromPos.y + 1.45f, fromPos.z);
+            Vector3 d3 = new Vector3(ux, 0f, uz);
+            if (Physics.Raycast(a, d3, 6.60f, tom, QueryTriggerInteraction.Ignore))
+                return false;
+            // Also verify the descending mid-height leg (3.5-6.5m at y+0.78m, r=0.24m ingredient radius) against
+            // Unity's exact thrown-item collision mask `tom` (catches narrow corner posts / balloon rims!).
+            Vector3 descStart = new Vector3(fromPos.x + ux * 3.50f, fromPos.y + 0.78f, fromPos.z + uz * 3.50f);
+            if (Physics.SphereCastNonAlloc(descStart, 0.24f, d3, _rayHits, 3.00f, tom, QueryTriggerInteraction.Ignore) > 0)
+                return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Pure-physics counter throw landing guard: Overcooked! 2's fixed-velocity throw rises to y~1.0-1.2m at
+        /// 1.6-5.5m and sails OVER low plain counters into the zone 6.5-7.2m away. A counter throw from `fromPos`
+        /// is physically safe only if the ballistic overshoot lands on walkable kitchen floor OR stops against a
+        /// solid back wall within 2.1m behind the counter (prevents throwing over floating shuttle counters into voids).
+        /// </summary>
+        public static bool IsCounterThrowSafeAt(int ci, Vector3 fromPos, Vector3 tgtPos)
+        {
+            float dx = tgtPos.x - fromPos.x;
+            float dz = tgtPos.z - fromPos.z;
+            float dist = Mathf.Sqrt(dx * dx + dz * dz);
+            if (dist < 1.1f) return false;
+            float invD = 1f / dist;
+            float ux = dx * invD;
+            float uz = dz * invD;
+            if (HasAnyReachCellNear(fromPos.x + ux * 7.00f, fromPos.z + uz * 7.00f, fromPos.y, -0.75f, 1.05f, 0.90f))
+                return true;
+            if (HasAnyReachCellNear(fromPos.x + ux * 6.45f, fromPos.z + uz * 6.45f, fromPos.y, -0.75f, 1.05f, 0.90f))
+                return true;
+            int lm, om;
+            GetPhysicsMasks(out lm, out om);
+            float backWall = DistanceToSolidBarrier(tgtPos, new Vector3(ux, 0f, uz), 2.2f, tgtPos.y, om);
+            return backWall <= 2.1f;
+        }
+
         /// <summary>Chef `ci` can reach a directly-walkable stand cell 1.2-7.6m from `p` (THROW_AT range).</summary>
         public static bool IsThrowReachableFor(int ci, Vector3 p, float minDy = -0.55f, float maxDy = 1.35f)
         {
@@ -404,11 +575,100 @@ namespace OC2StateBridge
         }
 
         /// <summary>
-        /// Best throw stand point for chef `ci` among its directly-walkable reachable cells (last snapshot): 1.3-7.6m from the target,
-        /// clear throw line of sight, strongly preferring bank cells within reliable parabola landing range (<=5.8m).
+        /// Pure-physics cross-island ballistic throw reachability (`_reachAlias[1] != 0`): true if chef `ci` has a
+        /// bank cell from which throwing toward target `p` (up to `maxTargetDist`, e.g. cross-island front counters
+        /// at 8.1m or teammate across the island at 10-16m) touches down cleanly on teammate's reachable floor!
+        /// </summary>
+        public static bool IsCrossIslandThrowReachableFor(int ci, Vector3 p, float maxTargetDist, float minDy = -0.55f, float maxDy = 1.35f)
+        {
+            if (!_reachValid || ci < 0 || ci > 1 || _reachAlias[1] == 0) return false;
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
+            if (cells.Count == 0) return false;
+            int tom = GetThrowObstacleMask();
+            float minD2 = 6.6f * 6.6f;
+            float maxD2 = maxTargetDist * maxTargetDist;
+            foreach (var kv in cells)
+            {
+                int fp;
+                if (firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
+                float fy = kv.Value;
+                float dy = p.y - fy;
+                if (dy < minDy || dy > maxDy) continue;
+                int cgx = (int)((kv.Key >> 32) - 1000000);
+                int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                float cx = cgx * REACH_CELL;
+                float cz = cgz * REACH_CELL;
+                float ex = p.x - cx;
+                float ez = p.z - cz;
+                float d2 = ex * ex + ez * ez;
+                if (d2 <= minD2 || d2 > maxD2) continue;
+                if (IsCrossIslandBallisticLandingValid(ci, new Vector3(cx, fy, cz), p, minDy, maxDy, tom, true))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Safe throw reachability for plain `counter` stations: combines overshoot-safe normal range (1.2-7.6m)
+        /// with cross-island front-row bank touchdown (6.6-10.5m).
+        /// </summary>
+        public static bool IsCounterThrowReachableFor(int ci, Vector3 p, float minDy = -0.55f, float maxDy = 1.35f)
+        {
+            if (!_reachValid || ci < 0 || ci > 1) return true;
+            int al = _reachAlias[ci];
+            System.Collections.Generic.Dictionary<long, float> cells = _reachCells[al];
+            System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
+            if (cells.Count == 0) return true;
+            bool sep = (_reachAlias[1] != 0);
+            int tom = sep ? GetThrowObstacleMask() : 0;
+            float rMin2 = REACH_THROW_MIN * REACH_THROW_MIN;
+            float rMax2 = REACH_THROW_MAX * REACH_THROW_MAX;
+            float crossMax2 = 10.5f * 10.5f;
+            foreach (var kv in cells)
+            {
+                int fp;
+                if (firstPortals.TryGetValue(kv.Key, out fp) && fp != -1) continue;
+                float fy = kv.Value;
+                float dy = p.y - fy;
+                if (dy < minDy || dy > maxDy) continue;
+                int cgx = (int)((kv.Key >> 32) - 1000000);
+                int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
+                float cx = cgx * REACH_CELL;
+                float cz = cgz * REACH_CELL;
+                float ex = p.x - cx;
+                float ez = p.z - cz;
+                float d2 = ex * ex + ez * ez;
+                if (d2 >= rMin2 && d2 <= rMax2)
+                {
+                    if (IsCounterThrowSafeAt(ci, new Vector3(cx, fy, cz), p))
+                        return true;
+                }
+                else if (sep && d2 > rMax2 && d2 <= crossMax2)
+                {
+                    if (IsCrossIslandBallisticLandingValid(ci, new Vector3(cx, fy, cz), p, minDy, maxDy, tom, true))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>Live SkillExecutor check: is chef `ci` currently at a valid cross-island bank release point?</summary>
+        public static bool IsLiveCrossIslandThrowReady(int ci, Vector3 chefPos, Vector3 tgtPos)
+        {
+            if (ci < 0 || ci > 1 || _reachAlias[1] == 0) return false;
+            int tom = GetThrowObstacleMask();
+            return IsCrossIslandBallisticLandingValid(ci, chefPos, tgtPos, -0.55f, 1.35f, tom);
+        }
+
+        /// <summary>
+        /// Best throw stand point for chef `ci` among its directly-walkable reachable cells (last snapshot):
+        /// supports both direct catch range (1.3-7.6m, with overshoot safety for plain counters) and
+        /// cross-island ballistic bank touchdown (up to 18.0m for teammates / 10.5m for cross-island stations).
         /// Used by SkillExecutor THROW_AT navigation.
         /// </summary>
-        public static bool TryFindThrowStand(int ci, Vector3 chefPos, Vector3 tgt, out Vector3 stand)
+        public static bool TryFindThrowStand(int ci, Vector3 chefPos, Vector3 tgt, out Vector3 stand, bool targetIsCounter = false)
         {
             stand = tgt;
             if (ci < 0 || ci > 1) return false;
@@ -417,7 +677,10 @@ namespace OC2StateBridge
             System.Collections.Generic.Dictionary<long, int> firstPortals = _reachFirstPortal[al];
             if (cells.Count == 0) return false;
             int tom = GetThrowObstacleMask();
+            bool sep = (_reachAlias[1] != 0);
+            float maxCrossDist = targetIsCounter ? 10.5f : 18.0f;
             System.Collections.Generic.List<KeyValuePairF> cands = new System.Collections.Generic.List<KeyValuePairF>(64);
+            System.Collections.Generic.List<KeyValuePairF> crossCands = sep ? new System.Collections.Generic.List<KeyValuePairF>(32) : null;
             foreach (var kv in cells)
             {
                 int fp;
@@ -429,31 +692,57 @@ namespace OC2StateBridge
                 int cgz = (int)((kv.Key & 0xFFFFFFFFL) - 1000000);
                 Vector3 c = new Vector3(cgx * REACH_CELL, fy, cgz * REACH_CELL);
                 float dT = new Vector2(c.x - tgt.x, c.z - tgt.z).magnitude;
-                if (dT < 1.3f || dT > REACH_THROW_MAX) continue;
-                float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
-                // Prefer reliable landing distance (<=5.8m) so cross-river chefs walk to the bank before throwing!
-                float rangePen = (dT > 5.8f) ? (1.0f + 1.8f * (dT - 5.8f)) : (0.25f * Mathf.Abs(dT - 3.0f));
-                float cost = 0.55f * dChef + rangePen;
-                cands.Add(new KeyValuePairF(cost, c));
-            }
-            if (cands.Count == 0) return false;
-            cands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
-            int nCheck = Mathf.Min(cands.Count, 12);
-            for (int i = 0; i < nCheck; i++)
-            {
-                Vector3 c = cands[i].Pos;
-                Vector3 a = new Vector3(c.x, c.y + 1.45f, c.z);
-                Vector3 b = new Vector3(tgt.x, tgt.y + 1.45f, tgt.z);
-                Vector3 dvec = b - a;
-                float dist = dvec.magnitude;
-                if (dist < 0.9f || !Physics.Raycast(a, dvec / dist, Mathf.Max(dist - 0.85f, 0.01f), tom, QueryTriggerInteraction.Ignore))
+                if (dT >= 1.3f && dT <= REACH_THROW_MAX)
                 {
-                    stand = c;
-                    return true;
+                    if (targetIsCounter && !IsCounterThrowSafeAt(ci, c, tgt)) continue;
+                    float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
+                    // Prefer reliable landing distance (<=5.8m) so cross-river chefs walk to the bank before throwing!
+                    float rangePen = (dT > 5.8f) ? (1.0f + 1.8f * (dT - 5.8f)) : (0.25f * Mathf.Abs(dT - 3.0f));
+                    float cost = 0.55f * dChef + rangePen;
+                    cands.Add(new KeyValuePairF(cost, c));
+                }
+                else if (sep && dT > 6.6f && dT <= maxCrossDist)
+                {
+                    if (IsCrossIslandBallisticLandingValid(ci, c, tgt, -0.55f, 1.35f, tom, true))
+                    {
+                        float dChef = new Vector2(c.x - chefPos.x, c.z - chefPos.z).magnitude;
+                        float cost = 0.65f * dChef + 0.35f * dT;
+                        crossCands.Add(new KeyValuePairF(cost, c));
+                    }
                 }
             }
-            stand = cands[0].Pos;
-            return true;
+            if (cands.Count > 0)
+            {
+                cands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
+                int nCheck = Mathf.Min(cands.Count, 12);
+                for (int i = 0; i < nCheck; i++)
+                {
+                    Vector3 c = cands[i].Pos;
+                    Vector3 a = new Vector3(c.x, c.y + 1.45f, c.z);
+                    Vector3 b = new Vector3(tgt.x, tgt.y + 1.45f, tgt.z);
+                    Vector3 dvec = b - a;
+                    float dist = dvec.magnitude;
+                    if (dist < 0.9f || !Physics.Raycast(a, dvec / dist, Mathf.Max(dist - 0.85f, 0.01f), tom, QueryTriggerInteraction.Ignore))
+                    {
+                        stand = c;
+                        return true;
+                    }
+                }
+                stand = cands[0].Pos;
+                return true;
+            }
+            if (crossCands != null && crossCands.Count > 0)
+            {
+                crossCands.Sort(delegate (KeyValuePairF a, KeyValuePairF b) { return a.Cost.CompareTo(b.Cost); });
+                Vector3 bestBank = crossCands[0].Pos;
+                Vector3 toT = new Vector3(tgt.x - bestBank.x, 0f, tgt.z - bestBank.z);
+                float tmag = toT.magnitude;
+                // Nudge target stand 0.45m toward the physical bank rail (still cliff-guarded by NavigateToward)
+                // so chef steps flush against the rail rather than stopping 0.5m inboard at quantized grid center!
+                stand = (tmag > 1e-3f) ? (bestBank + (toT / tmag) * 0.45f) : bestBank;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>
@@ -569,11 +858,45 @@ namespace OC2StateBridge
                     if (firstPortals.TryGetValue(nk, out nfp) && nfp != -1) continue;
                     if (Mathf.Abs(nfy - cy) > 0.92f) continue;
                     float stepCost = 1.0f;
-                    if (cellHasTrav)
+                    if (hasTrav)
                     {
-                        float vAlong = ddx * tv.x + ddz * tv.y;
-                        if (vAlong < -2.0f) stepCost = 6.0f;
-                        else if (vAlong > 2.0f) stepCost = 0.6f;
+                        float minVAlong = 0f;
+                        float maxVAlong = 0f;
+                        bool anyTrav = false;
+                        if (cellHasTrav)
+                        {
+                            float v0 = ddx * tv.x + ddz * tv.y;
+                            minVAlong = v0;
+                            maxVAlong = v0;
+                            anyTrav = true;
+                        }
+                        Vector2 ntv;
+                        if (travMap.TryGetValue(nk, out ntv))
+                        {
+                            float v1 = ddx * ntv.x + ddz * ntv.y;
+                            if (!anyTrav) { minVAlong = v1; maxVAlong = v1; anyTrav = true; }
+                            else
+                            {
+                                if (v1 < minVAlong) minVAlong = v1;
+                                if (v1 > maxVAlong) maxVAlong = v1;
+                            }
+                        }
+                        if (anyTrav)
+                        {
+                            if (minVAlong < -0.5f) stepCost = 1.0f + 5.0f * (-minVAlong);
+                            else if (maxVAlong > 0.5f) stepCost = 0.6f;
+                            // Keep travelator waypoints centered on narrow 1.20m bridges (matching PlanLocalAStar's +-0.22m
+                            // cliff-rim clearance) so 0.60m grid quantization never hugs a cliff rim like x=17.40!
+                            float nwx = nx * REACH_CELL;
+                            float nwz = nz * REACH_CELL;
+                            if (IsPointOpenChasm(new Vector3(nwx + 0.22f, nfy, nwz), nfy, lmR, omR) ||
+                                IsPointOpenChasm(new Vector3(nwx - 0.22f, nfy, nwz), nfy, lmR, omR) ||
+                                IsPointOpenChasm(new Vector3(nwx, nfy, nwz + 0.22f), nfy, lmR, omR) ||
+                                IsPointOpenChasm(new Vector3(nwx, nfy, nwz - 0.22f), nfy, lmR, omR))
+                            {
+                                stepCost += 12.0f;
+                            }
+                        }
                     }
                     // Pure-geometry interior clearance margin (zero PhysX): penalize cells bordering missing floor/wall cells.
                     int miss4 = 0;

@@ -170,11 +170,15 @@ class PreLNTransformerBlock(nn.Module):
         q = self.q_norm(self.q_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
         k = self.k_norm(self.k_proj(h).view(N, K, self.n_heads, self.head_dim)).transpose(1, 2)
         v = self.v_proj(h).view(N, K, self.n_heads, self.head_dim).transpose(1, 2)
-        scale = self.attn_scale.clamp(0.5, 3.0) / math.sqrt(self.head_dim)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * scale
-        scores_f = scores.float().masked_fill(key_padding_mask[:, None, None, :], -1e9)
-        w = torch.softmax(scores_f, dim=-1).to(v.dtype)
-        attn_out = torch.matmul(w, v).transpose(1, 2).reshape(N, K, D)
+        q = q * self.attn_scale.clamp(0.5, 3.0).to(q.dtype)
+        # key_padding_mask is True for padded tokens (col 0 is always valid); SDPA bool mask uses True=attend.
+        attn_out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=~key_padding_mask[:, None, None, :],
+            scale=1.0 / math.sqrt(self.head_dim),
+        ).transpose(1, 2).reshape(N, K, D)
         x = x + self.out_proj(attn_out)
         x = x + self.ffn(self.ln2(x))
         return x
@@ -439,6 +443,39 @@ class NativeRealMAPPOAgent(nn.Module):
             globals_vec[:, 0], globals_vec[:, 1],
         )
 
+    def act_actor_only(
+        self,
+        ego_grid: torch.Tensor,     # (E*2, C, 9, 9)
+        entities: torch.Tensor,     # (E*2, K, D_ENT)
+        entity_mask: torch.Tensor,  # (E*2, K)
+        globals_vec: torch.Tensor,  # (E*2, D_GLOB)
+        action_mask: torch.Tensor,  # (E*2, MAX_ACTIONS)
+        h_in: torch.Tensor,         # (1, E*2, H)
+        deterministic: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Zero-sync, CUDA-Graph-safe Actor-only sampling for async rollout server (skips unused Critic)."""
+        logits, _, h_next = self.actor.forward_seq(
+            ego_grid.unsqueeze(1),
+            entities.unsqueeze(1),
+            entity_mask.unsqueeze(1),
+            globals_vec.unsqueeze(1),
+            h_in,
+        )
+        # Branchless WAIT fallback if an action mask row is all-False (zero GPU->CPU sync!)
+        safe_mask = action_mask.clone()
+        safe_mask[:, MAX_ENT * NUM_ENTITY_SKILLS] |= ~safe_mask.any(dim=-1)
+        logits_f = logits.squeeze(1).float().masked_fill(~safe_mask, -1e9)
+        log_probs = F.log_softmax(logits_f, dim=-1)
+        if deterministic:
+            acts = logits_f.argmax(dim=-1)
+        else:
+            # Exact Categorical sampling via Gumbel-Max (100% CUDA-Graph capture safe!)
+            u = torch.empty_like(logits_f).uniform_(1e-6, 1.0 - 1e-6)
+            gumbel = -torch.log(-torch.log(u))
+            acts = (logits_f + gumbel).argmax(dim=-1)
+        logp = log_probs.gather(-1, acts.unsqueeze(-1)).squeeze(-1)
+        return acts, logp, h_next
+
     def act(
         self,
         ego_grid: torch.Tensor,     # (E*2, C, 9, 9)
@@ -457,9 +494,7 @@ class NativeRealMAPPOAgent(nn.Module):
             h_in,
         )
         safe_mask = action_mask.clone()
-        empty_rows = ~safe_mask.any(dim=-1)
-        if empty_rows.any():
-            safe_mask[empty_rows, MAX_ENT * NUM_ENTITY_SKILLS] = True  # WAIT fallback ONLY if mask is empty!
+        safe_mask[:, MAX_ENT * NUM_ENTITY_SKILLS] |= ~safe_mask.any(dim=-1)
         logits_f = logits.squeeze(1).float().masked_fill(~safe_mask, -1e9)
         dist = torch.distributions.Categorical(logits=logits_f)
         acts = logits_f.argmax(dim=-1) if deterministic else dist.sample()

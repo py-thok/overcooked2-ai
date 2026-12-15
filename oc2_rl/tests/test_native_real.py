@@ -1942,6 +1942,102 @@ def test_v49_3d_lift_commitment_survives_dwell_and_ascent():
     assert int(obs_done[0].action_mask.sum()) > 1
 
 
+def test_actor_only_matches_act_and_handles_empty_mask():
+    """act_actor_only must match act() exactly on deterministic actions/logp/h_out, respect masks, and handle all-False masks."""
+    torch.manual_seed(0)
+    agent = NativeRealMAPPOAgent(d_model=64, n_heads=4, actor_layers=2, critic_d_model=64, critic_layers=1, hidden_dim=64).eval()
+    B = 4
+    ego = torch.randn(B * 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ)
+    ent = torch.randn(B * 2, MAX_ENT, D_ENT)
+    em = torch.zeros(B * 2, MAX_ENT, dtype=torch.bool)
+    em[:, :12] = True
+    gv = torch.randn(B * 2, D_GLOB)
+    am = torch.zeros(B * 2, MAX_ACTIONS, dtype=torch.bool)
+    am[:, [0, 3, 7, MAX_ENT * NUM_ENTITY_SKILLS]] = True
+    # Make row 3 completely empty to test branchless WAIT fallback!
+    am[3, :] = False
+    h0 = torch.randn(1, B * 2, 64)
+
+    with torch.no_grad():
+        a_full, lp_full, _, _, h_full = agent.act(ego, ent, em, gv, am, h0, deterministic=True)
+        a_ao, lp_ao, h_ao = agent.act_actor_only(ego, ent, em, gv, am, h0, deterministic=True)
+    assert torch.equal(a_full, a_ao)
+    assert torch.allclose(lp_full, lp_ao, atol=1e-5)
+    assert torch.allclose(h_full, h_ao, atol=1e-5)
+    assert int(a_ao[3].item()) == MAX_ENT * NUM_ENTITY_SKILLS
+
+    # Stochastic Gumbel-Max sampling must stay strictly inside legal mask and vary across draws!
+    draws = []
+    with torch.no_grad():
+        for _ in range(24):
+            a_s, lp_s, _ = agent.act_actor_only(ego, ent, em, gv, am, h0, deterministic=False)
+            assert torch.isfinite(lp_s).all()
+            assert int(a_s[3].item()) == MAX_ENT * NUM_ENTITY_SKILLS
+            for r in range(B * 2):
+                if r != 3:
+                    assert bool(am[r, int(a_s[r].item())]), f"Sampled masked action {a_s[r]} in row {r}"
+            draws.append(int(a_s[0].item()))
+    assert len(set(draws)) >= 2, f"Expected stochastic variety across draws, got {draws}"
+
+
+def test_sdpa_block_matches_manual_attention_and_backward():
+    """SDPA PreLNTransformerBlock must match manual matmul+softmax attention and produce clean gradients."""
+    import math
+    from oc2_rl.real_native.native_model import PreLNTransformerBlock
+
+    torch.manual_seed(7)
+    blk = PreLNTransformerBlock(d_model=64, n_heads=4, n_layers=2)
+    x = torch.randn(3, 16, 64, requires_grad=True)
+    pad = torch.zeros(3, 16, dtype=torch.bool)
+    pad[:, 10:] = True
+
+    out_sdpa = blk(x, pad)
+    with torch.no_grad():
+        h = blk.ln1(x)
+        q = blk.q_norm(blk.q_proj(h).view(3, 16, 4, 16)).transpose(1, 2)
+        k = blk.k_norm(blk.k_proj(h).view(3, 16, 4, 16)).transpose(1, 2)
+        v = blk.v_proj(h).view(3, 16, 4, 16).transpose(1, 2)
+        sc = blk.attn_scale.clamp(0.5, 3.0) / math.sqrt(16)
+        scores = (torch.matmul(q, k.transpose(-2, -1)) * sc).float().masked_fill(pad[:, None, None, :], -1e9)
+        w = torch.softmax(scores, dim=-1).to(v.dtype)
+        ref = x + blk.out_proj(torch.matmul(w, v).transpose(1, 2).reshape(3, 16, 64))
+        ref = ref + blk.ffn(blk.ln2(ref))
+    assert torch.allclose(out_sdpa, ref, atol=1e-5, rtol=1e-4)
+    out_sdpa.sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all() and float(x.grad.abs().sum()) > 0.0
+
+
+def test_fp16_rollout_buffer_and_kill_flag_cleanup(tmp_path):
+    """Async fp16 RolloutBuffer preserves fp32 scalars and env.close() writes/cleans per-spawn kill sentinel."""
+    from oc2_rl.real_native.native_env import OC2NativeRealEnv
+    from oc2_rl.real_native.train_native_real import NativeV4RolloutBuffer
+
+    buf = NativeV4RolloutBuffer(T=8, E=4, hidden_dim=32, obs_dtype=np.float16)
+    assert buf.ego_grid.dtype == np.float16
+    assert buf.entities.dtype == np.float16
+    assert buf.globals_vec.dtype == np.float16
+    assert buf.curiosity_state.dtype == np.float32
+    assert buf.h_in.dtype == np.float32
+    assert buf.r_ext.dtype == np.float32
+
+    env = OC2NativeRealEnv(game_dir=str(tmp_path), port=9455, scenes=["s_sushi_1_1"])
+    kf = tmp_path / "kill_9455_1.flag"
+    env._kill_file = str(kf)
+    seen_during_wait = []
+
+    class _FakeProc:
+        def wait(self, timeout=None):
+            seen_during_wait.append(kf.exists())
+            return 0
+
+    env._proc = _FakeProc()
+    env.close(release_port=False, for_respawn=True)
+    assert seen_during_wait == [True], "kill sentinel must exist before proc.wait() so native C watchdog exits!"
+    assert not kf.exists(), "kill sentinel must be cleaned up after proc exits!"
+    assert env._kill_file is None
+
+
+
 
 
 

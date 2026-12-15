@@ -175,17 +175,12 @@ namespace OC2StateBridge
 
         private void PerformCleanQuit()
         {
-            _watchdogRunning = false;
+            // Do NOT clear _watchdogRunning or call Application.Quit() before HardExit:
+            // under Linux Mono + GC_DONT_GC=1, Application.Quit() can deadlock native teardown
+            // and suspend managed helper threads, stranding ~1.1GB zombie processes under Seccomp:2.
             try { if (_recStream != null) { _recStream.Flush(); _recStream.Close(); _recStream = null; } } catch { }
             try { if (_server != null) _server.Stop(); } catch { }
-            try { Application.Quit(); } catch { }
-            Thread t = new Thread(delegate ()
-            {
-                Thread.Sleep(150);
-                HardExit(0);
-            });
-            t.IsBackground = true;
-            t.Start();
+            HardExit(0);
         }
 
         private void DispatchSync(StateServer.SyncRequest req)

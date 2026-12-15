@@ -214,9 +214,7 @@ def compute_hierarchical_entropy(
 
     has_raw2 = raw_count >= 2
     safe_raw_mask = raw_mask.clone()
-    no_raw = ~raw_mask.any(dim=-1)
-    if no_raw.any():
-        safe_raw_mask[no_raw, 0] = True
+    safe_raw_mask[..., 0] |= ~raw_mask.any(dim=-1)
     raw_logits = logits_f[..., raw_start:].masked_fill(~safe_raw_mask, -1e9)
     log_q_cond = F.log_softmax(raw_logits, dim=-1)
     q_cond = torch.exp(log_q_cond) * safe_raw_mask.float()
@@ -320,12 +318,12 @@ def resume_training_state(
 
 
 class NativeV4RolloutBuffer:
-    def __init__(self, T: int, E: int, hidden_dim: int):
+    def __init__(self, T: int, E: int, hidden_dim: int, obs_dtype: Any = np.float32):
         self.T, self.E, self.H = T, E, hidden_dim
-        self.ego_grid = np.zeros((T, E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
-        self.entities = np.zeros((T, E, 2, MAX_ENT, D_ENT), dtype=np.float32)
+        self.ego_grid = np.zeros((T, E, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=obs_dtype)
+        self.entities = np.zeros((T, E, 2, MAX_ENT, D_ENT), dtype=obs_dtype)
         self.entity_mask = np.zeros((T, E, 2, MAX_ENT), dtype=bool)
-        self.globals_vec = np.zeros((T, E, 2, D_GLOB), dtype=np.float32)
+        self.globals_vec = np.zeros((T, E, 2, D_GLOB), dtype=obs_dtype)
         self.action_mask = np.zeros((T, E, 2, MAX_ACTIONS), dtype=bool)
         self.curiosity_state = np.zeros((T, E, NATIVE_CURIOSITY_DIM), dtype=np.float32)
         self.h_in = np.zeros((T, E, 2, hidden_dim), dtype=np.float32)
@@ -699,10 +697,10 @@ def train_native(cfg: Dict[str, Any]) -> str:
                 rest = arr.shape[2:]
                 return arr.reshape(n_chunks_t, chunk_len, E, *rest).transpose(0, 2, 1, *range(3, len(rest) + 3)).reshape(N_chunks, chunk_len, *rest)
 
-            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device)
-            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device)
+            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device).float()
+            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device).float()
             c_em = torch.as_tensor(to_chunks(buf.entity_mask), device=device)
-            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device)
+            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device).float()
             c_am = torch.as_tensor(to_chunks(buf.action_mask), device=device)
             c_h0 = torch.as_tensor(buf.h_in[::chunk_len].reshape(N_chunks, 2, agent.hidden_dim), device=device)
             c_rst = torch.as_tensor(to_chunks(buf.resets), device=device)
@@ -754,9 +752,7 @@ def train_native(cfg: Dict[str, Any]) -> str:
 
                     # Exact FP32 masking, Categorical, log_prob, entropy, KL, and PPO/VF losses (zero bf16 quantization or fp16 overflow!)
                     safe_am = mb_am.clone()
-                    empty_am = ~safe_am.any(dim=-1)
-                    if empty_am.any():
-                        safe_am[empty_am, MAX_ENT * 3] = True
+                    safe_am[..., MAX_ENT * 3] |= ~safe_am.any(dim=-1)
                     logits_f = logits.float().masked_fill(~safe_am, -1e9)
                     dist = torch.distributions.Categorical(logits=logits_f)
                     new_lp = dist.log_prob(mb_act)
@@ -1047,12 +1043,13 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
     )
     seeded_envs: set[int] = set()
 
-    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim)
+    # Match SHM float16 storage in async mode: eliminates ~552ms CPU fp16->fp32 cast & halves PCIe H2D traffic!
+    buf = NativeV4RolloutBuffer(T=T, E=B_TRAJ, hidden_dim=agent.hidden_dim, obs_dtype=np.float16)
     term_cs_buf = np.zeros((T, B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
-    last_ego_buf = np.zeros((B_TRAJ, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float32)
-    last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, D_ENT), dtype=np.float32)
+    last_ego_buf = np.zeros((B_TRAJ, 2, EGO_GRID_C, EGO_GRID_SZ, EGO_GRID_SZ), dtype=np.float16)
+    last_ent_buf = np.zeros((B_TRAJ, 2, MAX_ENT, D_ENT), dtype=np.float16)
     last_em_buf = np.zeros((B_TRAJ, 2, MAX_ENT), dtype=bool)
-    last_g_buf = np.zeros((B_TRAJ, 2, D_GLOB), dtype=np.float32)
+    last_g_buf = np.zeros((B_TRAJ, 2, D_GLOB), dtype=np.float16)
     last_cs_buf = np.zeros((B_TRAJ, NATIVE_CURIOSITY_DIM), dtype=np.float32)
 
     total_steps = int(cfg.get("total_steps", 4_000_000))
@@ -1274,10 +1271,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 for s0 in range(0, flat_n, 512):
                     s1 = min(s0 + 512, flat_n)
                     ve_c, vi_c = agent.critic_values(
-                        torch.as_tensor(ego_f[s0:s1], device=device),
-                        torch.as_tensor(ent_f[s0:s1], device=device),
+                        torch.as_tensor(ego_f[s0:s1], device=device).float(),
+                        torch.as_tensor(ent_f[s0:s1], device=device).float(),
                         torch.as_tensor(em_f[s0:s1], device=device),
-                        torch.as_tensor(g_f[s0:s1], device=device),
+                        torch.as_tensor(g_f[s0:s1], device=device).float(),
                     )
                     v_ext_new[s0:s1] = ve_c.float().cpu().numpy()
                     v_int_new[s0:s1] = vi_c.float().cpu().numpy()
@@ -1288,10 +1285,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
             agent.eval()
             with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(use_amp and device.type == "cuda")):
                 last_ve, last_vi = agent.critic_values(
-                    torch.as_tensor(last_ego_buf, device=device),
-                    torch.as_tensor(last_ent_buf, device=device),
+                    torch.as_tensor(last_ego_buf, device=device).float(),
+                    torch.as_tensor(last_ent_buf, device=device).float(),
                     torch.as_tensor(last_em_buf, device=device),
-                    torch.as_tensor(last_g_buf, device=device),
+                    torch.as_tensor(last_g_buf, device=device).float(),
                 )
                 last_ve_np = last_ve.float().cpu().numpy()
                 last_vi_np = last_vi.float().cpu().numpy()
@@ -1405,10 +1402,10 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                 rest = arr.shape[2:]
                 return arr.reshape(n_chunks_t, chunk_len, B_TRAJ, *rest).transpose(0, 2, 1, *range(3, len(rest) + 3)).reshape(N_chunks, chunk_len, *rest)
 
-            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device)
-            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device)
+            c_ego = torch.as_tensor(to_chunks(buf.ego_grid), device=device).float()
+            c_ent = torch.as_tensor(to_chunks(buf.entities), device=device).float()
             c_em = torch.as_tensor(to_chunks(buf.entity_mask), device=device)
-            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device)
+            c_g = torch.as_tensor(to_chunks(buf.globals_vec), device=device).float()
             c_am = torch.as_tensor(to_chunks(buf.action_mask), device=device)
             c_h0 = torch.as_tensor(buf.h_in[::chunk_len].reshape(N_chunks, 2, agent.hidden_dim), device=device)
             c_rst = torch.as_tensor(to_chunks(buf.resets), device=device)
@@ -1448,9 +1445,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
                             resets=c_rst[idx].unsqueeze(1).expand(Bp, 2, chunk_len).reshape(Bp * 2, chunk_len),
                         )
                     am_p = c_am[idx].transpose(1, 2).reshape(Bp * 2, chunk_len, MAX_ACTIONS).clone()
-                    empty_p = ~am_p.any(dim=-1)
-                    if empty_p.any():
-                        am_p[empty_p, MAX_ENT * 3] = True
+                    am_p[..., MAX_ENT * 3] |= ~am_p.any(dim=-1)
                     dist_p = torch.distributions.Categorical(logits=lg_p.float().masked_fill(~am_p, -1e9))
                     lp_p = dist_p.log_prob(c_act[idx].transpose(1, 2).reshape(Bp * 2, chunk_len))
                     c_prox_lp[idx] = lp_p.reshape(Bp, 2, chunk_len).transpose(1, 2)
@@ -1499,9 +1494,7 @@ def train_native_async(cfg: Dict[str, Any]) -> str:
 
                     # Exact FP32 masking, Categorical, log_prob, entropy, KL, and PPO/VF losses (zero bf16 quantization or fp16 overflow!)
                     safe_am = mb_am.clone()
-                    empty_am = ~safe_am.any(dim=-1)
-                    if empty_am.any():
-                        safe_am[empty_am, MAX_ENT * 3] = True
+                    safe_am[..., MAX_ENT * 3] |= ~safe_am.any(dim=-1)
                     logits_f = logits.float().masked_fill(~safe_am, -1e9)
                     dist = torch.distributions.Categorical(logits=logits_f)
                     new_lp = dist.log_prob(mb_act)

@@ -368,6 +368,8 @@ class OC2NativeRealEnv:
 
         self._proc: Optional[subprocess.Popen] = None
         self._cli: Optional[BridgeClient] = None
+        self._kill_file: Optional[str] = None
+        self._spawn_seq: int = 0
         self._current_scene: Optional[str] = None
         self._obs_builder: Optional[NativeObsBuilderV4] = None
         self._last_obs: Optional[List[NativeObsV4]] = None
@@ -450,6 +452,20 @@ class OC2NativeRealEnv:
                 env["OC2_PARENT_PID"] = str(os.getpid())
                 env["OC2_BOOT_TIMEOUT_SEC"] = "75"
                 env["OC2_READY_FILE"] = ready_flag
+                # Per-spawn unique kill sentinel watched by pure-C pthread (immune to Mono/Unity teardown hangs!)
+                self._spawn_seq += 1
+                try:
+                    for fn in os.listdir(run_dir):
+                        if fn.startswith("kill_") and fn.endswith(".flag"):
+                            try:
+                                os.unlink(os.path.join(run_dir, fn))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                kill_flag = os.path.join(run_dir, f"kill_{self.port}_{self._spawn_seq}_{int(time.time() * 1000)}.flag")
+                self._kill_file = kill_flag
+                env["OC2_KILL_FILE"] = kill_flag
             env["LD_PRELOAD"] = ":".join(preload_libs)
             env["GC_DONT_GC"] = "1"
             cmd = [exe, "-batchmode", "-nographics", "-logFile", "/dev/null"]
@@ -555,10 +571,10 @@ class OC2NativeRealEnv:
 
         if same_scene:
             self._cli.reset_level()
-            time.sleep(0.85)
+            time.sleep(0.45)
         else:
             self._cli.load_level(scene)
-            time.sleep(1.00)
+            time.sleep(0.50)
 
         t0 = time.time()
         last_retry = t0
@@ -572,7 +588,7 @@ class OC2NativeRealEnv:
             set_to(5.0)
         try:
             while time.time() - t0 < eff_timeout:
-                time.sleep(0.30)
+                time.sleep(0.15)
                 if self._proc is not None and self._proc.poll() is not None:
                     raise RuntimeError(f"Overcooked2 exited (rc={self._proc.returncode}) while loading {scene} on port {self.port}")
                 try:
@@ -982,6 +998,14 @@ class OC2NativeRealEnv:
                     s.sendall(b"QUIT\n")
             except OSError:
                 pass
+        kill_flag = self._kill_file
+        self._kill_file = None
+        if kill_flag:
+            try:
+                with open(kill_flag, "w", encoding="utf-8") as kf:
+                    kf.write("1\n")
+            except OSError:
+                pass
         if self._proc is not None:
             try:
                 self._proc.wait(timeout=3.5)
@@ -991,6 +1015,12 @@ class OC2NativeRealEnv:
                 except Exception:
                     pass
             self._proc = None
+        if kill_flag:
+            try:
+                if os.path.exists(kill_flag):
+                    os.unlink(kill_flag)
+            except OSError:
+                pass
         t_w = time.time()
         while _port_open(self.port) and time.time() - t_w < 3.0:
             try:

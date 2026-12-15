@@ -399,23 +399,40 @@ namespace OC2StateBridge
 
                 if (_v4LiftIds.Contains(id)) continue;
                 float spanY = maxY - minY;
-                // Require >= 0.55m vertical travel so gently bobbing balloons (s_balloon_6_4) & river/swamp rafts
-                // (~0.05-0.25m) are NEVER misclassified as sinking bridges (s_space_6_2 drops > 1.0m into void!).
-                if (spanY < 0.55f || spanY > 6.5f) continue;
+                if (spanY > 6.5f) continue;
 
                 // Pure-physics distinction:
-                //   - Connects 2+ station elevations vertically (spanY >= 0.80m, compact station-less pad <= 6.5m,
-                //     not part of a station-carrying GridManager raft/section, AND stationary XZ shaft < 1.0m drift)
-                //     -> rideable automatic vertical lift (e.g. s_city_h3)
-                //   - Sinks into empty void (no stations at lower elevation, e.g. s_space_6_2 disappearing bridges) ->
-                //     mark immediately as retracting/sinking non-walkable hazard!
+                //   - Station-carrying balloons/rafts (`isStationKitchenFloor`, e.g. s_balloon_6_4 / s_rapids_2_1)
+                //     gently bob ~0.05-0.25m and are NEVER sinking hazards.
+                //   - Station-less compact pads (`!isStationKitchenFloor && compactPad && !driftedHoriz`) that either
+                //     drop >= 0.28m OR actively plunge (`vy < -0.22 m/s` & `topY < maxY - 0.08f`) into empty void
+                //     (no stations at lower elevation, e.g. s_space_6_2 disappearing stepping-stones) are flagged
+                //     IMMEDIATELY on their very first 0.1s of sinking (instead of waiting until spanY >= 0.55m!).
                 Vector2 initXZ;
                 bool driftedHoriz = _v4LiftInitXZ.TryGetValue(id, out initXZ) &&
                     ((b.center.x - initXZ.x) * (b.center.x - initXZ.x) + (b.center.z - initXZ.y) * (b.center.z - initXZ.y) > 1.0f);
                 if (driftedHoriz) continue;
                 GridManager liftGm = col.GetComponentInParent<GridManager>();
-                bool isStationKitchenFloor = (liftGm != null && liftGm.GetComponentInChildren<ClientAttachStation>() != null);
-                bool compactPad = (b.size.x <= 6.5f && b.size.z <= 6.5f);
+                // Distinguish station-carrying moving rafts/balloons (which sit on a secondary non-root GridManager
+                // or directly carry ClientAttachStations) from station-less sinking stepping-stones under the root
+                // GridManager (e.g. s_space_6_2 disappearing rocks, which must trigger early escape on their first 0.08m drop!).
+                bool isStationKitchenFloor = (col.GetComponentInChildren<ClientAttachStation>() != null) ||
+                    (liftGm != null && !string.Equals(liftGm.gameObject.name, "GridManager", StringComparison.Ordinal) &&
+                     liftGm.GetComponentInChildren<ClientAttachStation>() != null);
+                bool compactPad = (b.size.x <= 9.5f && b.size.z <= 9.5f);
+
+                if (spanY < 0.55f)
+                {
+                    if (!isStationKitchenFloor && compactPad && !HasStationsAtBothElevations(minY, maxY))
+                    {
+                        if ((topY < maxY - 0.28f) || (topY < maxY - 0.08f && vy < -0.22f))
+                        {
+                            _v4SinkingColIds.Add(id);
+                        }
+                    }
+                    continue;
+                }
+
                 bool bothElev = !isStationKitchenFloor && compactPad && (spanY >= 0.80f) && HasStationsAtBothElevations(minY, maxY);
                 if (!bothElev)
                 {
@@ -723,7 +740,7 @@ namespace OC2StateBridge
                         info.Kind = "conveyor";
                         info.Conveyor = go.GetComponent<ServerConveyorStation>();
                     }
-                    else if (go.GetComponent<SwitchStation>() != null)
+                    else if (go.GetComponent<SwitchStation>() != null || IsStandaloneSwitchObject(go))
                     {
                         info.Kind = "switch_portal";
                         info.IsSwitch = true;
@@ -849,8 +866,9 @@ namespace OC2StateBridge
                     if (go.GetComponent<Workstation>() != null || go.GetComponent<ClientWashingStation>() != null) continue;
                     int gid = go.GetInstanceID();
                     if (!addedIds.Add(gid)) continue;
-                    bool isSpecial = go.GetComponent<ClientSessionInteractable>() != null ||
-                                     go.GetComponent<SwitchStation>() != null ||
+                    bool isSw = IsStandaloneSwitchObject(go);
+                    bool isSpecial = isSw ||
+                                     go.GetComponent<ClientSessionInteractable>() != null ||
                                      go.GetComponent<PilotMovement>() != null ||
                                      go.GetComponent<PilotRotation>() != null;
                     if (!isSpecial) continue;
@@ -862,7 +880,33 @@ namespace OC2StateBridge
                     info.CookerType = "";
                     info.AcceptsPlayer = true;
                     info.TerminalComp = go.GetComponent<Terminal>();
-                    info.IsSwitch = go.GetComponent<SwitchStation>() != null;
+                    info.IsSwitch = isSw;
+                    info.IsCannon = go.GetComponent<CannonSessionInteractable>() != null;
+                    _v4Stations.Add(info);
+                }
+            }
+            catch { }
+
+            try
+            {
+                Interactable[] allIa = UnityEngine.Object.FindObjectsOfType<Interactable>();
+                for (int i = 0; i < allIa.Length; i++)
+                {
+                    Interactable ia = allIa[i];
+                    if (ia == null) continue;
+                    GameObject go = ia.gameObject;
+                    if (!IsStandaloneSwitchObject(go)) continue;
+                    int gid = go.GetInstanceID();
+                    if (!addedIds.Add(gid)) continue;
+                    CachedStationInfo info = new CachedStationInfo();
+                    info.Go = go;
+                    info.Id = gid;
+                    info.Kind = "switch_portal";
+                    info.Spawns = "";
+                    info.CookerType = "";
+                    info.AcceptsPlayer = true;
+                    info.TerminalComp = go.GetComponent<Terminal>();
+                    info.IsSwitch = true;
                     info.IsCannon = go.GetComponent<CannonSessionInteractable>() != null;
                     _v4Stations.Add(info);
                 }
@@ -971,6 +1015,33 @@ namespace OC2StateBridge
             }
         }
 
+
+        private static bool IsStandaloneSwitchObject(GameObject go)
+        {
+            if (go == null) return false;
+            if (go.GetComponent<SwitchStation>() != null ||
+                go.GetComponent<SwitchCosmeticDecisions>() != null ||
+                go.GetComponent<ToggleSwitchCosmeticDecisions>() != null)
+                return true;
+            if (go.GetComponent<Workstation>() != null ||
+                go.GetComponent<ClientWashingStation>() != null ||
+                go.GetComponent<WashingStation>() != null ||
+                go.GetComponent<CookingStation>() != null ||
+                go.GetComponent<MixingStation>() != null ||
+                go.GetComponent<Plate>() != null ||
+                go.GetComponent<PhysicalAttachment>() != null ||
+                go.GetComponent<PlayerControls>() != null)
+                return false;
+            Interactable ia = go.GetComponent<Interactable>();
+            if (ia != null &&
+                (!string.IsNullOrEmpty(ia.m_onInteractStartedTrigger) ||
+                 !string.IsNullOrEmpty(ia.m_onInteractEndedTrigger) ||
+                 !string.IsNullOrEmpty(ia.m_onInteractImpulseTrigger)))
+            {
+                return true;
+            }
+            return false;
+        }
 
         // ---------------------------------------------------------------
         private static ServerKitchenFlowControllerBase FindFlow()

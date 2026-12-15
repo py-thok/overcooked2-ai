@@ -364,10 +364,26 @@ namespace OC2StateBridge
             return HasExactFloorPoint(pt, refY, landscapeMask, out fy);
         }
 
+        public static bool HasPilotPlatforms()
+        {
+            return _v4Platforms.Count > 0;
+        }
+
+        public static bool IsPilotPlatformId(int gridId)
+        {
+            if (gridId == 0) return false;
+            for (int i = 0; i < _v4Platforms.Count; i++)
+            {
+                if (_v4Platforms[i].Id == gridId) return true;
+            }
+            return false;
+        }
+
         private static void UpdateDynamicGridVelocities(float nowT)
         {
             int nGrids = GridManager.GetActiveCount();
-            if (nGrids <= 1)
+            int nPlats = _v4Platforms.Count;
+            if (nGrids <= 1 && nPlats == 0)
             {
                 _dynGridVel.Clear();
                 _dynGridPrevTime = nowT;
@@ -377,23 +393,57 @@ namespace OC2StateBridge
             if (_dynGridPrevTime >= 0f && dt <= 1e-3f) return;
             bool validDt = (dt > 1e-3f && dt < 2.0f);
             _dynGridPrevTime = nowT;
-            for (int i = 0; i < nGrids; i++)
+            if (nGrids > 1)
             {
-                GridManager gm = GridManager.GetActive(i);
-                if (gm == null || !gm.gameObject.activeInHierarchy) continue;
-                int gid = gm.GetInstanceID();
-                Vector3 curPos = gm.transform.position;
+                for (int i = 0; i < nGrids; i++)
+                {
+                    GridManager gm = GridManager.GetActive(i);
+                    if (gm == null || !gm.gameObject.activeInHierarchy) continue;
+                    int gid = gm.GetInstanceID();
+                    Vector3 curPos = gm.transform.position;
+                    Vector3 prevPos;
+                    if (validDt && _dynGridPrevPos.TryGetValue(gid, out prevPos))
+                    {
+                        float vx = Mathf.Clamp((curPos.x - prevPos.x) / dt, -12f, 12f);
+                        float vz = Mathf.Clamp((curPos.z - prevPos.z) / dt, -12f, 12f);
+                        if (vx * vx + vz * vz > 0.04f)
+                            _dynGridVel[gid] = new Vector2(vx, vz);
+                        else
+                            _dynGridVel.Remove(gid);
+                    }
+                    _dynGridPrevPos[gid] = curPos;
+                }
+            }
+            for (int i = 0; i < nPlats; i++)
+            {
+                CachedPlatformInfo pi = _v4Platforms[i];
+                if (pi.Go == null || !pi.Go.activeInHierarchy) continue;
+                int pid = pi.Id;
+                Vector3 curPos = pi.Go.transform.position;
+                bool setVel = false;
+                Rigidbody prb = pi.Go.GetComponent<Rigidbody>();
+                if (prb != null && !prb.isKinematic)
+                {
+                    Vector3 rv = prb.velocity;
+                    if (rv.x * rv.x + rv.z * rv.z > 0.04f)
+                    {
+                        _dynGridVel[pid] = new Vector2(Mathf.Clamp(rv.x, -12f, 12f), Mathf.Clamp(rv.z, -12f, 12f));
+                        setVel = true;
+                    }
+                }
                 Vector3 prevPos;
-                if (validDt && _dynGridPrevPos.TryGetValue(gid, out prevPos))
+                if (!setVel && validDt && _dynGridPrevPos.TryGetValue(pid, out prevPos))
                 {
                     float vx = Mathf.Clamp((curPos.x - prevPos.x) / dt, -12f, 12f);
                     float vz = Mathf.Clamp((curPos.z - prevPos.z) / dt, -12f, 12f);
                     if (vx * vx + vz * vz > 0.04f)
-                        _dynGridVel[gid] = new Vector2(vx, vz);
-                    else
-                        _dynGridVel.Remove(gid);
+                    {
+                        _dynGridVel[pid] = new Vector2(vx, vz);
+                        setVel = true;
+                    }
                 }
-                _dynGridPrevPos[gid] = curPos;
+                if (!setVel) _dynGridVel.Remove(pid);
+                _dynGridPrevPos[pid] = curPos;
             }
         }
 
@@ -403,8 +453,16 @@ namespace OC2StateBridge
             int cid = col.GetInstanceID();
             int gid;
             if (_colGridIdCache.TryGetValue(cid, out gid)) return gid;
-            GridManager gm = col.GetComponentInParent<GridManager>();
-            gid = (gm != null) ? gm.GetInstanceID() : 0;
+            PilotMovement pm = col.GetComponentInParent<PilotMovement>();
+            if (pm != null && pm.gameObject != null)
+            {
+                gid = pm.gameObject.GetInstanceID();
+            }
+            else
+            {
+                GridManager gm = col.GetComponentInParent<GridManager>();
+                gid = (gm != null) ? gm.GetInstanceID() : 0;
+            }
             _colGridIdCache[cid] = gid;
             return gid;
         }
@@ -420,7 +478,7 @@ namespace OC2StateBridge
         {
             selfGridId = 0;
             selfFloorVel = Vector2.zero;
-            if (pgo == null || GridManager.GetActiveCount() <= 1) return;
+            if (pgo == null || (GridManager.GetActiveCount() <= 1 && _v4Platforms.Count == 0)) return;
             try
             {
                 GroundCast gc = pgo.GetComponent<GroundCast>();
@@ -428,6 +486,23 @@ namespace OC2StateBridge
                 if (gcol != null)
                 {
                     selfGridId = GetColliderGridId(gcol);
+                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                    return;
+                }
+                PilotMovement ppm = pgo.transform.GetComponentInParent<PilotMovement>();
+                if (ppm != null && ppm.gameObject != null)
+                {
+                    selfGridId = ppm.gameObject.GetInstanceID();
+                    selfFloorVel = GetGridVelocityXZ(selfGridId);
+                    return;
+                }
+                int lm, om;
+                GetPhysicsMasks(out lm, out om);
+                float fy;
+                Collider fcol;
+                if (HasExactFloorPointWithCol(pgo.transform.position, pgo.transform.position.y, lm, out fy, out fcol) && fcol != null)
+                {
+                    selfGridId = GetColliderGridId(fcol);
                     selfFloorVel = GetGridVelocityXZ(selfGridId);
                     return;
                 }
@@ -622,7 +697,83 @@ namespace OC2StateBridge
             return false;
         }
 
-        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask)
+        /// <summary>
+        /// Pure-physics self-guiding travelator track check: verifies whether coasting `(0,0)` along `liveTv`
+        /// stays on a safe travelator track (including 90-deg bends where Travelator.CalculateForPrevSurface
+        /// automatically pivots the chef onto the next connected Travelator tile whose exit has solid floor!).
+        /// Returns false if the belt dumps straight off a cliff with no connected safe corner or landing floor.
+        /// </summary>
+        public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask)
+        {
+            float tv2 = liveTv.sqrMagnitude;
+            if (tv2 <= 1.0f) return false;
+            float tvMag = Mathf.Sqrt(tv2);
+            Vector3 tvDir = new Vector3(liveTv.x / tvMag, 0f, liveTv.y / tvMag);
+            Vector3 perp = new Vector3(-tvDir.z, 0f, tvDir.x);
+            float baseY = pPos.y;
+            float fy0;
+            if (TryGetFloorY(pPos, pPos.y, landscapeMask, out fy0)) baseY = fy0;
+
+            // First check if chef is ALREADY standing on a turning corner tile (d = 0.00m / 0.35m) where
+            // SurfaceMovable.GetVelocity() still reflects the previous tile (`CalculateForPrevSurface`)
+            // while the tile directly underfoot already points cleanly onto the outgoing safe leg!
+            float[] checkDists = new float[] { 0.00f, 0.35f, 0.70f, 1.15f, 1.55f };
+            for (int i = 0; i < checkDists.Length; i++)
+            {
+                float d = checkDists[i];
+                Vector3 q = new Vector3(pPos.x + tvDir.x * d, baseY, pPos.z + tvDir.z * d);
+                float qFy;
+                Vector2 qTv;
+                byte qFl = ProbeCellFast(q, baseY, landscapeMask, obstacleMask, out qFy, out qTv);
+                if ((qFl & 16) != 0 && qTv.sqrMagnitude > 1.0f)
+                {
+                    float qMag = qTv.magnitude;
+                    Vector3 qDir = new Vector3(qTv.x / qMag, 0f, qTv.y / qMag);
+                    float dot = tvDir.x * qDir.x + tvDir.z * qDir.z;
+                    if (dot < 0.70f)
+                    {
+                        // Connected 90-deg bend! Verify immediate 0.25m ahead isn't already over the cliff
+                        // and the outgoing leg from this corner tile has continuous solid floor.
+                        Vector3 pt25 = new Vector3(pPos.x + tvDir.x * 0.25f, baseY, pPos.z + tvDir.z * 0.25f);
+                        if (IsPointOpenChasm(pt25, baseY, landscapeMask, obstacleMask)) return false;
+                        Vector3 exit1 = new Vector3(q.x + qDir.x * 0.55f, qFy, q.z + qDir.z * 0.55f);
+                        Vector3 exit2 = new Vector3(q.x + qDir.x * 1.00f, qFy, q.z + qDir.z * 1.00f);
+                        return !IsPointOpenChasm(exit1, qFy, landscapeMask, obstacleMask) &&
+                               !IsPointOpenChasm(exit2, qFy, landscapeMask, obstacleMask);
+                    }
+                }
+                if (i == 1)
+                {
+                    // Straight travelator coasting moves purely along `tvDir` (zero lateral velocity),
+                    // so +-0.12m shoulder check verifies the chef isn't over a side cliff without blocking 1.0m belt lanes.
+                    if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.12f, baseY, q.z + perp.z * 0.12f), baseY, landscapeMask, obstacleMask)) return false;
+                    if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.12f, baseY, q.z - perp.z * 0.12f), baseY, landscapeMask, obstacleMask)) return false;
+                }
+                if (d > 0.05f && IsPointOpenChasm(q, baseY, landscapeMask, obstacleMask))
+                    return false;
+            }
+            return true;
+        }
+
+        public static bool HasAnyFloorIncludingSinking(Vector3 pt, float refY, int landscapeMask)
+        {
+            Vector3 origin = new Vector3(pt.x, refY + 1.05f, pt.z);
+            int nHits = Physics.RaycastNonAlloc(origin, Vector3.down, _rayHits, 2.65f, landscapeMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < nHits; i++)
+            {
+                RaycastHit h = _rayHits[i];
+                if (h.collider == null) continue;
+                if (Vector3.Dot(h.normal, Vector3.up) < 0.53f) continue;
+                if (Mathf.Abs(h.point.y - refY) > 1.50f) continue;
+                Travelator trv;
+                if ((GetColliderRole(h.collider, out trv) & 2) != 0) continue;
+                if (HasHazardTriggerAt(new Vector3(pt.x, h.point.y + 0.30f, pt.z), 0.25f)) continue;
+                return true;
+            }
+            return false;
+        }
+
+        public static bool IsPointOpenChasm(Vector3 pt, float refY, int landscapeMask, int obstacleMask, int requireObsGridId = 0)
         {
             float fy;
             bool hasExactFloor = HasExactFloorPoint(pt, refY, landscapeMask, out fy);
@@ -641,7 +792,9 @@ namespace OC2StateBridge
             if (IsBridgedNarrowSeam(pt, refY, landscapeMask))
                 return false;
 
-            // No floor underneath: safe ONLY if a solid barrier (wall/counter) tightly occupies `pt` itself (<=0.08m)!
+            // No floor underneath: safe ONLY if a solid barrier (wall/counter) tightly occupies `pt` itself (<=0.08m),
+            // AND when standing on a PilotMovement platform (`requireObsGridId != 0`), never let an off-platform
+            // outer-ring counter mask an open pit between the moving platform rim and the outer wall!
             int nObs = Physics.OverlapSphereNonAlloc(new Vector3(pt.x, refY + 0.58f, pt.z), 0.08f, _overlapCols, obstacleMask, QueryTriggerInteraction.Ignore);
             for (int i = 0; i < nObs; i++)
             {
@@ -650,22 +803,24 @@ namespace OC2StateBridge
                 if (col.bounds.max.y <= refY + 0.22f) continue;
                 Travelator dummy;
                 if ((GetColliderRole(col, out dummy) & 4) != 0) continue;
+                if (requireObsGridId != 0 && GetColliderGridId(col) != requireObsGridId) continue;
                 return false;
             }
             return true;
         }
 
         /// <summary>
-        /// Pure Galilean-kinematics moving-floor chasm check (zero cost when no animated GridManager is moving).
-        /// When stepping onto a DIFFERENT floor moving at `hitVel` (e.g. boarding a +/-3 m/s sliding raft),
-        /// verifies the landing spot will still have floor `lookaheadSec` later (`pt - hitVel * lookaheadSec`)
-        /// so chefs never step onto a departing trailing edge. Symmetrically, when stepping OFF a moving floor
-        /// (`selfFloorVel`), verifies the carried landing point (`pt + selfFloorVel * lookaheadSec`) is safe.
+        /// Pure Galilean-kinematics moving-floor chasm check (zero cost when no animated GridManager or PilotMovement is active).
+        /// When stepping onto a DIFFERENT floor moving at `hitVel` (e.g. boarding a +/-3 m/s sliding raft or moving platform),
+        /// verifies the landing spot will still have floor `lookaheadSec` later (`pt + (selfFloorVel - hitVel) * lookaheadSec`)
+        /// so chefs never step onto a departing trailing edge. When standing on a PilotMovement platform, requires any
+        /// pit-masking barrier to belong to the platform itself (never off-platform outer-ring counters).
         /// </summary>
         public static bool IsPointOpenChasmMoving(Vector3 pt, float refY, int landscapeMask, int obstacleMask,
             int selfGridId, Vector2 selfFloorVel, float lookaheadSec)
         {
-            if (IsPointOpenChasm(pt, refY, landscapeMask, obstacleMask)) return true;
+            int reqObsGid = (selfGridId != 0 && IsPilotPlatformId(selfGridId)) ? selfGridId : 0;
+            if (IsPointOpenChasm(pt, refY, landscapeMask, obstacleMask, reqObsGid)) return true;
             if (_dynGridVel.Count == 0 || lookaheadSec <= 0.01f) return false;
             float fy;
             Collider hitCol;
@@ -682,16 +837,24 @@ namespace OC2StateBridge
                     if (relShift.sqrMagnitude > 0.01f)
                     {
                         Vector3 ptFuture = new Vector3(pt.x + relShift.x, fy, pt.z + relShift.y);
-                        if (IsPointOpenChasm(ptFuture, fy, landscapeMask, obstacleMask))
+                        if (IsPointOpenChasm(ptFuture, fy, landscapeMask, obstacleMask, reqObsGid))
                             return true;
                     }
+                }
+                else if (reqObsGid != 0 && selfFloorVel.sqrMagnitude > 0.04f)
+                {
+                    // PilotMovement does NOT implement IMovingSurface: walking against a moving platform's trailing
+                    // edge leaves the chef behind over the pit. Verify `pt` stays on the moving platform `lookaheadSec` later!
+                    Vector3 ptPlatFuture = new Vector3(pt.x - selfFloorVel.x * lookaheadSec, fy, pt.z - selfFloorVel.y * lookaheadSec);
+                    if (IsPointOpenChasm(ptPlatFuture, fy, landscapeMask, obstacleMask, reqObsGid))
+                        return true;
                 }
             }
             else if (!hasEx && selfFloorVel.sqrMagnitude > 0.25f)
             {
                 // Bridged seam right off a moving platform: verify carried position stays safe too!
                 Vector3 ptCarried = new Vector3(pt.x + selfFloorVel.x * lookaheadSec, refY, pt.z + selfFloorVel.y * lookaheadSec);
-                if (IsPointOpenChasm(ptCarried, refY, landscapeMask, obstacleMask))
+                if (IsPointOpenChasm(ptCarried, refY, landscapeMask, obstacleMask, reqObsGid))
                     return true;
             }
             return false;

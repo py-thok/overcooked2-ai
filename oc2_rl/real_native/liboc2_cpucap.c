@@ -10,6 +10,7 @@
 static pid_t g_oc2_expected_ppid = 0;
 static long g_oc2_boot_timeout_sec = 0;
 static char g_oc2_ready_file[512] = {0};
+static char g_oc2_kill_file[512] = {0};
 
 static void *oc2_native_watchdog_thread(void *arg) {
     (void)arg;
@@ -18,7 +19,7 @@ static void *oc2_native_watchdog_thread(void *arg) {
     int boot_ok = (g_oc2_ready_file[0] == '\0' || g_oc2_boot_timeout_sec <= 0) ? 1 : 0;
 
     for (;;) {
-        sleep(2);
+        sleep(1);
 
         /* 1. Parent died / reparented to PID 1: self-terminate via _exit (bypasses Seccomp kill() block). */
         pid_t ppid = getppid();
@@ -26,8 +27,11 @@ static void *oc2_native_watchdog_thread(void *arg) {
             _exit(0);
         }
 
-        /* 2. Global emergency stop sentinel. */
+        /* 2. Global emergency stop sentinel or per-worker kill flag (100% immune to Mono/Unity deadlocks). */
         if (access("/tmp/oc2_stop_all", F_OK) == 0) {
+            _exit(0);
+        }
+        if (g_oc2_kill_file[0] != '\0' && access(g_oc2_kill_file, F_OK) == 0) {
             _exit(0);
         }
 
@@ -72,6 +76,13 @@ static void oc2_cpucap_init(void) {
         size_t n = strlen(rf_env);
         if (n < sizeof(g_oc2_ready_file)) {
             memcpy(g_oc2_ready_file, rf_env, n + 1);
+        }
+    }
+    const char *kf_env = getenv("OC2_KILL_FILE");
+    if (kf_env && kf_env[0] != '\0') {
+        size_t n = strlen(kf_env);
+        if (n < sizeof(g_oc2_kill_file)) {
+            memcpy(g_oc2_kill_file, kf_env, n + 1);
         }
     }
 

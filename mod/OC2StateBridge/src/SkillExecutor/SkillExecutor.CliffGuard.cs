@@ -30,27 +30,10 @@ namespace OC2StateBridge
             {
                 return;
             }
-            // 1. Sinking-floor escape reflex (e.g. s_space_6_2 Set 1-4): run toward the NEAREST adjacent solid floor!
-            if (onSinking)
+            // 1. Sinking-floor escape reflex (e.g. s_space_6_2 Set 1-4): run toward the NEAREST connected solid floor!
+            if (onSinking && TryEscapeSinkingFloor(idx, pPos, lm, om))
             {
-                Vector3 bestEsc = Vector3.zero;
-                float bestDist = 1e9f;
-                for (int i = 0; i < 8; i++)
-                {
-                    float ang = i * 45f * Mathf.Deg2Rad;
-                    Vector3 escDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
-                    float dSolid;
-                    if (TryFindSolidEscapeDist(pPos, escDir, lm, om, out dSolid) && dSolid < bestDist)
-                    {
-                        bestDist = dSolid;
-                        bestEsc = escDir;
-                    }
-                }
-                if (bestDist < 1e8f)
-                {
-                    InputInjector.ApplyWorldMove(idx, bestEsc.x, bestEsc.z, false, false, false);
-                    return;
-                }
+                return;
             }
             // 2. Pure-geometry ledge / narrow-seam recovery reflex: if feet are hanging off an edge or balanced over a seam
             //    (!TryGetFloorY directly underfoot), step smoothly back onto the nearest exact solid floor!
@@ -89,15 +72,14 @@ namespace OC2StateBridge
             // 3. Travelator anti-chasm reflex (e.g. s_mine_4_3): hold position against fast belt pushing into chasm!
             float fy; Vector2 tv;
             byte fl = StateExtractor.ProbeCellFast(pPos, pPos.y, lm, om, out fy, out tv);
-            if ((fl & 16) != 0 && tv.sqrMagnitude > 1.5f)
+            tv = GetLiveChefTravelatorVel(pgo, ((fl & 16) != 0) ? tv : Vector2.zero);
+            if (tv.sqrMagnitude > 1.5f)
             {
                 float tmag = tv.magnitude;
                 Vector3 tDir = new Vector3(tv.x / tmag, 0f, tv.y / tmag);
-                if (!IsSafeStepDirection(pPos, tDir, true, pgo))
+                if (!StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lm, om) && !IsSafeStepDirection(pPos, tDir, true, pgo))
                 {
-                    float runSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
-                    float scale = Mathf.Clamp01(tmag / runSpd);
-                    InputInjector.ApplyWorldMove(idx, -tDir.x * scale, -tDir.z * scale, false, false, false);
+                    InputInjector.ApplyWorldMove(idx, -tDir.x, -tDir.z, false, false, false);
                     return;
                 }
             }
@@ -167,9 +149,25 @@ namespace OC2StateBridge
             }
 
             Vector3 dangerVel = Vector3.zero;
+            Vector2 liveTv = GetLiveChefTravelatorVel(pgo, Vector2.zero);
+            Vector3 effVelXZ = new Vector3(rbVelXZ.x + liveTv.x, 0f, rbVelXZ.z + liveTv.y);
             if (rbVelXZ.magnitude > 1.8f && CheckVelChasmDanger(pPos, vBaseY, rbVelXZ, lm, om, selfGid, selfFVel))
             {
                 dangerVel = rbVelXZ;
+            }
+            else if (liveTv.sqrMagnitude > 1.0f && effVelXZ.magnitude > 1.8f &&
+                !(rbVelXZ.magnitude <= 1.5f && StateExtractor.IsTravelatorCoastSafeAhead(pPos, liveTv, lm, om)))
+            {
+                // Exact SurfaceMovable total velocity check (including CalculateForPrevSurface at 90-deg travelator corners!):
+                // checks 0.65m and 0.85m along actual resultant velocity unless coasting along a safe connected belt track!
+                float eSpd = effVelXZ.magnitude;
+                Vector3 eDir = effVelXZ / eSpd;
+                float eWall = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, vBaseY, pPos.z), eDir, 0.95f, vBaseY, om);
+                if ((0.65f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.65f, vBaseY, pPos.z + eDir.z * 0.65f), vBaseY, lm, om, selfGid, selfFVel, 0.14f)) ||
+                    (0.85f <= eWall && IsOpenChasmPointMoving(new Vector3(pPos.x + eDir.x * 0.85f, vBaseY, pPos.z + eDir.z * 0.85f), vBaseY, lm, om, selfGid, selfFVel, 0.16f)))
+                {
+                    dangerVel = effVelXZ;
+                }
             }
             else if (t != null && selfFVel.sqrMagnitude > 0.25f)
             {
@@ -207,7 +205,8 @@ namespace OC2StateBridge
 
             float fyB; Vector2 tvB;
             byte flB = StateExtractor.ProbeCellFast(pPos, vBaseY, lm, om, out fyB, out tvB);
-            bool hasTravB = ((flB & 16) != 0 && tvB.sqrMagnitude > 0.25f);
+            tvB = GetLiveChefTravelatorVel(pgo, ((flB & 16) != 0) ? tvB : Vector2.zero);
+            bool hasTravB = (tvB.sqrMagnitude > 0.25f);
 
             if ((immDanger || dangerSpd > 6.8f) && !revFarChasm)
             {
@@ -217,12 +216,9 @@ namespace OC2StateBridge
             }
             else if (hasTravB)
             {
-                // On a fast travelator, cancel belt velocity exactly to hover in place instead of drifting into the chasm.
-                PlayerControls pcB = pgo.GetComponent<PlayerControls>();
-                float runSpdB = (pcB != null && pcB.Movement != null) ? Mathf.Max(pcB.Movement.RunSpeed, 1f) : 5.0f;
+                // On a fast travelator, counter-steer directly against the live SurfaceMovable velocity!
                 float tmag = tvB.magnitude;
-                float scale = Mathf.Clamp01(tmag / runSpdB);
-                InputInjector.ApplyWorldMove(idx, -(tvB.x / tmag) * scale, -(tvB.y / tmag) * scale, false, false, false);
+                InputInjector.ApplyWorldMove(idx, -(tvB.x / tmag), -(tvB.y / tmag), false, false, false);
             }
             else if (!immDanger || revFarChasm)
             {
@@ -278,14 +274,14 @@ namespace OC2StateBridge
         /// Checks centerline (0.35m, 0.50m, 0.85m, plus 1.25m & 1.50m for fast nav) + lateral shoulders (+-0.24m),
         /// advancing `curY` along continuous slopes/stairs while truncating each ray at solid barriers.
         /// </summary>
-        internal static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav, GameObject pgo = null)
+        internal static bool IsSafeStepDirection(Vector3 pPos, Vector3 dir, bool fastNav, GameObject pgo = null, bool tightCreep = false)
         {
             if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return true;
             int lm, om;
             StateExtractor.GetPhysicsMasks(out lm, out om);
             int selfGid = 0;
             Vector2 selfFVel = Vector2.zero;
-            if (pgo != null && StateExtractor.HasActiveMovingFloors())
+            if (pgo != null && (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms()))
                 StateExtractor.GetChefFloorMotion(pgo, out selfGid, out selfFVel);
 
             float baseY = pPos.y;
@@ -296,8 +292,8 @@ namespace OC2StateBridge
                 StateExtractor.TrySnapToFloor(pPos, lm, out baseY);
 
             Vector3 perp = new Vector3(-dir.z, 0f, dir.x);
-            float maxC = fastNav ? 1.50f : 0.85f;
-            float maxS = fastNav ? 0.95f : 0.60f;
+            float maxC = fastNav ? 1.50f : (tightCreep ? 0.55f : 0.85f);
+            float maxS = fastNav ? 0.95f : (tightCreep ? 0.52f : 0.60f);
             Vector3 wallNormalC;
             float wallC = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), dir, maxC, baseY, om, out wallNormalC);
             // Pure 2D wall-slide corner guard: if `dir` hits an oblique wall/counter within `maxC`, a round capsule
@@ -340,17 +336,20 @@ namespace OC2StateBridge
                 return false;
             if (0.40f <= wallR && IsOpenChasmPointMoving(new Vector3(pR.x + dir.x * 0.40f, curY, pR.z + dir.z * 0.40f), curY, lm, om, selfGid, selfFVel, 0.14f))
                 return false;
-            if (0.50f <= wallC)
+            float midC = tightCreep ? 0.52f : 0.50f;
+            if (midC <= wallC)
             {
-                Vector3 pt50 = new Vector3(pPos.x + dir.x * 0.50f, curY, pPos.z + dir.z * 0.50f);
+                Vector3 pt50 = new Vector3(pPos.x + dir.x * midC, curY, pPos.z + dir.z * midC);
                 if (IsOpenChasmPointMoving(pt50, curY, lm, om, selfGid, selfFVel, 0.18f)) return false;
                 if (StateExtractor.TryGetFloorY(pt50, curY, lm, out stepFy) && Mathf.Abs(stepFy - curY) <= 0.80f)
                     curY = stepFy;
             }
-            if (0.60f <= wallL && IsOpenChasmPointMoving(new Vector3(pL.x + dir.x * 0.60f, curY, pL.z + dir.z * 0.60f), curY, lm, om, selfGid, selfFVel, 0.18f))
+            float midS = tightCreep ? 0.52f : 0.60f;
+            if (midS <= wallL && IsOpenChasmPointMoving(new Vector3(pL.x + dir.x * midS, curY, pL.z + dir.z * midS), curY, lm, om, selfGid, selfFVel, 0.18f))
                 return false;
-            if (0.60f <= wallR && IsOpenChasmPointMoving(new Vector3(pR.x + dir.x * 0.60f, curY, pR.z + dir.z * 0.60f), curY, lm, om, selfGid, selfFVel, 0.18f))
+            if (midS <= wallR && IsOpenChasmPointMoving(new Vector3(pR.x + dir.x * midS, curY, pR.z + dir.z * midS), curY, lm, om, selfGid, selfFVel, 0.18f))
                 return false;
+            if (tightCreep) return true;
             if (0.85f <= wallC)
             {
                 Vector3 pt85 = new Vector3(pPos.x + dir.x * 0.85f, curY, pPos.z + dir.z * 0.85f);
@@ -439,49 +438,149 @@ namespace OC2StateBridge
 
 
         /// <summary>
-        /// Single source of truth for travelator velocity feedforward with exact throttle scaling
-        /// (shared by both OP_RAW_MOVE and NavigateToward so fast belts never over-throttle to 11 m/s).
+        /// Exact live belt velocity Unity's own SurfaceMovable is currently applying to this chef (including
+        /// Travelator.CalculateForPrevSurface continuity across 90-deg corners!). Zero Sim-to-Real Gap!
+        /// </summary>
+        internal static Vector2 GetLiveChefTravelatorVel(GameObject pgo, Vector2 fallbackTv)
+        {
+            if (pgo != null)
+            {
+                SurfaceMovable sm = pgo.GetComponent<SurfaceMovable>();
+                if (sm != null)
+                {
+                    Vector3 sv = sm.GetVelocity();
+                    if (sv.x * sv.x + sv.z * sv.z > 0.04f)
+                        return new Vector2(sv.x, sv.z);
+                }
+            }
+            return fallbackTv;
+        }
+
+        /// <summary>
+        /// Single source of truth for travelator velocity feedforward with EXACT Overcooked! 2 input kinematics:
+        /// PlayerControlsHelper.GetControlAxis ALWAYS normalizes any non-zero (MoveX, MoveY) to unit length
+        /// (`v_cmd = 0` OR `|v_cmd| = runSpd`). Never output a tiny reverse vector to "throttle" a fast belt!
+        /// Instead:
+        ///   - When moving downstream with a fast belt (`dot(desired, tvDir) > 0.65` and `|tv| >= 1.8 m/s`),
+        ///     COAST (`outScale = 0`, `v_res = tv`) so the chef rides the belt smoothly without overspeeding to 11 m/s
+        ///     or accidentally reversing at full -runSpd!
+        ///   - Otherwise solve exact ray-circle intersection `u * runSpd + tv = s * desiredDir` (`|u| = 1`) so
+        ///     `.normalized` leaves `u` completely undistorted and yields exact pure velocity along `desiredDir`!
         /// </summary>
         private static void ComputeTravelatorCompensatedMove(
             Vector3 pPos, Vector3 desiredDir, Vector2 tv, float runSpd, bool verifySafe,
-            out Vector3 outDir, out float outScale, GameObject pgo = null)
+            out Vector3 outDir, out float outScale, GameObject pgo = null, bool preferCoast = true)
         {
             outDir = desiredDir;
             outScale = 1.0f;
-            float targetSpd = (tv.sqrMagnitude > 6.25f) ? Mathf.Min(runSpd, 4.2f) : runSpd;
-            float cx = desiredDir.x * targetSpd - tv.x;
-            float cz = desiredDir.z * targetSpd - tv.y;
-            float cm = Mathf.Sqrt(cx * cx + cz * cz);
-            if (cm > 0.35f)
+            float tv2 = tv.sqrMagnitude;
+            if (tv2 <= 0.04f) return;
+            float tvMag = Mathf.Sqrt(tv2);
+            float dDotTv = desiredDir.x * tv.x + desiredDir.z * tv.y;
+            float cosBelt = dDotTv / tvMag;
+
+            // 1. Self-guiding travelator track coasting:
+            //    - Tightly aligned downstream (<= 20 deg): coast `(0,0)` smoothly at `tv`.
+            //    - Approaching a connected 90-deg travelator bend (even when `desiredDir` has already rotated
+            //      toward the next leg, `cosBelt > 0.18`), coast `(0,0)` so Travelator.CalculateForPrevSurface
+            //      pivots the chef cleanly through the center of the bend onto the next leg!
+            int lmT, omT;
+            StateExtractor.GetPhysicsMasks(out lmT, out omT);
+            bool trackSafe = (tvMag >= 1.8f) && StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmT, omT);
+            if (preferCoast && tvMag >= 1.8f && (cosBelt > 0.94f || (trackSafe && cosBelt > 0.18f)))
             {
-                Vector3 compDir = new Vector3(cx / cm, 0f, cz / cm);
-                float compScale = Mathf.Clamp01(cm / runSpd);
-                if (!verifySafe || IsSafeEffectiveMove(pPos, compDir, tv, runSpd, compScale, true, pgo))
+                if (!verifySafe || trackSafe || IsSafeEffectiveMove(pPos, Vector3.zero, tv, runSpd, 0f, tvMag > 2.5f, pgo))
                 {
-                    outDir = compDir;
-                    outScale = compScale;
+                    outDir = Vector3.zero;
+                    outScale = 0f;
+                    return;
                 }
             }
-            else if (!verifySafe || IsSafeEffectiveMove(pPos, Vector3.zero, tv, runSpd, 0f, true, pgo))
+
+            // 2. Exact unit-circle solution: `|s * desiredDir - tv| = runSpd`, positive root `s > 0`.
+            float disc = dDotTv * dDotTv + runSpd * runSpd - tv2;
+            if (disc >= 0f)
             {
+                float s = dDotTv + Mathf.Sqrt(disc);
+                if (s > 0.25f)
+                {
+                    float ux = s * desiredDir.x - tv.x;
+                    float uz = s * desiredDir.z - tv.y;
+                    float um = Mathf.Sqrt(ux * ux + uz * uz);
+                    if (um > 1e-3f)
+                    {
+                        Vector3 unitCmd = new Vector3(ux / um, 0f, uz / um);
+                        if (!verifySafe || IsSafeEffectiveMove(pPos, unitCmd, tv, runSpd, 1.0f, s > 2.5f, pgo, s <= 2.35f))
+                        {
+                            outDir = unitCmd;
+                            outScale = 1.0f;
+                            return;
+                        }
+                    }
+                }
+            }
+            // Fallback: if coast was not yet tried and is safe + somewhat aligned, prefer coast over stalling
+            if (cosBelt > 0.35f && (!verifySafe || IsSafeEffectiveMove(pPos, Vector3.zero, tv, runSpd, 0f, tvMag > 2.5f, pgo)))
+            {
+                outDir = Vector3.zero;
                 outScale = 0f;
             }
         }
 
-        private static bool IsSafeEffectiveMove(Vector3 pPos, Vector3 cmdDir, Vector2 tv, float runSpd, float cmdScale, bool fastNav, GameObject pgo = null)
+        internal static bool IsSafeTravelatorRawMove(Vector3 pPos, Vector3 rawDir, Vector2 tv, float runSpd, GameObject pgo)
         {
+            Vector3 compDir; float compScale;
+            ComputeTravelatorCompensatedMove(pPos, rawDir, tv, runSpd, false, out compDir, out compScale, pgo, true);
+            if (IsSafeEffectiveMove(pPos, compDir, tv, runSpd, compScale, true, pgo)) return true;
+            if (IsSafeEffectiveMove(pPos, compDir, tv, runSpd, compScale, false, pgo, true)) return true;
+            // Also test unit-circle push without coast in case coast angle grazed a cliff edge
+            if (compScale < 0.5f)
+            {
+                ComputeTravelatorCompensatedMove(pPos, rawDir, tv, runSpd, false, out compDir, out compScale, pgo, false);
+                if (IsSafeEffectiveMove(pPos, compDir, tv, runSpd, compScale, true, pgo)) return true;
+            }
+            return false;
+        }
+
+        private static bool IsSafeEffectiveMove(Vector3 pPos, Vector3 cmdDir, Vector2 tv, float runSpd, float cmdScale, bool fastNav, GameObject pgo = null, bool tightCreep = false)
+        {
+            // Exact Overcooked! 2 parity (`PlayerControlsHelper.GetControlAxis` always calls `.normalized`):
+            // any non-zero move command executes at full `runSpd`; only zero command executes at 0!
+            float effSpd = (cmdScale > 0.01f && cmdDir.sqrMagnitude > 1e-4f) ? runSpd : 0f;
             if (tv.sqrMagnitude > 0.25f)
             {
-                // On a travelator, the chef physically moves along the resultant velocity `cmd * runSpd * scale + tv`
-                // (not `cmdDir` in isolation, which may intentionally counter-steer against the belt to make a 90-deg turn!).
-                float rx = cmdDir.x * (runSpd * cmdScale) + tv.x;
-                float rz = cmdDir.z * (runSpd * cmdScale) + tv.y;
+                if (effSpd <= 0.05f)
+                {
+                    int lmS, omS;
+                    StateExtractor.GetPhysicsMasks(out lmS, out omS);
+                    if (StateExtractor.IsTravelatorCoastSafeAhead(pPos, tv, lmS, omS))
+                        return true;
+                }
+                float rx = cmdDir.x * effSpd + tv.x;
+                float rz = cmdDir.z * effSpd + tv.y;
                 float rm = Mathf.Sqrt(rx * rx + rz * rz);
-                if (rm > 0.5f)
+                if (rm > 0.35f)
                 {
                     Vector3 resDir = new Vector3(rx / rm, 0f, rz / rm);
-                    if (!IsSafeStepDirection(pPos, resDir, fastNav || rm > 2.5f, pgo)) return false;
-                    if (rm > 3.6f)
+                    // Pure belt coasting (`effSpd == 0`, zero walk-momentum overshoot) during cornering (`tightCreep`)
+                    // only needs 0.85m (10 physics frames @ 5 m/s) to reach the center of a 1.20m 90-deg turn tile
+                    // (`17.4 - 0.85 = 16.55`, squarely inside `[16.2, 17.4]`!) before counter-steering 90 deg off the belt!
+                    bool coastCorner = (effSpd <= 0.05f && tightCreep);
+                    bool useTight = tightCreep && (rm <= 2.45f);
+                    bool needFast = coastCorner ? false : ((fastNav && !useTight) || rm > 2.65f);
+                    if (!IsSafeStepDirection(pPos, resDir, needFast, pgo, useTight)) return false;
+                    if (coastCorner)
+                    {
+                        int lmC, omC;
+                        StateExtractor.GetPhysicsMasks(out lmC, out omC);
+                        float baseYC = pPos.y;
+                        float f0C;
+                        if (StateExtractor.TryGetFloorY(pPos, pPos.y, lmC, out f0C)) baseYC = f0C;
+                        float wallC1 = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, baseYC, pPos.z), resDir, 1.00f, baseYC, omC);
+                        if (0.90f <= wallC1 && IsOpenChasmPoint(new Vector3(pPos.x + resDir.x * 0.90f, baseYC, pPos.z + resDir.z * 0.90f), baseYC, lmC, omC))
+                            return false;
+                    }
+                    if (!coastCorner && rm > 3.8f)
                     {
                         int lm, om;
                         StateExtractor.GetPhysicsMasks(out lm, out om);
@@ -495,8 +594,31 @@ namespace OC2StateBridge
                 }
                 return true;
             }
-            if (cmdScale <= 0.05f) return true;
-            return IsSafeStepDirection(pPos, cmdDir, fastNav, pgo);
+            if (effSpd <= 0.05f) return true;
+            return IsSafeStepDirection(pPos, cmdDir, fastNav, pgo, false);
+        }
+
+        private static bool TryEscapeSinkingFloor(int idx, Vector3 pPos, int lm, int om)
+        {
+            Vector3 bestEsc = Vector3.zero;
+            float bestDist = 1e9f;
+            for (int i = 0; i < 16; i++)
+            {
+                float ang = i * 22.5f * Mathf.Deg2Rad;
+                Vector3 escDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
+                float dSolid;
+                if (TryFindSolidEscapeDist(pPos, escDir, lm, om, out dSolid) && dSolid < bestDist)
+                {
+                    bestDist = dSolid;
+                    bestEsc = escDir;
+                }
+            }
+            if (bestDist < 1e8f)
+            {
+                InputInjector.ApplyWorldMove(idx, bestEsc.x, bestEsc.z, false, false, false);
+                return true;
+            }
+            return false;
         }
 
         private static bool TryFindSolidEscapeDist(Vector3 pPos, Vector3 dir, int lm, int om, out float distOut)
@@ -504,15 +626,31 @@ namespace OC2StateBridge
             distOut = 1e9f;
             if (dir.x * dir.x + dir.z * dir.z < 1e-4f) return false;
             float fy;
-            // Scan up to 3.3m across a sinking bridge to find the nearest solid non-sinking island edge!
-            for (int step = 1; step <= 6; step++)
+            // Scan up to 4.95m across a CONNECTED sinking stepping-stone / bridge (e.g. s_space_6_2 4m rocks) to find
+            // the nearest non-sinking solid island edge. Requires continuous floor/sinking-floor contact (at most 1
+            // narrow 0.55m docking seam) so chefs NEVER jump across wide open acid/water chasms toward distant islands!
+            float probeY = pPos.y + 0.75f;
+            int voidStreak = 0;
+            for (int step = 1; step <= 9; step++)
             {
                 float d = step * 0.55f;
-                Vector3 pt = new Vector3(pPos.x + dir.x * d, pPos.y + 0.45f, pPos.z + dir.z * d);
-                if (StateExtractor.TryGetFloorY(pt, pPos.y + 0.45f, lm, out fy) && !IsOpenChasmPoint(new Vector3(pt.x, fy, pt.z), fy, lm, om))
+                Vector3 pt = new Vector3(pPos.x + dir.x * d, probeY, pPos.z + dir.z * d);
+                if (StateExtractor.TryGetFloorY(pt, probeY, lm, out fy) &&
+                    fy >= pPos.y - 0.40f &&
+                    !StateExtractor.HasSolidObstacleAtPublic(pt, fy, om) &&
+                    !IsOpenChasmPoint(new Vector3(pt.x, fy, pt.z), fy, lm, om))
                 {
                     distOut = d;
                     return true;
+                }
+                if (StateExtractor.HasAnyFloorIncludingSinking(pt, probeY, lm))
+                {
+                    voidStreak = 0;
+                }
+                else
+                {
+                    voidStreak++;
+                    if (voidStreak >= 2) break;
                 }
             }
             return false;
@@ -522,6 +660,11 @@ namespace OC2StateBridge
         {
             float dummy;
             return TryFindSolidEscapeDist(pPos, dir, lm, om, out dummy);
+        }
+
+        internal static bool IsSafeEscapeFromSinkingPublic(Vector3 pPos, Vector3 dir, int lm, int om)
+        {
+            return IsSafeEscapeFromSinking(pPos, dir, lm, om);
         }
 
     }

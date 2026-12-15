@@ -79,16 +79,23 @@ namespace OC2StateBridge
                     }
                     float rFy; Vector2 rTv;
                     byte rFl = StateExtractor.ProbeCellFast(pPosRaw, pPosRaw.y, rlm, rom, out rFy, out rTv);
-                    bool rawHasTrav = ((rFl & 16) != 0 && rTv.sqrMagnitude > 0.25f);
+                    rTv = GetLiveChefTravelatorVel(pgo, ((rFl & 16) != 0) ? rTv : Vector2.zero);
+                    bool rawHasTrav = (rTv.sqrMagnitude > 0.25f);
                     float rRunSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
                     float rawScale = 1.0f;
+                    Vector3 desiredRaw = rawDir;
                     if (rawHasTrav)
                     {
-                        ComputeTravelatorCompensatedMove(pPosRaw, rawDir, rTv, rRunSpd, true, out rawDir, out rawScale, pgo);
+                        ComputeTravelatorCompensatedMove(pPosRaw, desiredRaw, rTv, rRunSpd, true, out rawDir, out rawScale, pgo);
                     }
                     bool rawSafe = rawOnSinking
-                        ? IsSafeEscapeFromSinking(pPosRaw, rawDir, rlm, rom)
-                        : IsSafeEffectiveMove(pPosRaw, rawDir, rawHasTrav ? rTv : Vector2.zero, rRunSpd, rawScale, true, pgo);
+                        ? IsSafeEscapeFromSinking(pPosRaw, desiredRaw, rlm, rom)
+                        : IsSafeEffectiveMove(pPosRaw, rawDir, rawHasTrav ? rTv : Vector2.zero, rRunSpd, rawScale, true, pgo, rawHasTrav);
+                    if (!rawSafe && rawHasTrav && !rawOnSinking)
+                    {
+                        ComputeTravelatorCompensatedMove(pPosRaw, desiredRaw, rTv, rRunSpd, false, out rawDir, out rawScale, pgo, false);
+                        rawSafe = IsSafeEffectiveMove(pPosRaw, rawDir, rTv, rRunSpd, rawScale, false, pgo, true);
+                    }
                     if (!rawSafe)
                     {
                         StopStalled(idx, t);
@@ -378,19 +385,26 @@ namespace OC2StateBridge
                     t.SettleFrames = (EnvControl.SkillTimeScale >= 1.8f) ? 2 : 3;
                     return;
                 }
-                // v4.6 real parabola throw range (measured ~6.8m counter / ~7.4m floor):
-                // Release immediately when <=6.2m with clear LOS, OR at 6.2-7.6m once already at the bank edge!
-                // Checking `!IsSafeStepDirection(pPos, toTgt.normalized, false)` also handles moving rafts (s_rapids_2_1)
-                // cleanly when the raft has drifted since the last snapshot's `_reachCells`.
+                // v4.6 real parabola throw range (measured ~6.8m counter / ~7.35m floor):
+                // Release immediately when <=6.2m with clear LOS, at 6.2-7.6m once at the bank edge,
+                // OR for cross-island bank-landing throws (6.6-18.0m) as soon as live ballistic touchdown lands on mate's island!
+                bool targetIsPlainCounter = (t.TargetObj.GetComponent<AttachStation>() != null
+                    && t.TargetObj.GetComponent<Workstation>() == null
+                    && t.TargetObj.GetComponent<CookingStation>() == null
+                    && t.TargetObj.GetComponent<TeleportalAttachmentSender>() == null
+                    && t.TargetObj.GetComponent<ConveyorStation>() == null);
                 Vector3 throwStand;
-                bool hasReachStand = StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand);
+                bool hasReachStand = StateExtractor.TryFindThrowStand(idx, pPos, tgtPos, out throwStand, targetIsPlainCounter);
                 Vector3 dirToTgt = distXZ > 1e-3f ? (toTgt / distXZ) : pgo.transform.forward;
                 bool atBankEdge = (distXZ > 2.0f) && !IsSafeStepDirection(pPos, dirToTgt, false, pgo);
                 bool atBestBank = (!hasReachStand) || ((throwStand - pPos).XZ().magnitude <= 0.85f) || atBankEdge;
-                bool clearThrow = (dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos)) && (
+                bool normalThrow = (dyTgt < 1.2f && HasClearThrowLOS(pPos, tgtPos)) && (
                     (distXZ >= 1.1f && distXZ <= 6.2f) ||
                     (distXZ > 6.2f && distXZ <= 7.6f && atBestBank)
-                );
+                ) && (!targetIsPlainCounter || StateExtractor.IsCounterThrowSafeAt(idx, pPos, tgtPos));
+                bool crossIslandThrow = (distXZ > 6.6f && distXZ <= 18.0f && dyTgt < 1.2f)
+                    && StateExtractor.IsLiveCrossIslandThrowReady(idx, pPos, tgtPos);
+                bool clearThrow = normalThrow || crossIslandThrow;
                 if (clearThrow)
                 {
                     int tlm, tom;
@@ -528,10 +542,11 @@ namespace OC2StateBridge
                     }
                     float cFy0; Vector2 cTv0;
                     byte cFl0 = StateExtractor.ProbeCellFast(pPos, pPos.y, clm0, com0, out cFy0, out cTv0);
+                    cTv0 = GetLiveChefTravelatorVel(pgo, ((cFl0 & 16) != 0) ? cTv0 : Vector2.zero);
                     float cRunSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
                     Rigidbody cSpdRb = pgo.GetComponent<Rigidbody>();
                     float cCurSpd = (cSpdRb != null) ? new Vector2(cSpdRb.velocity.x, cSpdRb.velocity.z).magnitude : 0f;
-                    bool servoSafe = IsSafeEffectiveMove(pPos, dir, ((cFl0 & 16) != 0) ? cTv0 : Vector2.zero, cRunSpd, (distXZ < 1.00f) ? 0.30f : 0.70f, cCurSpd > 1.8f, pgo);
+                    bool servoSafe = IsSafeEffectiveMove(pPos, dir, cTv0, cRunSpd, (distXZ < 1.00f) ? 0.30f : 0.70f, cCurSpd > 1.8f, pgo);
                     // If a true >=0.90m open chasm separates us from the target (e.g. mine trench in s_mine_2_4 / 2_5),
                     // fall through to NavigateToward to route around the gap! Across a narrow docking seam (<0.90m,
                     // e.g. s_balloon_2_2 docked shuttle), turn gently if immediate 0.45m step is solid floor/rail.
@@ -544,18 +559,21 @@ namespace OC2StateBridge
                         }
                         int clm, com;
                         StateExtractor.GetPhysicsMasks(out clm, out com);
+                        int selfGidFb = 0;
+                        Vector2 selfFVelFb = Vector2.zero;
+                        if (StateExtractor.HasActiveMovingFloors() || StateExtractor.HasPilotPlatforms())
+                            StateExtractor.GetChefFloorMotion(pgo, out selfGidFb, out selfFVelFb);
                         Vector3 nearPt = new Vector3(pPos.x + dir.x * 0.45f, pPos.y, pPos.z + dir.z * 0.45f);
                         Vector3 cPerp = new Vector3(-dir.z, 0f, dir.x);
                         Vector3 nearL = new Vector3(nearPt.x + cPerp.x * 0.24f, pPos.y, nearPt.z + cPerp.z * 0.24f);
                         Vector3 nearR = new Vector3(nearPt.x - cPerp.x * 0.24f, pPos.y, nearPt.z - cPerp.z * 0.24f);
-                        // Require genuine solid floor under `nearPt` AND both shoulders (never step onto an unguarded
-                        // moving-platform abyss edge just because an adjacent off-platform station collider is nearby!).
                         float nearFy;
                         if (!StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
                             StateExtractor.TryGetFloorY(nearPt, pPos.y, clm, out nearFy) &&
                             Mathf.Abs(nearFy - pPos.y) <= 0.65f &&
-                            !IsOpenChasmPoint(nearL, pPos.y, clm, com) &&
-                            !IsOpenChasmPoint(nearR, pPos.y, clm, com))
+                            !IsOpenChasmPointMoving(nearPt, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f) &&
+                            !IsOpenChasmPointMoving(nearL, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f) &&
+                            !IsOpenChasmPointMoving(nearR, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f))
                         {
                             InputInjector.ApplyWorldMove(idx, dir.x * 0.25f, dir.z * 0.25f, false, false, false);
                             CheckStall(t, pPos, dt);
@@ -647,13 +665,37 @@ namespace OC2StateBridge
         private static bool ShouldUseButtonForInteract(GameObject target, GameObject held)
         {
             if (target == null || held != null) return false;
-            // Check SwitchStation / SessionInteractable (Terminal, Cannon, Pushable) BEFORE ClientAttachStation!
-            // (SwitchStation in s_sushi_4_5 / s_sushi_5_1 has BOTH ClientAttachStation and SwitchStation!)
-            if (target.GetComponent<SwitchStation>() != null ||
-                target.GetComponent<ClientSessionInteractable>() != null)
+            // Check SwitchStation / SessionInteractable / standalone Interactable buttons BEFORE ClientAttachStation!
+            // (SwitchStation in s_sushi_4_5 / s_sushi_5_1 has BOTH ClientAttachStation and SwitchStation;
+            //  standalone push-buttons in MovingPlatform4 have Interactable triggers/SwitchCosmeticDecisions without SwitchStation!)
+            bool isSwitchLike = (target.GetComponent<SwitchStation>() != null ||
+                target.GetComponent<ClientSessionInteractable>() != null ||
+                target.GetComponent<SwitchCosmeticDecisions>() != null ||
+                target.GetComponent<ToggleSwitchCosmeticDecisions>() != null);
+            if (!isSwitchLike &&
+                target.GetComponent<Workstation>() == null &&
+                target.GetComponent<WashingStation>() == null &&
+                target.GetComponent<ClientWashingStation>() == null &&
+                target.GetComponent<CookingStation>() == null &&
+                target.GetComponent<MixingStation>() == null &&
+                target.GetComponent<Plate>() == null &&
+                target.GetComponent<PhysicalAttachment>() == null)
+            {
+                Interactable ia = target.GetComponent<Interactable>();
+                if (ia != null &&
+                    (!string.IsNullOrEmpty(ia.m_onInteractStartedTrigger) ||
+                     !string.IsNullOrEmpty(ia.m_onInteractEndedTrigger) ||
+                     !string.IsNullOrEmpty(ia.m_onInteractImpulseTrigger)))
+                {
+                    isSwitchLike = true;
+                }
+            }
+            if (isSwitchLike)
             {
                 ClientInteractable ciSw = target.GetComponent<ClientInteractable>();
-                if (ciSw == null || !ciSw.UsePlacementButton) return true;
+                if (ciSw != null) return !ciSw.UsePlacementButton;
+                Interactable iaSw = target.GetComponent<Interactable>();
+                return iaSw == null || !iaSw.m_usePlacementButton;
             }
             // NEVER use USE button on carryable items (plates, ingredients, utensils) or regular attach stations!
             if (target.GetComponent<ClientAttachStation>() != null) return false;

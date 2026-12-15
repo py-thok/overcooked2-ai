@@ -152,7 +152,8 @@ namespace OC2StateBridge
                     if (mgo != null && _chefHeldObjs[ci] != null && _chefCanThrow[ci]
                         && !IsChefIncapacitated(mgo)
                         && (_chefHeldObjs[mate] == null || separateIslands)
-                        && IsThrowReachableFor(ci, mgo.transform.position))
+                        && (IsThrowReachableFor(ci, mgo.transform.position)
+                            || (separateIslands && IsCrossIslandThrowReachableFor(ci, mgo.transform.position, 18.0f))))
                     {
                         if (ci == 0) mateThr0 = 1;
                         else mateThr1 = 1;

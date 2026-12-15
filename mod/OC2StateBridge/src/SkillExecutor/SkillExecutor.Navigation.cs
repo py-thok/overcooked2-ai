@@ -43,9 +43,10 @@ namespace OC2StateBridge
             {
                 float dGoalXZ = (goalPos - pPos).XZ().magnitude;
                 bool usedGlobalTrav = false;
-                // On fast travelator maps (e.g. s_mine_4_3), prefer full-map travelator-aware Dijkstra for medium/long paths
-                // so chefs take the downstream return loop even when it sits outside the +-6m local A* window!
-                if (StateExtractor.HasTravelatorsFor(idx) && dGoalXZ > 4.0f)
+                // On fast travelator maps (e.g. s_mine_4_3), keep full-map travelator-aware Dijkstra for medium/long paths
+                // AND whenever currently riding a travelator (`onTravNow`) so chefs cleanly exit the belt before switching to local A*!
+                bool onTravPlan = (GetLiveChefTravelatorVel(pgo, Vector2.zero).sqrMagnitude > 0.25f);
+                if (StateExtractor.HasTravelatorsFor(idx) && (dGoalXZ > 4.0f || onTravPlan))
                 {
                     int reachWpCount;
                     if (StateExtractor.TryPlanReachPath(idx, pPos, goalPos, walkOntoGoal, t.Waypoints, out reachWpCount) && reachWpCount > 0)
@@ -101,18 +102,31 @@ namespace OC2StateBridge
             }
 
             Vector3 wp = goalPos;
-            // Pure-pursuit waypoint advancement: capture radius 0.65m (> 0.48m/frame @ 25Hz*2x!) + passed-segment skip!
+            // Pure-pursuit waypoint advancement: tighten capture radius to 0.35m (and disable passed-skip)
+            // at sharp 90-deg turns so chefs never cut diagonally across narrow 1.20m bridge/travelator corners!
             while (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
             {
                 wp = t.Waypoints[t.WaypointIdx];
                 Vector3 dwp = wp - pPos; dwp.y = 0f;
+                bool isSharpCorner = false;
+                if (t.WaypointIdx > 0 && t.WaypointIdx + 1 < t.WaypointCount)
+                {
+                    Vector3 sPrev = wp - t.Waypoints[t.WaypointIdx - 1]; sPrev.y = 0f;
+                    Vector3 sNext = t.Waypoints[t.WaypointIdx + 1] - wp; sNext.y = 0f;
+                    if (sPrev.sqrMagnitude > 0.01f && sNext.sqrMagnitude > 0.01f &&
+                        Vector3.Dot(sPrev.normalized, sNext.normalized) < 0.50f)
+                    {
+                        isSharpCorner = true;
+                    }
+                }
                 bool passed = false;
-                if (t.WaypointIdx + 1 < t.WaypointCount)
+                if (!isSharpCorner && t.WaypointIdx + 1 < t.WaypointCount)
                 {
                     Vector3 seg = t.Waypoints[t.WaypointIdx + 1] - wp; seg.y = 0f;
                     if (Vector3.Dot(seg, pPos - wp) > 0f && dwp.magnitude < 1.15f) passed = true;
                 }
-                if (dwp.magnitude < 0.65f || passed)
+                float capR = isSharpCorner ? 0.35f : 0.65f;
+                if (dwp.magnitude < capR || passed)
                 {
                     t.WaypointIdx++;
                     continue;
@@ -150,8 +164,9 @@ namespace OC2StateBridge
                 return;
             }
 
-            // Travelator velocity feedforward via unified CliffGuard helper (shared with OP_RAW_MOVE).
-            bool hasTravNow = ((fl & 16) != 0 && tv.sqrMagnitude > 0.25f);
+            // Travelator velocity feedforward via unified CliffGuard helper (using live SurfaceMovable.GetVelocity()!).
+            tv = GetLiveChefTravelatorVel(pgo, ((fl & 16) != 0) ? tv : Vector2.zero);
+            bool hasTravNow = (tv.sqrMagnitude > 0.25f);
             float runSpd = (pc != null && pc.Movement != null) ? Mathf.Max(pc.Movement.RunSpeed, 1f) : 5.0f;
             Vector3 desiredDir = dir;
             float moveScale = 1.0f;
@@ -162,7 +177,7 @@ namespace OC2StateBridge
 
             bool dirSafe = onSinkingNow
                 ? IsSafeEscapeFromSinking(pPos, dir, lm, om)
-                : IsSafeEffectiveMove(pPos, dir, hasTravNow ? tv : Vector2.zero, runSpd, moveScale, true, pgo);
+                : IsSafeEffectiveMove(pPos, dir, hasTravNow ? tv : Vector2.zero, runSpd, moveScale, true, pgo, hasTravNow);
 
             // Pure-geometry capsule corner-snag unstick: if the 0.40m chef capsule makes <0.14m progress for >=0.18s
             // while commanding full movement, something is physically blocking either its center or shoulder (even when
@@ -240,7 +255,7 @@ namespace OC2StateBridge
                         float sScale = 1.0f;
                         if (hasTravNow)
                         {
-                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale, pgo);
+                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale, pgo, false);
                         }
                         bool sOk = onSinkingNow
                             ? IsSafeEscapeFromSinking(pPos, sDir, lm, om)
@@ -270,8 +285,72 @@ namespace OC2StateBridge
                         foundSteer = true;
                     }
                 }
+                // Exact Overcooked! 2 travelator cornering & exit search: when direct steering fails on a fast belt
+                // (e.g. 1.20m 90-deg bends on s_mine_4_3 / s_mine_4_6), try coasting `(0,0)` along the belt AND all
+                // 12 unit-circle compensated headings (whose physical resultant speed drops cleanly to ~2.2 m/s on
+                // perpendicular turns, unlocking `tightCreep` 0.52m corner clearance with zero analog-throttle illusion!).
+                if (!foundSteer && !onSinkingNow && hasTravNow)
+                {
+                    float[] creepDegs = new float[] { 0f, 30f, -30f, 60f, -60f, 90f, -90f, 120f, -120f, 150f, -150f, 180f };
+                    Vector3 creepFallback = Vector3.zero;
+                    float creepFallbackScale = 1.0f;
+                    bool hasCreepFallback = false;
+                    for (int ci = 0; ci < creepDegs.Length; ci++)
+                    {
+                        float rad = creepDegs[ci] * Mathf.Deg2Rad;
+                        float cs = Mathf.Cos(rad), sn = Mathf.Sin(rad);
+                        Vector3 cDesired = new Vector3(desiredDir.x * cs - desiredDir.z * sn, 0f, desiredDir.x * sn + desiredDir.z * cs);
+                        Vector3 cDir; float cScale;
+                        ComputeTravelatorCompensatedMove(pPos, cDesired, tv, runSpd, false, out cDir, out cScale, pgo, true);
+                        if (IsSafeEffectiveMove(pPos, cDir, tv, runSpd, cScale, false, pgo, true))
+                        {
+                            float wClear = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), cDesired, 0.55f, fy, om);
+                            if (wClear > 0.55f)
+                            {
+                                dir = cDir;
+                                moveScale = cScale;
+                                foundSteer = true;
+                                break;
+                            }
+                            if (!hasCreepFallback)
+                            {
+                                creepFallback = cDir;
+                                creepFallbackScale = cScale;
+                                hasCreepFallback = true;
+                            }
+                        }
+                    }
+                    if (!foundSteer && hasCreepFallback)
+                    {
+                        dir = creepFallback;
+                        moveScale = creepFallbackScale;
+                        foundSteer = true;
+                    }
+                }
                 if (!foundSteer)
                 {
+                    // Beveled ledge lip recovery: if feet slipped onto a non-walkable corner lip (!TryGetFloorY),
+                    // step smoothly back onto the nearest solid floor instead of freezing!
+                    float exactHereNav;
+                    if (!StateExtractor.TryGetFloorY(pPos, pPos.y, lm, out exactHereNav))
+                    {
+                        for (int i = 0; i < 8; i++)
+                        {
+                            float ang = i * 45f * Mathf.Deg2Rad;
+                            Vector3 bDir = new Vector3(Mathf.Sin(ang), 0f, Mathf.Cos(ang));
+                            Vector3 bPt = new Vector3(pPos.x + bDir.x * 0.45f, pPos.y + 0.50f, pPos.z + bDir.z * 0.45f);
+                            float bFy;
+                            if (StateExtractor.TryGetFloorY(bPt, pPos.y + 0.50f, lm, out bFy) &&
+                                bFy >= pPos.y - 0.35f &&
+                                !StateExtractor.HasSolidObstacleAtPublic(bPt, bFy, om) &&
+                                !IsOpenChasmPoint(new Vector3(bPt.x, bFy, bPt.z), bFy, lm, om))
+                            {
+                                InputInjector.ApplyWorldMove(idx, bDir.x * 0.55f, bDir.z * 0.55f, false, false, false);
+                                CheckStall(t, pPos, dt);
+                                return;
+                            }
+                        }
+                    }
                     // Standing on a fast travelator: NEVER output (0,0) and let the belt dump us into a chasm!
                     if (hasTravNow && tv.sqrMagnitude > 2.0f)
                     {
@@ -472,8 +551,11 @@ namespace OC2StateBridge
                     if (_gWalk[nIdx] != 1) continue;
                     if (Mathf.Abs(_gY[nIdx] - curY) > 0.92f) continue;
 
-                    float vAlong = _dx4[d] * cTvX + _dz4[d] * cTvZ;
-                    float stepCost = (vAlong < -2.0f) ? 6.0f : ((vAlong > 2.0f) ? 0.6f : 1.0f);
+                    float v0 = _dx4[d] * cTvX + _dz4[d] * cTvZ;
+                    float v1 = _dx4[d] * _gTravX[nIdx] + _dz4[d] * _gTravZ[nIdx];
+                    float minV = (v0 < v1) ? v0 : v1;
+                    float maxV = (v0 > v1) ? v0 : v1;
+                    float stepCost = (minV < -0.5f) ? (1.0f + 5.0f * (-minV)) : ((maxV > 0.5f) ? 0.6f : 1.0f);
                     // Pure-geometry seam penalty: crosses bridged seams cleanly perpendicular in 1 step
                     // instead of walking lengthwise along a crack above shallow water!
                     if (_gSeam[nIdx] != 0) stepCost += 3.5f;
