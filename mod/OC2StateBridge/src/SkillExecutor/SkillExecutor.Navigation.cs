@@ -102,18 +102,21 @@ namespace OC2StateBridge
             }
 
             Vector3 wp = goalPos;
-            // Pure-pursuit waypoint advancement: tighten capture radius to 0.35m (and disable passed-skip)
-            // at sharp 90-deg turns so chefs never cut diagonally across narrow 1.20m bridge/travelator corners!
+            // Pure-pursuit waypoint advancement: tighten capture radius (and disable passed-skip)
+            // at sharp 90-deg turns (INCLUDING Waypoints[0] right after replan!) so chefs never cut
+            // diagonally across narrow 1.20m bridge/travelator inner chasm corners!
+            bool onTravWp = (GetLiveChefTravelatorVel(pgo, Vector2.zero).sqrMagnitude > 0.25f);
             while (t.WaypointCount > 0 && t.WaypointIdx < t.WaypointCount)
             {
                 wp = t.Waypoints[t.WaypointIdx];
                 Vector3 dwp = wp - pPos; dwp.y = 0f;
                 bool isSharpCorner = false;
-                if (t.WaypointIdx > 0 && t.WaypointIdx + 1 < t.WaypointCount)
+                if (t.WaypointIdx + 1 < t.WaypointCount)
                 {
-                    Vector3 sPrev = wp - t.Waypoints[t.WaypointIdx - 1]; sPrev.y = 0f;
+                    Vector3 prevRef = (t.WaypointIdx > 0) ? t.Waypoints[t.WaypointIdx - 1] : t.StartPos;
+                    Vector3 sPrev = wp - prevRef; sPrev.y = 0f;
                     Vector3 sNext = t.Waypoints[t.WaypointIdx + 1] - wp; sNext.y = 0f;
-                    if (sPrev.sqrMagnitude > 0.01f && sNext.sqrMagnitude > 0.01f &&
+                    if (sPrev.sqrMagnitude > 0.04f && sNext.sqrMagnitude > 0.04f &&
                         Vector3.Dot(sPrev.normalized, sNext.normalized) < 0.50f)
                     {
                         isSharpCorner = true;
@@ -125,7 +128,7 @@ namespace OC2StateBridge
                     Vector3 seg = t.Waypoints[t.WaypointIdx + 1] - wp; seg.y = 0f;
                     if (Vector3.Dot(seg, pPos - wp) > 0f && dwp.magnitude < 1.15f) passed = true;
                 }
-                float capR = isSharpCorner ? 0.35f : 0.65f;
+                float capR = isSharpCorner ? (onTravWp ? 0.25f : 0.35f) : 0.65f;
                 if (dwp.magnitude < capR || passed)
                 {
                     t.WaypointIdx++;
@@ -255,14 +258,15 @@ namespace OC2StateBridge
                         float sScale = 1.0f;
                         if (hasTravNow)
                         {
-                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale, pgo, false);
+                            ComputeTravelatorCompensatedMove(pPos, sDir, tv, runSpd, false, out effSDir, out sScale, pgo, true);
                         }
                         bool sOk = onSinkingNow
                             ? IsSafeEscapeFromSinking(pPos, sDir, lm, om)
                             : IsSafeEffectiveMove(pPos, effSDir, hasTravNow ? tv : Vector2.zero, runSpd, sScale, true, pgo);
                         if (sOk)
                         {
-                            float wClear = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), effSDir, 0.55f, fy, om);
+                            Vector3 checkClearDir = hasTravNow ? sDir : effSDir;
+                            float wClear = StateExtractor.DistanceToSolidBarrier(new Vector3(pPos.x, fy, pPos.z), checkClearDir, 0.55f, fy, om);
                             if (wClear > 0.55f)
                             {
                                 dir = effSDir;

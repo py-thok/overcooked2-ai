@@ -698,12 +698,12 @@ namespace OC2StateBridge
         }
 
         /// <summary>
-        /// Pure-physics self-guiding travelator track check: verifies whether coasting `(0,0)` along `liveTv`
-        /// stays on a safe travelator track (including 90-deg bends where Travelator.CalculateForPrevSurface
-        /// automatically pivots the chef onto the next connected Travelator tile whose exit has solid floor!).
-        /// Returns false if the belt dumps straight off a cliff with no connected safe corner or landing floor.
+        /// Pure-physics travelator coasting guard: verifies whether coasting `(0,0)` along `liveTv` stays strictly
+        /// on safe floor (or stops safely against a real solid barrier/wall) for `horizon` meters (`1.05m` during
+        /// active navigation so chefs cleanly enter 1.20m single-tile 90-deg bends before pivoting; `1.55m` when idle).
+        /// Never assumes an unprotected 90-deg corner tile will pivot a 5 m/s passive chef without an outer wall!
         /// </summary>
-        public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask)
+        public static bool IsTravelatorCoastSafeAhead(Vector3 pPos, Vector2 liveTv, int landscapeMask, int obstacleMask, float horizon = 1.55f)
         {
             float tv2 = liveTv.sqrMagnitude;
             if (tv2 <= 1.0f) return false;
@@ -714,43 +714,21 @@ namespace OC2StateBridge
             float fy0;
             if (TryGetFloorY(pPos, pPos.y, landscapeMask, out fy0)) baseY = fy0;
 
-            // First check if chef is ALREADY standing on a turning corner tile (d = 0.00m / 0.35m) where
-            // SurfaceMovable.GetVelocity() still reflects the previous tile (`CalculateForPrevSurface`)
-            // while the tile directly underfoot already points cleanly onto the outgoing safe leg!
-            float[] checkDists = new float[] { 0.00f, 0.35f, 0.70f, 1.15f, 1.55f };
+            float wallDist = DistanceToSolidBarrier(new Vector3(pPos.x, baseY, pPos.z), tvDir, horizon + 0.10f, baseY, obstacleMask);
+            float[] checkDists = new float[] { 0.35f, 0.70f, 1.05f, 1.55f };
             for (int i = 0; i < checkDists.Length; i++)
             {
                 float d = checkDists[i];
+                if (d > horizon + 0.02f || d > wallDist) break;
                 Vector3 q = new Vector3(pPos.x + tvDir.x * d, baseY, pPos.z + tvDir.z * d);
-                float qFy;
-                Vector2 qTv;
-                byte qFl = ProbeCellFast(q, baseY, landscapeMask, obstacleMask, out qFy, out qTv);
-                if ((qFl & 16) != 0 && qTv.sqrMagnitude > 1.0f)
-                {
-                    float qMag = qTv.magnitude;
-                    Vector3 qDir = new Vector3(qTv.x / qMag, 0f, qTv.y / qMag);
-                    float dot = tvDir.x * qDir.x + tvDir.z * qDir.z;
-                    if (dot < 0.70f)
-                    {
-                        // Connected 90-deg bend! Verify immediate 0.25m ahead isn't already over the cliff
-                        // and the outgoing leg from this corner tile has continuous solid floor.
-                        Vector3 pt25 = new Vector3(pPos.x + tvDir.x * 0.25f, baseY, pPos.z + tvDir.z * 0.25f);
-                        if (IsPointOpenChasm(pt25, baseY, landscapeMask, obstacleMask)) return false;
-                        Vector3 exit1 = new Vector3(q.x + qDir.x * 0.55f, qFy, q.z + qDir.z * 0.55f);
-                        Vector3 exit2 = new Vector3(q.x + qDir.x * 1.00f, qFy, q.z + qDir.z * 1.00f);
-                        return !IsPointOpenChasm(exit1, qFy, landscapeMask, obstacleMask) &&
-                               !IsPointOpenChasm(exit2, qFy, landscapeMask, obstacleMask);
-                    }
-                }
-                if (i == 1)
-                {
-                    // Straight travelator coasting moves purely along `tvDir` (zero lateral velocity),
-                    // so +-0.12m shoulder check verifies the chef isn't over a side cliff without blocking 1.0m belt lanes.
-                    if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.12f, baseY, q.z + perp.z * 0.12f), baseY, landscapeMask, obstacleMask)) return false;
-                    if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.12f, baseY, q.z - perp.z * 0.12f), baseY, landscapeMask, obstacleMask)) return false;
-                }
-                if (d > 0.05f && IsPointOpenChasm(q, baseY, landscapeMask, obstacleMask))
+                if (IsPointOpenChasm(q, baseY, landscapeMask, obstacleMask))
                     return false;
+                if (i <= 2)
+                {
+                    // +-0.14m shoulder check catches off-center drift near side cliffs without rejecting 1.20m belt lanes.
+                    if (IsPointOpenChasm(new Vector3(q.x + perp.x * 0.14f, baseY, q.z + perp.z * 0.14f), baseY, landscapeMask, obstacleMask)) return false;
+                    if (IsPointOpenChasm(new Vector3(q.x - perp.x * 0.14f, baseY, q.z - perp.z * 0.14f), baseY, landscapeMask, obstacleMask)) return false;
+                }
             }
             return true;
         }

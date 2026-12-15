@@ -568,7 +568,8 @@ namespace OC2StateBridge
                         Vector3 nearL = new Vector3(nearPt.x + cPerp.x * 0.24f, pPos.y, nearPt.z + cPerp.z * 0.24f);
                         Vector3 nearR = new Vector3(nearPt.x - cPerp.x * 0.24f, pPos.y, nearPt.z - cPerp.z * 0.24f);
                         float nearFy;
-                        if (!StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
+                        if (cTv0.sqrMagnitude <= 0.25f &&
+                            !StateExtractor.IsGoalAcrossOpenChasm(pPos, tgtPos, clm, com) &&
                             StateExtractor.TryGetFloorY(nearPt, pPos.y, clm, out nearFy) &&
                             Mathf.Abs(nearFy - pPos.y) <= 0.65f &&
                             !IsOpenChasmPointMoving(nearPt, nearFy, clm, com, selfGidFb, selfFVelFb, 0.16f) &&
